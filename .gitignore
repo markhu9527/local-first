@@ -1,0 +1,29 @@
+# pnpm 与前端构建产物
+node_modules/
+.pnpm-store/
+.vite/
+dist/
+*.tsbuildinfo
+.eslintcache
+coverage/
+
+# Rust 与 Tauri 构建产物
+target/
+/apps/desktop/src-tauri/gen/schemas/
+
+# 本地环境与日志
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.log
+
+# 编辑器与操作系统
+.idea/
+.vs/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/tasks.json
+.DS_Store
+Thumbs.db
+Desktop.ini

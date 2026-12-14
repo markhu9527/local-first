@@ -1,0 +1,16 @@
+{
+  "name": "local-first",
+  "private": true,
+  "packageManager": "pnpm@10.33.0",
+  "scripts": {
+    "dev": "pnpm --dir apps/desktop run dev",
+    "build": "pnpm --dir apps/desktop run build",
+    "tauri": "pnpm --dir apps/desktop run tauri",
+    "format": "biome format --write .",
+    "format:check": "biome format .",
+    "lint": "biome lint --error-on-warnings ."
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11"
+  }
+}

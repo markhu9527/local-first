@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod discovery;
+
 #[tauri::command]
 fn core_version() -> &'static str {
     local_first_core::version()
@@ -7,7 +9,12 @@ fn core_version() -> &'static str {
 
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![core_version])
-        .run(tauri::generate_context!())
-        .expect("无法启动 Local First");
+        .setup(discovery::setup)
+        .invoke_handler(tauri::generate_handler![
+            core_version,
+            discovery::discovery_snapshot
+        ])
+        .build(tauri::generate_context!())
+        .expect("无法启动 Local First")
+        .run(discovery::on_run_event);
 }

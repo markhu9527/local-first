@@ -1,0 +1,283 @@
+//! 局域网 IPv4 组播设备发现及其状态快照。
+
+mod peers;
+mod protocol;
+mod transport;
+
+#[cfg(all(test, windows))]
+mod loopback_tests;
+
+use std::io::{self, ErrorKind};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use peers::PeerTable;
+use protocol::{decode_announce, encode_announce};
+use transport::{MULTICAST_GROUP, open_socket};
+
+const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiscoveryConfig {
+    pub interface: Ipv4Addr,
+    pub port: u16,
+}
+
+impl DiscoveryConfig {
+    pub fn loopback(port: u16) -> Self {
+        Self {
+            interface: Ipv4Addr::LOCALHOST,
+            port,
+        }
+    }
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            interface: Ipv4Addr::UNSPECIFIED,
+            port: 45678,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceInfo {
+    pub instance_id: Uuid,
+    pub display_name: String,
+    pub platform: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum DiscoveryStatus {
+    Starting,
+    Running,
+    Failed { message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscoverySnapshot {
+    pub sequence: u64,
+    pub local_name: String,
+    pub status: DiscoveryStatus,
+    pub peers: Vec<DeviceInfo>,
+}
+
+struct State {
+    sequence: u64,
+    status: DiscoveryStatus,
+    peers: PeerTable,
+}
+
+struct Shared {
+    local: DeviceInfo,
+    state: Mutex<State>,
+    on_change: Box<dyn Fn(DiscoverySnapshot) + Send + Sync>,
+}
+
+impl Shared {
+    fn snapshot(&self, state: &State) -> DiscoverySnapshot {
+        DiscoverySnapshot {
+            sequence: state.sequence,
+            local_name: self.local.display_name.clone(),
+            status: state.status.clone(),
+            peers: state.peers.devices(),
+        }
+    }
+
+    fn update(&self, change: impl FnOnce(&mut State) -> bool) {
+        let snapshot = {
+            let mut state = self.state.lock().expect("设备发现状态锁已损坏");
+            if !change(&mut state) {
+                return;
+            }
+            state.sequence += 1;
+            self.snapshot(&state)
+        };
+        (self.on_change)(snapshot);
+    }
+
+    fn set_status(&self, status: DiscoveryStatus) {
+        self.update(|state| {
+            if state.status == status {
+                return false;
+            }
+            state.status = status;
+            true
+        });
+    }
+}
+
+struct Worker {
+    stopping: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
+pub struct DiscoveryService {
+    shared: Arc<Shared>,
+    worker: Option<Worker>,
+}
+
+impl DiscoveryService {
+    pub fn new(on_change: impl Fn(DiscoverySnapshot) + Send + Sync + 'static) -> Self {
+        let instance_id = Uuid::new_v4();
+        let platform = match std::env::consts::OS {
+            "windows" => "Windows",
+            "macos" => "macOS",
+            "linux" => "Linux",
+            other => other,
+        };
+        let short_id = instance_id.simple().to_string()[..4].to_ascii_uppercase();
+        let local = DeviceInfo {
+            instance_id,
+            display_name: format!("{platform} · {short_id}"),
+            platform: platform.into(),
+        };
+        Self {
+            shared: Arc::new(Shared {
+                local,
+                state: Mutex::new(State {
+                    sequence: 0,
+                    status: DiscoveryStatus::Starting,
+                    peers: PeerTable::default(),
+                }),
+                on_change: Box::new(on_change),
+            }),
+            worker: None,
+        }
+    }
+
+    /// 收发线程建立后返回，首份公告发送成功后状态变为 `Running`。
+    pub fn start(&mut self, config: DiscoveryConfig) -> io::Result<()> {
+        if self.worker.is_some() {
+            return Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                "设备发现线程已启动",
+            ));
+        }
+        self.shared.update(|state| {
+            if state.status == DiscoveryStatus::Starting {
+                return false;
+            }
+            state.status = DiscoveryStatus::Starting;
+            state.peers = PeerTable::default();
+            true
+        });
+        match self.spawn_worker(config) {
+            Ok(worker) => {
+                self.worker = Some(worker);
+                Ok(())
+            }
+            Err(error) => {
+                self.shared.set_status(DiscoveryStatus::Failed {
+                    message: error.to_string(),
+                });
+                Err(error)
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> DiscoverySnapshot {
+        let state = self.shared.state.lock().expect("设备发现状态锁已损坏");
+        self.shared.snapshot(&state)
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.stopping.store(true, Ordering::Relaxed);
+            let _ = worker.thread.join();
+        }
+    }
+
+    fn spawn_worker(&self, config: DiscoveryConfig) -> io::Result<Worker> {
+        if config.port == 0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "设备发现端口必须大于 0",
+            ));
+        }
+        let socket = open_socket(config).map_err(|error| {
+            io::Error::new(error.kind(), format!("无法打开设备发现套接字：{error}"))
+        })?;
+        let shared = Arc::clone(&self.shared);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop_signal = Arc::clone(&stopping);
+        let thread = thread::Builder::new()
+            .name("local-first-discovery".into())
+            .spawn(move || {
+                if let Err(message) = run_discovery(&shared, socket, config.port, &stop_signal) {
+                    shared.set_status(DiscoveryStatus::Failed { message });
+                }
+            })
+            .map_err(|error| {
+                io::Error::new(error.kind(), format!("无法创建设备发现线程：{error}"))
+            })?;
+        Ok(Worker { stopping, thread })
+    }
+}
+
+impl Drop for DiscoveryService {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn run_discovery(
+    shared: &Shared,
+    socket: UdpSocket,
+    port: u16,
+    stopping: &AtomicBool,
+) -> Result<(), String> {
+    let address = SocketAddr::from((MULTICAST_GROUP, port));
+    let packet =
+        encode_announce(&shared.local).map_err(|error| format!("无法编码本机公告：{error}"))?;
+    let send_announcement = || {
+        socket
+            .send_to(&packet, address)
+            .map_err(|error| format!("无法发送设备公告：{error}"))
+    };
+    send_announcement()?;
+    let mut next_announcement = Instant::now() + ANNOUNCE_INTERVAL;
+    shared.set_status(DiscoveryStatus::Running);
+
+    // Winsock 将被截断的 UDP 报文报为接收错误。完整接收后再校验协议长度。
+    let mut buffer = vec![0; 65_535];
+    while !stopping.load(Ordering::Relaxed) {
+        let now = Instant::now();
+        if now >= next_announcement {
+            send_announcement()?;
+            next_announcement += ANNOUNCE_INTERVAL;
+            if next_announcement <= now {
+                next_announcement = now + ANNOUNCE_INTERVAL;
+            }
+        }
+        match socket.recv(&mut buffer) {
+            Ok(length) => {
+                let received = Instant::now();
+                if let Some(device) = decode_announce(&buffer[..length]) {
+                    shared.update(|state| {
+                        state
+                            .peers
+                            .receive_announcement(shared.local.instance_id, device, received)
+                    });
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(format!("无法接收设备公告：{error}")),
+        }
+    }
+    Ok(())
+}

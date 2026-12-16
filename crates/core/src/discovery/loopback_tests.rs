@@ -1,0 +1,383 @@
+use super::protocol::{decode_announce, encode_announce};
+use super::transport::{MULTICAST_GROUP, open_socket};
+use super::{DeviceInfo, DiscoveryConfig, DiscoveryService, DiscoverySnapshot, DiscoveryStatus};
+use std::env;
+use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+const PORT_ENV: &str = "LOCAL_FIRST_DISCOVERY_LOOPBACK_PORT";
+const CHILD_TEST: &str = "discovery::loopback_tests::peer_child";
+const PREFIX: &str = "DISCOVERY_TEST ";
+const READY_TIMEOUT: Duration = Duration::from_secs(5);
+const FIRST_PACKET_TIMEOUT: Duration = Duration::from_secs(2);
+const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[test]
+#[ignore = "started by the Windows UDP loopback tests"]
+fn peer_child() {
+    let port = env::var(PORT_ENV).unwrap().parse().unwrap();
+    let watching = Arc::new(AtomicBool::new(false));
+    let watch_events = Arc::clone(&watching);
+    let mut service = DiscoveryService::new(move |snapshot| match &snapshot.status {
+        DiscoveryStatus::Running if snapshot.peers.is_empty() => {
+            println!("{PREFIX}RUNNING {}", unix_ms());
+        }
+        DiscoveryStatus::Running => {
+            let json = serde_json::to_string(&snapshot).unwrap();
+            println!("{PREFIX}FOUND {} {json}", unix_ms());
+            if watch_events.load(Ordering::Acquire) {
+                println!("{PREFIX}EVENT {json}");
+            }
+        }
+        DiscoveryStatus::Failed { message } => println!("{PREFIX}FAILED {message}"),
+        DiscoveryStatus::Starting => {}
+    });
+
+    println!("{PREFIX}WAITING {}", service.shared.local.instance_id);
+    for command in io::stdin().lock().lines() {
+        match command.unwrap().as_str() {
+            "GO" => service.start(DiscoveryConfig::loopback(port)).unwrap(),
+            "WATCH" => {
+                watching.store(true, Ordering::Release);
+                println!("{PREFIX}WATCHING");
+            }
+            "SNAPSHOT" => println!(
+                "{PREFIX}SNAPSHOT {}",
+                serde_json::to_string(&service.snapshot()).unwrap()
+            ),
+            "STOP" => break,
+            command => panic!("unexpected child command: {command}"),
+        }
+    }
+    service.stop();
+}
+
+fn unix_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+}
+
+struct PeerProcess {
+    child: Child,
+    input: ChildStdin,
+    output: Receiver<String>,
+    instance_id: Uuid,
+}
+
+impl PeerProcess {
+    fn spawn(port: u16) -> Self {
+        let mut child = Command::new(env::current_exe().unwrap())
+            .args(["--exact", CHILD_TEST, "--ignored", "--nocapture"])
+            .env(PORT_ENV, port.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, output) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Some((_, message)) = line.split_once(PREFIX)
+                    && tx.send(message.to_owned()).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let mut peer = Self {
+            child,
+            input,
+            output,
+            instance_id: Uuid::nil(),
+        };
+        peer.instance_id = peer
+            .wait_for("WAITING", Instant::now() + READY_TIMEOUT)
+            .parse()
+            .unwrap();
+        peer
+    }
+
+    fn send(&mut self, command: &str) {
+        writeln!(self.input, "{command}").unwrap();
+        self.input.flush().unwrap();
+    }
+
+    fn wait_for(&self, expected: &str, deadline: Instant) -> String {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "pid {}: timed out waiting for {expected}",
+                self.child.id()
+            );
+            let line = self.output.recv_timeout(remaining).unwrap_or_else(|error| {
+                panic!("pid {}: waiting for {expected}: {error}", self.child.id())
+            });
+            let (tag, data) = line.split_once(' ').unwrap_or((&line, ""));
+            assert_ne!(tag, "FAILED", "pid {}: {data}", self.child.id());
+            if tag == expected {
+                return data.to_owned();
+            }
+        }
+    }
+
+    fn running(&self) -> u128 {
+        self.wait_for("RUNNING", Instant::now() + READY_TIMEOUT)
+            .parse()
+            .unwrap()
+    }
+
+    fn found(&self, deadline: Instant) -> (u128, DiscoverySnapshot) {
+        let payload = self.wait_for("FOUND", deadline);
+        let (ms, json) = payload.split_once(' ').unwrap();
+        (ms.parse().unwrap(), serde_json::from_str(json).unwrap())
+    }
+
+    fn watch(&mut self) {
+        self.send("WATCH");
+        self.wait_for("WATCHING", Instant::now() + READY_TIMEOUT);
+    }
+
+    fn snapshot(&mut self) -> DiscoverySnapshot {
+        self.send("SNAPSHOT");
+        serde_json::from_str(&self.wait_for("SNAPSHOT", Instant::now() + READY_TIMEOUT)).unwrap()
+    }
+
+    fn stop(&mut self) {
+        self.send("STOP");
+        let deadline = Instant::now() + READY_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success(), "pid {}: {status}", self.child.id());
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("pid {}: timed out waiting for exit", self.child.id());
+    }
+}
+
+impl Drop for PeerProcess {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn observer() -> (UdpSocket, u16) {
+    let socket = open_socket(DiscoveryConfig::loopback(0)).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
+}
+
+fn receive_packet(socket: &UdpSocket, deadline: Instant) -> (Instant, Vec<u8>) {
+    let mut bytes = [0; 65_535];
+    while Instant::now() < deadline {
+        match socket.recv_from(&mut bytes) {
+            Ok((length, source)) => {
+                let received = Instant::now();
+                assert!(
+                    received <= deadline,
+                    "multicast packet arrived after the deadline"
+                );
+                assert_eq!(source.ip(), Ipv4Addr::LOCALHOST);
+                return (received, bytes[..length].to_vec());
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                ) => {}
+            Err(error) => panic!("observer receive failed: {error}"),
+        }
+    }
+    panic!("timed out receiving an IPv4 loopback multicast packet");
+}
+
+fn announcement(socket: &UdpSocket, deadline: Instant) -> (Instant, DeviceInfo) {
+    let (received, bytes) = receive_packet(socket, deadline);
+    (
+        received,
+        decode_announce(&bytes).expect("expected a valid announcement"),
+    )
+}
+
+fn assert_single_peer(snapshot: &DiscoverySnapshot, peer: &DeviceInfo) {
+    assert_eq!(snapshot.status, DiscoveryStatus::Running);
+    assert_eq!(snapshot.peers.as_slice(), std::slice::from_ref(peer));
+}
+
+#[test]
+fn solo_announcement_cadence() {
+    let (socket, port) = observer();
+    assert!(socket.multicast_loop_v4().unwrap());
+    assert_eq!(socket.multicast_ttl_v4().unwrap(), 1);
+    let mut a = PeerProcess::spawn(port);
+
+    let go = Instant::now();
+    a.send("GO");
+    let (first, device) = announcement(&socket, go + FIRST_PACKET_TIMEOUT);
+    let (second, repeated) = announcement(&socket, first + Duration::from_secs(4));
+    assert!(second - first >= Duration::from_millis(2500));
+    assert_eq!(device, repeated);
+    assert_eq!(device.instance_id, a.instance_id);
+    assert_eq!(device.instance_id.get_version_num(), 4);
+    assert_eq!(device.platform, "Windows");
+
+    let snapshot = a.snapshot();
+    assert_eq!(snapshot.local_name, device.display_name);
+    assert_eq!(snapshot.status, DiscoveryStatus::Running);
+    assert!(snapshot.peers.is_empty());
+    println!(
+        "solo: first={}ms, interval={}ms, peers=0, TTL=1",
+        (first - go).as_millis(),
+        (second - first).as_millis()
+    );
+    a.stop();
+}
+
+#[test]
+fn oversized_datagram_keeps_receiving() {
+    let (socket, port) = observer();
+    let mut a = PeerProcess::spawn(port);
+    a.send("GO");
+    a.running();
+    let (_, a_announcement) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+    assert_eq!(a_announcement.instance_id, a.instance_id);
+
+    let oversized = DeviceInfo {
+        instance_id: Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap(),
+        display_name: "Oversized".into(),
+        platform: "Windows".into(),
+    };
+    let mut bytes = encode_announce(&oversized).unwrap();
+    bytes.resize(600, b' ');
+    let group = SocketAddr::from((MULTICAST_GROUP, port));
+    assert_eq!(socket.send_to(&bytes, group).unwrap(), bytes.len());
+    let (_, received) = receive_packet(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+    assert_eq!(received, bytes);
+
+    let mut b = PeerProcess::spawn(port);
+    b.send("GO");
+    let (_, device) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+    assert_eq!(device.instance_id, b.instance_id);
+    let (_, found) = a.found(Instant::now() + DISCOVERY_TIMEOUT);
+    assert_single_peer(&found, &device);
+    assert_single_peer(&a.snapshot(), &device);
+    println!("oversized: 600 bytes observed, following valid peer accepted");
+    a.stop();
+    b.stop();
+}
+
+#[test]
+fn discovers_in_all_start_orders() {
+    for order in ["simultaneous", "A first", "B first"] {
+        let (socket, port) = observer();
+        let mut a = PeerProcess::spawn(port);
+        let mut b = PeerProcess::spawn(port);
+        assert_ne!(a.instance_id, b.instance_id);
+
+        let first_device = match order {
+            "A first" => {
+                a.send("GO");
+                let (_, device) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+                assert_eq!(device.instance_id, a.instance_id);
+                b.send("GO");
+                device
+            }
+            "B first" => {
+                b.send("GO");
+                let (_, device) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+                assert_eq!(device.instance_id, b.instance_id);
+                a.send("GO");
+                device
+            }
+            _ => {
+                a.send("GO");
+                b.send("GO");
+                announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT).1
+            }
+        };
+        let (_, second_device) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+        let (announcement_a, announcement_b) = if first_device.instance_id == a.instance_id {
+            (first_device, second_device)
+        } else {
+            (second_device, first_device)
+        };
+        assert_eq!(announcement_a.instance_id, a.instance_id);
+        assert_eq!(announcement_b.instance_id, b.instance_id);
+
+        let both_running = a.running().max(b.running());
+        let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+        let (a_found, a_event) = a.found(deadline);
+        let (b_found, b_event) = b.found(deadline);
+        assert_single_peer(&a_event, &announcement_b);
+        assert_single_peer(&b_event, &announcement_a);
+        assert_single_peer(&a.snapshot(), &announcement_b);
+        assert_single_peer(&b.snapshot(), &announcement_a);
+        let a_elapsed = a_found.saturating_sub(both_running);
+        let b_elapsed = b_found.saturating_sub(both_running);
+        println!("{order}: A<-B={a_elapsed}ms, B<-A={b_elapsed}ms");
+        assert!(a_elapsed <= DISCOVERY_TIMEOUT.as_millis());
+        assert!(b_elapsed <= DISCOVERY_TIMEOUT.as_millis());
+        a.stop();
+        b.stop();
+    }
+}
+
+#[test]
+fn snapshot_and_event_use_real_announcements() {
+    for already_discovered in [true, false] {
+        let (socket, port) = observer();
+        let mut a = PeerProcess::spawn(port);
+        let mut b = PeerProcess::spawn(port);
+        a.send("GO");
+        a.running();
+        let (_, device) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+        assert_eq!(device.instance_id, a.instance_id);
+
+        if already_discovered {
+            b.send("GO");
+            let (_, device) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+            assert_eq!(device.instance_id, b.instance_id);
+            let (_, before_watch) = a.found(Instant::now() + DISCOVERY_TIMEOUT);
+            assert_single_peer(&before_watch, &device);
+            a.watch();
+            let snapshot = a.snapshot();
+            assert_single_peer(&snapshot, &device);
+            assert_eq!(snapshot.sequence, before_watch.sequence);
+            println!("first snapshot: sequence={}, peers=1", snapshot.sequence);
+        } else {
+            a.watch();
+            let initial = a.snapshot();
+            assert_eq!(initial.status, DiscoveryStatus::Running);
+            assert!(initial.peers.is_empty());
+
+            b.send("GO");
+            let (_, device) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+            assert_eq!(device.instance_id, b.instance_id);
+            let payload = a.wait_for("EVENT", Instant::now() + DISCOVERY_TIMEOUT);
+            let event = serde_json::from_str::<DiscoverySnapshot>(&payload).unwrap();
+            assert_single_peer(&event, &device);
+            assert!(event.sequence > initial.sequence);
+            println!(
+                "later event: sequence={} -> {}, peers=1",
+                initial.sequence, event.sequence
+            );
+        }
+        a.stop();
+        b.stop();
+    }
+}

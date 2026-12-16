@@ -1576,6 +1576,12 @@ dependencies = [
 [[package]]
 name = "local-first-core"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "socket2",
+ "uuid",
+]
 
 [[package]]
 name = "lock_api"

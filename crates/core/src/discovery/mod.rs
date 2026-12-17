@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use peers::PeerTable;
-use protocol::{decode_announce, encode_announce};
+use protocol::{Message, decode_packet, encode_announce, encode_goodbye};
 use transport::{MULTICAST_GROUP, SOCKET_TIMEOUT, open_socket};
 
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(3);
@@ -118,13 +118,16 @@ impl Shared {
     }
 
     fn receive_datagram(&self, packet: &[u8], received: Instant) {
-        let Some(device) = decode_announce(packet) else {
+        let Some(message) = decode_packet(packet) else {
             return;
         };
-        self.update(|state| {
-            state
-                .peers
-                .receive_announcement(self.local.instance_id, device, received)
+        self.update(|state| match message {
+            Message::Announce(device) => {
+                state
+                    .peers
+                    .receive_announcement(self.local.instance_id, device, received)
+            }
+            Message::Goodbye { instance_id } => state.peers.remove(instance_id),
         });
     }
 
@@ -268,6 +271,9 @@ fn run_discovery(
             .send_to(&packet, address)
             .map_err(|error| format!("无法发送设备公告：{error}"))
     };
+    if stopping.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     send_announcement()?;
     let started = Instant::now();
     let mut next_announcement = started + ANNOUNCE_INTERVAL;
@@ -315,6 +321,9 @@ fn run_discovery(
                 ) => {}
             Err(error) => return Err(format!("无法接收设备公告：{error}")),
         }
+    }
+    if let Ok(packet) = encode_goodbye(shared.local.instance_id) {
+        let _ = socket.send_to(&packet, address);
     }
     Ok(())
 }

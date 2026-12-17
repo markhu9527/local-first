@@ -52,6 +52,18 @@ impl PeerTable {
         self.entries.len() != before
     }
 
+    pub(super) fn remove(&mut self, instance_id: Uuid) -> bool {
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.device.instance_id == instance_id)
+        else {
+            return false;
+        };
+        self.entries.remove(index);
+        true
+    }
+
     pub(super) fn devices(&self) -> Vec<DeviceInfo> {
         self.entries
             .iter()
@@ -63,9 +75,9 @@ impl PeerTable {
 #[cfg(test)]
 mod tests {
     use super::PeerTable;
-    use crate::discovery::protocol::{decode_announce, encode_announce};
+    use crate::discovery::protocol::{Message, decode_packet, encode_announce};
     use crate::discovery::{DeviceInfo, DiscoveryService, DiscoverySnapshot, DiscoveryStatus};
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant};
     use uuid::Uuid;
@@ -152,7 +164,7 @@ mod tests {
         ];
 
         for (label, bytes) in &invalid {
-            assert_eq!(decode_announce(bytes), None, "{label}");
+            assert_eq!(decode_packet(bytes), None, "{label}");
             shared.receive_datagram(bytes, t0);
             assert_eq!(service.snapshot(), empty, "{label}");
         }
@@ -169,7 +181,10 @@ mod tests {
             assert_eq!(last_seen(), t1, "{label}");
         }
 
-        assert_eq!(decode_announce(&boundary), Some(changed.clone()));
+        assert_eq!(
+            decode_packet(&boundary),
+            Some(Message::Announce(changed.clone()))
+        );
         shared.receive_datagram(&boundary, t3);
         let recovered = service.snapshot();
         assert_eq!(recovered.peers, vec![changed]);
@@ -255,6 +270,55 @@ mod tests {
         shared.receive_datagram(&packet, t0 + Duration::from_millis(21_001));
         let returned = service.snapshot();
         assert_eq!(returned.peers, vec![p]);
+        assert_eq!(returned.sequence, online.sequence + 2);
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), vec![returned]);
+    }
+
+    #[test]
+    fn goodbye_removes_only_matching_instance_once() {
+        let (service, events) = running_service();
+        let shared = &service.shared;
+        let t0 = Instant::now();
+        let (p, q) = (peer(1), peer(2));
+        let p_announcement = encode_announce(&p).unwrap();
+        shared.receive_datagram(&p_announcement, t0);
+        shared.receive_datagram(&encode_announce(&q).unwrap(), t0);
+        let online = service.snapshot();
+        assert_eq!(online.peers, vec![p.clone(), q.clone()]);
+        assert_eq!(events.try_iter().count(), 2);
+
+        let goodbye = |version, id| {
+            serde_json::to_vec(&json!({ "version": version, "type": "goodbye", "instanceId": id }))
+                .unwrap()
+        };
+        let p_goodbye = goodbye(1, json!(p.instance_id));
+        let mut oversized = p_goodbye.clone();
+        oversized.resize(257, b' ');
+        for packet in [
+            goodbye(1, json!(Uuid::from_u128(3))),
+            goodbye(1, json!(shared.local.instance_id)),
+            goodbye(2, json!(p.instance_id)),
+            goodbye(1, json!("not a UUID")),
+            oversized,
+        ] {
+            shared.receive_datagram(&packet, t0);
+            assert_eq!(service.snapshot(), online);
+            assert_eq!(events.try_iter().count(), 0);
+        }
+
+        shared.receive_datagram(&p_goodbye, t0);
+        let removed = service.snapshot();
+        assert_eq!(removed.peers, vec![q.clone()]);
+        assert_eq!(removed.sequence, online.sequence + 1);
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), vec![removed.clone()]);
+
+        shared.receive_datagram(&p_goodbye, t0);
+        assert_eq!(service.snapshot(), removed);
+        assert_eq!(events.try_iter().count(), 0);
+
+        shared.receive_datagram(&p_announcement, t0);
+        let returned = service.snapshot();
+        assert_eq!(returned.peers, vec![q, p]);
         assert_eq!(returned.sequence, online.sequence + 2);
         assert_eq!(events.try_iter().collect::<Vec<_>>(), vec![returned]);
     }

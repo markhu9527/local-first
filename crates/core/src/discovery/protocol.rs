@@ -1,53 +1,64 @@
 use std::io;
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::DeviceInfo;
 
 const VERSION: u8 = 1;
 const MAX_PACKET_SIZE: usize = 256;
 
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum MessageType {
-    Announce,
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(super) enum Message {
+    Announce(DeviceInfo),
+    Goodbye { instance_id: Uuid },
 }
 
 #[derive(Serialize, Deserialize)]
-struct Announcement {
+struct Packet {
     version: u8,
-    #[serde(rename = "type")]
-    kind: MessageType,
     #[serde(flatten)]
-    device: DeviceInfo,
+    message: Message,
 }
 
 pub(super) fn encode_announce(device: &DeviceInfo) -> io::Result<Vec<u8>> {
-    let packet = serde_json::to_vec(&Announcement {
+    encode_packet(Message::Announce(device.clone()))
+}
+
+pub(super) fn encode_goodbye(instance_id: Uuid) -> io::Result<Vec<u8>> {
+    encode_packet(Message::Goodbye { instance_id })
+}
+
+fn encode_packet(message: Message) -> io::Result<Vec<u8>> {
+    let packet = serde_json::to_vec(&Packet {
         version: VERSION,
-        kind: MessageType::Announce,
-        device: device.clone(),
+        message,
     })?;
     if packet.len() > MAX_PACKET_SIZE {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "设备公告超过 256 字节",
+            "设备发现报文超过 256 字节",
         ));
     }
     Ok(packet)
 }
 
-pub(super) fn decode_announce(packet: &[u8]) -> Option<DeviceInfo> {
+pub(super) fn decode_packet(packet: &[u8]) -> Option<Message> {
     if packet.len() > MAX_PACKET_SIZE {
         return None;
     }
-    let announcement: Announcement = serde_json::from_slice(packet).ok()?;
-    (announcement.version == VERSION).then_some(announcement.device)
+    let packet: Packet = serde_json::from_slice(packet).ok()?;
+    (packet.version == VERSION).then_some(packet.message)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_announce, encode_announce};
+    use super::{Message, decode_packet, encode_announce};
     use crate::discovery::DeviceInfo;
     use serde_json::{Value, json};
     use uuid::Uuid;
@@ -72,6 +83,6 @@ mod tests {
                 "platform": "Windows"
             })
         );
-        assert_eq!(decode_announce(&packet), Some(device));
+        assert_eq!(decode_packet(&packet), Some(Message::Announce(device)));
     }
 }

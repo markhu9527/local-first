@@ -1,4 +1,4 @@
-use super::protocol::{decode_announce, encode_announce};
+use super::protocol::{Message, decode_packet, encode_announce};
 use super::transport::{MULTICAST_GROUP, open_socket};
 use super::{DeviceInfo, DiscoveryConfig, DiscoveryService, DiscoverySnapshot, DiscoveryStatus};
 use std::env;
@@ -11,6 +11,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde_json::{Value, json};
 use socket2::{Domain, Protocol, Socket, Type};
 use uuid::Uuid;
 
@@ -28,12 +29,13 @@ fn peer_child() {
     let watching = Arc::new(AtomicBool::new(false));
     let watch_events = Arc::clone(&watching);
     let mut service = DiscoveryService::new(move |snapshot| match &snapshot.status {
-        DiscoveryStatus::Running if snapshot.peers.is_empty() => {
-            println!("{PREFIX}RUNNING {}", unix_ms());
-        }
         DiscoveryStatus::Running => {
             let json = serde_json::to_string(&snapshot).unwrap();
-            println!("{PREFIX}FOUND {} {json}", unix_ms());
+            if snapshot.peers.is_empty() {
+                println!("{PREFIX}RUNNING {}", unix_ms());
+            } else {
+                println!("{PREFIX}FOUND {} {json}", unix_ms());
+            }
             if watch_events.load(Ordering::Acquire) {
                 println!("{PREFIX}EVENT {json}");
             }
@@ -184,17 +186,17 @@ fn observer() -> (UdpSocket, u16) {
     (socket, port)
 }
 
-fn receive_packet(socket: &UdpSocket, deadline: Instant) -> (Instant, SocketAddr, Vec<u8>) {
+fn try_receive_packet(
+    socket: &UdpSocket,
+    deadline: Instant,
+) -> Option<(Instant, SocketAddr, Vec<u8>)> {
     let mut bytes = [0; 65_535];
     while Instant::now() < deadline {
         match socket.recv_from(&mut bytes) {
             Ok((length, source)) => {
                 let received = Instant::now();
-                assert!(
-                    received <= deadline,
-                    "multicast packet arrived after the deadline"
-                );
-                return (received, source, bytes[..length].to_vec());
+                return (received <= deadline)
+                    .then(|| (received, source, bytes[..length].to_vec()));
             }
             Err(error)
                 if matches!(
@@ -204,16 +206,21 @@ fn receive_packet(socket: &UdpSocket, deadline: Instant) -> (Instant, SocketAddr
             Err(error) => panic!("observer receive failed: {error}"),
         }
     }
-    panic!("timed out receiving an IPv4 loopback multicast packet");
+    None
+}
+
+fn receive_packet(socket: &UdpSocket, deadline: Instant) -> (Instant, SocketAddr, Vec<u8>) {
+    try_receive_packet(socket, deadline)
+        .expect("timed out receiving an IPv4 loopback multicast packet")
 }
 
 fn announcement(socket: &UdpSocket, deadline: Instant) -> (Instant, DeviceInfo) {
     let (received, source, bytes) = receive_packet(socket, deadline);
     assert_eq!(source.ip(), Ipv4Addr::LOCALHOST);
-    (
-        received,
-        decode_announce(&bytes).expect("expected a valid announcement"),
-    )
+    let Some(Message::Announce(device)) = decode_packet(&bytes) else {
+        panic!("expected a valid announcement");
+    };
+    (received, device)
 }
 
 fn loopback_sender(source: Ipv4Addr) -> UdpSocket {
@@ -257,6 +264,82 @@ fn solo_announcement_cadence() {
         (second - first).as_millis()
     );
     a.stop();
+}
+
+#[test]
+fn stop_sends_one_goodbye_and_releases_socket() {
+    let (socket, port) = observer();
+    let mut a = PeerProcess::spawn(port);
+    a.send("GO");
+    a.running();
+    a.watch();
+    let (_, a_announcement) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+    assert_eq!(a_announcement.instance_id, a.instance_id);
+
+    let mut b = DiscoveryService::new(|_| {});
+    let b_id = b.shared.local.instance_id;
+    b.start(DiscoveryConfig::loopback(port)).unwrap();
+    let deadline = Instant::now() + FIRST_PACKET_TIMEOUT;
+    let b_announcement = loop {
+        let (_, device) = announcement(&socket, deadline);
+        if device.instance_id == b_id {
+            break device;
+        }
+    };
+    let payload = a.wait_for("EVENT", Instant::now() + DISCOVERY_TIMEOUT);
+    let joined: DiscoverySnapshot = serde_json::from_str(&payload).unwrap();
+    assert_single_peer(&joined, &b_announcement);
+    assert_eq!(a.snapshot(), joined);
+
+    let bind_address = (Ipv4Addr::UNSPECIFIED, port);
+    assert_eq!(
+        UdpSocket::bind(bind_address).unwrap_err().kind(),
+        ErrorKind::AddrInUse
+    );
+
+    let stop_requested = Instant::now();
+    b.stop();
+    b.stop();
+    let deadline = stop_requested + Duration::from_secs(1);
+    let goodbye_received = loop {
+        let (received, source, bytes) = try_receive_packet(&socket, deadline)
+            .expect("timed out waiting for B's goodbye packet");
+        let packet: Value = serde_json::from_slice(&bytes).unwrap();
+        if packet["type"] == "goodbye" && packet["instanceId"] == json!(b_id) {
+            assert_eq!(source, SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+            assert!(bytes.len() <= 256);
+            assert_eq!(
+                packet,
+                json!({ "version": 1, "type": "goodbye", "instanceId": b_id })
+            );
+            break received;
+        }
+    };
+    let payload = a.wait_for("EVENT", goodbye_received + Duration::from_secs(1));
+    let removed: DiscoverySnapshot = serde_json::from_str(&payload).unwrap();
+    assert_eq!(removed.status, DiscoveryStatus::Running);
+    assert!(removed.peers.is_empty());
+    assert_eq!(removed.sequence, joined.sequence + 1);
+    assert_eq!(a.snapshot(), removed);
+
+    let deadline = goodbye_received + Duration::from_secs(4);
+    while let Some((_, _, bytes)) = try_receive_packet(&socket, deadline) {
+        let packet: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_ne!(
+            packet["instanceId"],
+            json!(b_id),
+            "B sent after goodbye: {packet}"
+        );
+    }
+    a.stop();
+    drop(socket);
+    assert!(UdpSocket::bind(bind_address).is_ok());
+    println!(
+        "one goodbye after {}ms, sequence {} -> {}, no subsequent B packets for 4s, rebound port {port}",
+        (goodbye_received - stop_requested).as_millis(),
+        joined.sequence,
+        removed.sequence
+    );
 }
 
 #[test]

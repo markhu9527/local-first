@@ -10,14 +10,17 @@ import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual, promisify } from "node:util";
 
-// Run from the repository root with pnpm dev, a Debug app, and the Core --lib test binary.
+// Run from the repository root with the Core --lib test binary.
 const executable = resolve("target/debug/local-first.exe");
+const releaseExecutable = resolve("target/release/local-first.exe");
 const loopback = "127.0.0.1";
 const group = "239.255.42.99";
 const discoveryPort = "LOCAL_FIRST_DISCOVERY_LOOPBACK_PORT";
 const faultDirectory = "LOCAL_FIRST_DISCOVERY_FAULT_DIR";
 const networkStateFile = "LOCAL_FIRST_DISCOVERY_NETWORK_STATE_FILE";
 const devUrl = `http://${loopback}:1420`;
+const releaseOrigin = "http://tauri.localhost";
+const pollIntervalMs = 35;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
 const exec = promisify(execFile);
 const windowsOptions = { windowsHide: true, timeout: 5000 };
@@ -28,7 +31,7 @@ async function until(probe, description, timeout = 12_000) {
   do {
     const result = await probe();
     if (result) return result;
-    await sleep(35);
+    await sleep(pollIntervalMs);
   } while (performance.now() < deadline);
   throw new Error(`timeout: ${description}`);
 }
@@ -52,6 +55,9 @@ function launch(file, args, env, stdin = "ignore") {
   const proc = { child, stderr: "" };
   child.on("error", (error) => {
     proc.error = error;
+  });
+  child.once("exit", (code, signal) => {
+    proc.exit = { code, signal, observedAt: performance.now() };
   });
   child.stderr.setEncoding("utf8").on("data", (chunk) => {
     proc.stderr = (proc.stderr + chunk).slice(-4000);
@@ -82,16 +88,23 @@ async function stopProcess(proc, label, stop) {
   }
 }
 
-async function attach(app, debugPort) {
-  const target = await until(async () => {
-    requireRunning(app, "A");
-    const response = await fetch(`http://${loopback}:${debugPort}/json/list`, {
-      signal: AbortSignal.timeout(800),
-    }).catch(() => undefined);
-    if (response?.ok) {
-      return (await response.json()).find((tab) => tab.type === "page" && tab.webSocketDebuggerUrl);
-    }
-  }, "WebView2 DevTools endpoint");
+async function attach(app, debugPort, { timeout, inspect } = {}) {
+  const target = await until(
+    async () => {
+      requireRunning(app, "A");
+      await inspect?.();
+      const response = await fetch(`http://${loopback}:${debugPort}/json/list`, {
+        signal: AbortSignal.timeout(800),
+      }).catch(() => undefined);
+      if (response?.ok) {
+        return (await response.json()).find(
+          (tab) => tab.type === "page" && tab.webSocketDebuggerUrl,
+        );
+      }
+    },
+    "WebView2 DevTools endpoint",
+    timeout,
+  );
   const url = new URL(target.webSocketDebuggerUrl);
   assert.equal(url.hostname, loopback);
   assert.equal(Number(url.port), debugPort);
@@ -151,6 +164,12 @@ async function netstat(protocol) {
   return stdout.split(/\r?\n/u).map((line) => line.trim().split(/\s+/u));
 }
 
+async function tcpListeners(port) {
+  return (await netstat("tcp"))
+    .filter((parts) => parts[3] === "LISTENING" && parts[1].endsWith(`:${port}`))
+    .map((parts) => ({ address: parts[1], pid: Number(parts[4]) }));
+}
+
 async function assertDesktopAndLoopback(pid, debugPort) {
   const { stdout } = await exec(
     "powershell.exe",
@@ -164,14 +183,12 @@ async function assertDesktopAndLoopback(pid, debugPort) {
   );
   const title = stdout.trim();
   assert.equal(title, "Local First");
-  const listeners = (await netstat("tcp")).filter(
-    (parts) => parts[3] === "LISTENING" && parts[1].endsWith(`:${debugPort}`),
-  );
+  const listeners = await tcpListeners(debugPort);
   assert.deepEqual(
-    listeners.map((parts) => parts[1]),
+    listeners.map(({ address }) => address),
     [`${loopback}:${debugPort}`],
   );
-  console.log("native window and DevTools", { pid, title, endpoint: listeners[0][1] });
+  console.log("native window and DevTools", { pid, title, endpoint: listeners[0].address });
 }
 
 function udpEndpoints(entries, pid, port) {
@@ -193,6 +210,7 @@ function launchPeer(peerExe, port) {
     {
       [discoveryPort]: String(port),
       [faultDirectory]: undefined,
+      [networkStateFile]: undefined,
     },
     "pipe",
   );
@@ -221,15 +239,14 @@ function launchPeer(peerExe, port) {
       `B ${kind}`,
       timeout,
     );
-  return {
-    ...proc,
+  return Object.assign(proc, {
     send: (command) => {
       requireRunning(proc, "B");
       proc.child.stdin.write(`${command}\n`);
     },
     waitForMessage,
     waitFor: async (kind, timeout) => (await waitForMessage(kind, timeout)).payload,
-  };
+  });
 }
 
 async function bind(socket, address) {
@@ -247,7 +264,7 @@ function recordAnnouncements(observer, port, goodbyes) {
       const wire = decoder.decode(bytes);
       const { version, type, instanceId, displayName, platform } = JSON.parse(wire);
       if (version !== 1 || !uuid.test(instanceId)) return;
-      if (type === "goodbye") goodbyes?.push({ receivedAt, instanceId });
+      if (type === "goodbye") goodbyes?.push({ receivedAt, instanceId, wire });
       if (type === "announce" && typeof displayName === "string" && typeof platform === "string") {
         packets.push({ receivedAt, wire, device: { instanceId, displayName, platform } });
       }
@@ -447,6 +464,7 @@ function inspectUi() {
   );
   return {
     timeOrigin: performance.timeOrigin,
+    url: location.href,
     name: name?.textContent.trim(),
     nameVisible: visible(name),
     status: status?.textContent.trim(),
@@ -495,32 +513,60 @@ async function reload(cdp, oldTimeOrigin) {
   }, "new document with IPC probe");
 }
 
-async function rendered(cdp, timeOrigin, peers, status = "运行中") {
-  const rows = uiRows(peers);
-  return until(async () => {
-    const page = await readUi(cdp);
-    if (
-      page.timeOrigin !== timeOrigin ||
-      page.status !== status ||
-      !isDeepStrictEqual(page.rows, rows)
-    )
-      return;
-    assert.equal(page.count, `在线设备（${peers.length}）`);
-    assert.ok(page.nameVisible && page.statusVisible && page.countVisible);
-    return page;
-  }, `rendered ${status} with ${peers.length} peer(s)`);
+async function observePage(cdp, matches, description, timeout) {
+  return until(
+    async () => {
+      const requestedAt = performance.now();
+      const page = await readUi(cdp);
+      const observedAt = performance.now();
+      if (matches(page)) {
+        return {
+          page,
+          requestedAt,
+          observedAt,
+          requestMs: observedAt - requestedAt,
+          pollIntervalMs,
+        };
+      }
+    },
+    description,
+    timeout,
+  );
 }
 
-function assertWindowListener(probe) {
+async function observeRendered(cdp, timeOrigin, peers, status = "运行中", timeout) {
+  const rows = uiRows(peers);
+  const sample = await observePage(
+    cdp,
+    (page) =>
+      page.timeOrigin === timeOrigin &&
+      page.status === status &&
+      isDeepStrictEqual(page.rows, rows),
+    `rendered ${status} with ${peers.length} peer(s)`,
+    timeout,
+  );
+  assert.equal(sample.page.count, `在线设备（${peers.length}）`);
+  assert.ok(sample.page.nameVisible && sample.page.statusVisible && sample.page.countVisible);
+  return sample;
+}
+
+async function rendered(cdp, timeOrigin, peers, status) {
+  return (await observeRendered(cdp, timeOrigin, peers, status)).page;
+}
+
+function assertWindowListener(probe, strict = true) {
   assert.deepEqual(requestsFor(probe, "listen"), []);
   assert.deepEqual(requestsFor(probe, "unlisten"), []);
   assert.deepEqual(
     probe.windowListenerChanges.map(({ action }) => action),
-    ["add", "remove", "add"],
+    strict ? ["add", "remove", "add"] : ["add"],
   );
-  const [first, removed, current] = probe.windowListenerChanges;
-  assert.equal(removed.id, first.id);
-  assert.notEqual(first.id, current.id);
+  const [first, removed] = probe.windowListenerChanges;
+  const current = probe.windowListenerChanges.at(-1);
+  if (strict) {
+    assert.equal(removed.id, first.id);
+    assert.notEqual(first.id, current.id);
+  }
   assert.deepEqual(probe.activeIds, [current.id]);
   return current;
 }
@@ -923,6 +969,7 @@ async function assertStatusSnapshotRenders(cdp, snapshot, timeOrigin) {
 function assertHealthyEmpty(page, snapshot) {
   assert.deepEqual(snapshot.status, { kind: "running" });
   assert.deepEqual(snapshot.peers, []);
+  assert.deepEqual(page.rows, []);
   assert.equal(page.status, "运行中");
   assert.equal(page.count, "在线设备（0）");
   assert.equal(page.emptyHint, "请在同一局域网的另一台设备上打开 Local First");
@@ -1318,17 +1365,27 @@ async function closeSocket(socket) {
   }
 }
 
-function launchDesktop(profile, debugPort, discoveryEnv = {}) {
-  const app = launch(executable, [], {
-    [discoveryPort]: undefined,
-    [faultDirectory]: undefined,
-    [networkStateFile]: undefined,
-    ...discoveryEnv,
-    WEBVIEW2_USER_DATA_FOLDER: profile,
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=${loopback} --remote-debugging-port=${debugPort}`,
+function launchDesktop(profile, debugPort, discoveryEnv = {}, variant = "debug-exe") {
+  const desktopPath = variant === "release" ? releaseExecutable : executable;
+  const dev = variant === "dev";
+  const launchedAt = performance.now();
+  const app = launch(
+    dev ? "cmd.exe" : desktopPath,
+    dev ? ["/d", "/s", "/c", "pnpm tauri dev"] : [],
+    {
+      [discoveryPort]: undefined,
+      [faultDirectory]: undefined,
+      [networkStateFile]: undefined,
+      ...discoveryEnv,
+      WEBVIEW2_USER_DATA_FOLDER: profile,
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=${loopback} --remote-debugging-port=${debugPort}`,
+    },
+  );
+  app.stdout = "";
+  app.child.stdout.setEncoding("utf8").on("data", (chunk) => {
+    app.stdout = (app.stdout + chunk).slice(-12_000);
   });
-  app.child.stdout.resume();
-  return app;
+  return Object.assign(app, { launchedAt, desktopPath, owned: new Map() });
 }
 
 function stopDesktop(app) {
@@ -1344,6 +1401,142 @@ function stopDesktop(app) {
       windowsOptions,
     ),
   );
+}
+
+async function windowsJson(script) {
+  const encoded = Buffer.from(
+    `$ErrorActionPreference = 'Stop'\n[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n${script}`,
+    "utf16le",
+  ).toString("base64");
+  const { stdout } = await exec(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+    windowsOptions,
+  );
+  return JSON.parse(stdout);
+}
+
+const sameProcess = (a, b) => a?.pid === b.pid && a.created === b.created && a.path === b.path;
+
+async function ownedProcesses(app) {
+  const processes = await windowsJson(`
+$processes = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,ExecutablePath | ForEach-Object {
+  if ($_.CreationDate) { [pscustomobject]@{
+    pid = $_.ProcessId
+    parentPid = $_.ParentProcessId
+    created = $_.CreationDate.ToUniversalTime().Ticks.ToString()
+    path = $_.ExecutablePath
+  } }
+})
+ConvertTo-Json -Compress -InputObject $processes`);
+  if (!app.owned.size && !exited(app)) {
+    const root = processes.find(({ pid }) => pid === app.child.pid);
+    if (root) app.owned.set(root.pid, root);
+  }
+  const live = processes.filter((entry) => sameProcess(app.owned.get(entry.pid), entry));
+  const seen = new Set(live.map(({ pid }) => pid));
+  // Follow only live, identified ancestors. Older orphans can share a reused parent PID.
+  for (const parent of live) {
+    for (const entry of processes) {
+      if (
+        entry.parentPid === parent.pid &&
+        entry.created >= parent.created &&
+        !seen.has(entry.pid)
+      ) {
+        app.owned.set(entry.pid, entry);
+        seen.add(entry.pid);
+        live.push(entry);
+      }
+    }
+  }
+  app.live = live;
+  return live;
+}
+
+const isDesktopProcess = (app, { path }) => path?.toLowerCase() === app.desktopPath.toLowerCase();
+
+async function updateOwnedProcesses(processes, action) {
+  const actions = [];
+  // Encoded PowerShell commands share the Windows process command-line limit.
+  const batchSize = 16;
+  for (let offset = 0; offset < processes.length; offset += batchSize) {
+    const batch = processes.slice(offset, offset + batchSize);
+    const ids = Buffer.from(JSON.stringify(batch)).toString("base64");
+    const result = await windowsJson(`
+$targets = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${ids}')) | ConvertFrom-Json
+$actions = @(foreach ($target in $targets) {
+  $process = Get-Process -Id $target.pid -ErrorAction SilentlyContinue
+  if (!$process) { continue }
+  try {
+    # CIM timestamps have microsecond precision. Use the same process object to check and act.
+    $ticks = $process.StartTime.ToUniversalTime().Ticks
+    if ([Math]::Abs($ticks - [long]$target.created) -ge 10 -or $process.Path -ne $target.path) { continue }
+    ${action === "close" ? "$changed = $process.CloseMainWindow()" : "$process.Kill(); $changed = $true"}
+    [pscustomobject]@{pid = $target.pid; changed = $changed}
+  } catch {
+    if (!$process.HasExited) { throw }
+  } finally {
+    $process.Dispose()
+  }
+})
+ConvertTo-Json -Compress -InputObject $actions`);
+    actions.push(...result);
+  }
+  return actions;
+}
+
+async function stopAcceptanceDesktop(app) {
+  if (!app?.child.pid) return;
+  let graceful;
+  let failure;
+  try {
+    const live = await ownedProcesses(app);
+    const native = app.desktop ?? live.find((entry) => isDesktopProcess(app, entry));
+    if (native && live.some((entry) => sameProcess(native, entry))) {
+      graceful = await updateOwnedProcesses([native], "close");
+      assert.ok(graceful[0]?.changed, `close native A window ${native.pid}`);
+      await until(
+        async () => {
+          const current = await ownedProcesses(app);
+          return !current.some((entry) => sameProcess(native, entry));
+        },
+        "native A window exit",
+        4000,
+      );
+    }
+  } catch (error) {
+    failure = error;
+  }
+  let forced;
+  try {
+    try {
+      await ownedProcesses(app);
+    } catch (error) {
+      failure ??= error;
+    }
+    forced = await updateOwnedProcesses(
+      (app.live ?? []).filter(({ pid }) => pid !== app.child.pid).reverse(),
+      "kill",
+    );
+  } finally {
+    if (!exited(app)) {
+      app.child.kill();
+      await until(() => exited(app), "A launcher termination", 4000);
+    }
+  }
+  await until(async () => !(await ownedProcesses(app)).length, "owned A process tree exit", 5000);
+  console.log(
+    "T07 desktop cleanup",
+    JSON.stringify({
+      launcherPid: app.child.pid,
+      launcherExit: app.exit,
+      ownedPids: [...app.owned.keys()],
+      graceful,
+      forced,
+      remaining: [],
+    }),
+  );
+  if (failure) throw failure;
 }
 
 async function discoveryThreads(pid) {
@@ -1418,19 +1611,30 @@ async function replaceNetworkState(path, sample) {
   return changeAt;
 }
 
-async function withDiscoveryFixture(peerExe, verify, { fault, recovery = false } = {}) {
+async function withDiscoveryFixture(peerExe, verify, { fault, recovery = false, acceptance } = {}) {
+  if (acceptance) {
+    const vite = await tcpListeners(1420);
+    console.log("T07 TCP 1420 before launch", JSON.stringify(vite));
+    if (acceptance !== "debug-exe") assert.deepEqual(vite, [], "TCP 1420 already occupied");
+  }
   const debugPort = await freeDebugPort();
   const temp = await realpath(tmpdir());
-  const prefix = recovery ? "local-first-t06-" : fault ? "local-first-t05-" : "local-first-t04-";
+  const task = acceptance ? "t07" : recovery ? "t06" : fault ? "t05" : "t04";
+  const prefix = `local-first-${task}-`;
   const profile = await mkdtemp(join(temp, prefix));
   const observers = [];
   const sender = createSocket("udp4");
+  const peers = new Set();
   let app;
-  let peer;
-  let newPeer;
+  let port;
   let cdp;
   let failure;
   const cleanupErrors = [];
+  function launchFixturePeer(peerPort) {
+    const peer = launchPeer(resolve(peerExe), peerPort);
+    peers.add(peer);
+    return peer;
+  }
   async function observeNetwork() {
     const observer = createSocket({ type: "udp4", reuseAddr: true });
     observers.push(observer);
@@ -1441,7 +1645,9 @@ async function withDiscoveryFixture(peerExe, verify, { fault, recovery = false }
     return { port, packets, goodbyes };
   }
   try {
-    const { port, packets, goodbyes } = await observeNetwork();
+    const network = await observeNetwork();
+    const { packets, goodbyes } = network;
+    port = network.port;
     const newNetwork = recovery ? await observeNetwork() : undefined;
     await bind(sender, loopback);
     sender.setMulticastInterface(loopback);
@@ -1456,13 +1662,20 @@ async function withDiscoveryFixture(peerExe, verify, { fault, recovery = false }
     }
     const statePath = recovery ? join(profile, "network-state") : undefined;
     if (statePath) await replaceNetworkState(statePath, `online ${port} 0`);
-    app = launchDesktop(profile, debugPort, {
-      [discoveryPort]: String(port),
-      [faultDirectory]: marker || recovery ? faults : undefined,
-      [networkStateFile]: statePath,
-    });
-    peer = launchPeer(resolve(peerExe), port);
-    const instanceId = await peer.waitFor("WAITING");
+    app = launchDesktop(
+      profile,
+      debugPort,
+      {
+        [discoveryPort]: String(port),
+        [faultDirectory]: marker || recovery ? faults : undefined,
+        [networkStateFile]: statePath,
+      },
+      acceptance,
+    );
+    const startPeer = () => launchFixturePeer(port);
+    const peer = startPeer();
+    const waiting = await peer.waitForMessage("WAITING");
+    const instanceId = waiting.payload;
     assert.match(instanceId, uuid);
     const pid = app.child.pid;
     assert.notEqual(pid, peer.child.pid);
@@ -1470,6 +1683,7 @@ async function withDiscoveryFixture(peerExe, verify, { fault, recovery = false }
       "launch",
       JSON.stringify({
         fault,
+        variant: acceptance,
         aPid: pid,
         bPid: peer.child.pid,
         udpPort: port,
@@ -1479,11 +1693,31 @@ async function withDiscoveryFixture(peerExe, verify, { fault, recovery = false }
         bInstanceId: instanceId,
       }),
     );
-    cdp = await attach(app, debugPort);
+    let desktopDeadline;
+    let desktopPid = pid;
+    if (acceptance) {
+      desktopDeadline = app.launchedAt + (acceptance === "dev" ? 300_000 : 30_000);
+      let nextProcessCheck = 0;
+      cdp = await attach(app, debugPort, {
+        timeout: Math.max(0, desktopDeadline - performance.now()),
+        inspect: async () => {
+          if (performance.now() < nextProcessCheck) return;
+          await ownedProcesses(app);
+          nextProcessCheck = performance.now() + 500;
+        },
+      });
+      const owned = await ownedProcesses(app);
+      const desktops = owned.filter((entry) => isDesktopProcess(app, entry));
+      assert.equal(desktops.length, 1, `native A in launcher ${pid} tree: ${app.desktopPath}`);
+      [app.desktop] = desktops;
+      desktopPid = app.desktop.pid;
+    } else {
+      cdp = await attach(app, debugPort);
+    }
     let recoveryFixture;
     if (newNetwork) {
       assert.notEqual(newNetwork.port, port);
-      newPeer = launchPeer(resolve(peerExe), newNetwork.port);
+      const newPeer = launchFixturePeer(newNetwork.port);
       const newInstanceId = await newPeer.waitFor("WAITING");
       assert.match(newInstanceId, uuid);
       assert.notEqual(newInstanceId, instanceId);
@@ -1513,25 +1747,70 @@ async function withDiscoveryFixture(peerExe, verify, { fault, recovery = false }
       marker,
       instanceId,
       recoveryFixture,
+      desktopPid,
+      desktopDeadline,
+      startPeer,
+      waiting,
     });
   } catch (error) {
     failure = error;
   } finally {
     cdp?.close();
     const results = await Promise.allSettled([
-      stopDesktop(app),
-      stopProcess(peer, "B", () => peer.send("STOP")),
-      stopProcess(newPeer, "B1", () => newPeer.send("STOP")),
+      acceptance ? stopAcceptanceDesktop(app) : stopDesktop(app),
+      ...[...peers].map((peer) =>
+        stopProcess(peer, `B ${peer.child.pid}`, () => peer.send("STOP")),
+      ),
       ...observers.map(closeSocket),
       closeSocket(sender),
     ]);
     cleanupErrors.push(
       ...results.filter(({ status }) => status === "rejected").map(({ reason }) => reason),
     );
+    let profileRemoved = false;
     try {
       await removeProfile(profile, temp, prefix);
+      profileRemoved = true;
     } catch (error) {
       cleanupErrors.push(error);
+    }
+    if (acceptance) {
+      if (app)
+        console.log(
+          "T07 launcher output",
+          JSON.stringify({ stdout: app.stdout, stderr: app.stderr }),
+        );
+      try {
+        const vite = await tcpListeners(1420);
+        const cdpListeners = await tcpListeners(debugPort);
+        const udp = await netstat("udp");
+        const peerExits = [...peers].map((peer) => ({ pid: peer.child.pid, exit: peer.exit }));
+        const udpOwners = [process.pid, app?.desktop?.pid, ...peerExits.map(({ pid }) => pid)];
+        const udpEndpointsLeft = udpOwners
+          .filter(Boolean)
+          .flatMap((pid) => udpEndpoints(udp, pid, port));
+        console.log(
+          "T07 fixture cleanup",
+          JSON.stringify({
+            vite,
+            cdpListeners,
+            udpEndpointsLeft,
+            observerPid: process.pid,
+            peerExits,
+            profile,
+            profileRemoved,
+          }),
+        );
+        assert.deepEqual(cdpListeners, [], "CDP still listening after cleanup");
+        assert.deepEqual(udpEndpointsLeft, [], "fixture UDP endpoints after cleanup");
+        assert.ok(
+          peerExits.every(({ exit }) => exit),
+          "B process still running after cleanup",
+        );
+        if (acceptance !== "debug-exe") assert.deepEqual(vite, [], "TCP 1420 after cleanup");
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
     }
   }
   if (cleanupErrors.length) {
@@ -2123,16 +2402,358 @@ async function assertDiscoverySync({
   await assertStatusSnapshotRenders(cdp, finalSnapshot, current.timeOrigin);
 }
 
+function logAcceptance(stage, details) {
+  console.log(`T07 ${stage}`, JSON.stringify(details));
+}
+
+async function discoverLifecyclePeer(
+  fixture,
+  { label, peer, waiting, timeOrigin, firstA, readyA },
+) {
+  const { cdp, desktopPid, packets, port } = fixture;
+  const instanceId = waiting.payload;
+  const bPid = peer.child.pid;
+  const aDevice = firstA.device;
+  assert.match(instanceId, uuid);
+  assert.notEqual(instanceId, aDevice.instanceId);
+  assert.notEqual(bPid, desktopPid);
+  const aObserved = observePage(
+    cdp,
+    (page) => page.timeOrigin === timeOrigin && page.status === "运行中" && page.rows.length === 1,
+    `${label} rendered on A`,
+    5500,
+  );
+  const goAt = performance.now();
+  const start = async () => {
+    peer.send("GO");
+    return peer.waitForMessage("RUNNING", 5000, goAt);
+  };
+  const [a, bRunning, bFound, firstB] = await Promise.all([
+    aObserved,
+    start(),
+    peerFound(peer, goAt),
+    until(() => announcedAfter(packets, instanceId, goAt), `${label} first UDP announcement`, 5000),
+  ]);
+  const aSnapshot = await readSnapshot(cdp);
+  const bSnapshot = await peerSnapshot(peer);
+  const bDevice = firstB.device;
+  const readyAt = Math.max(readyA, bRunning.observedAt);
+  const aRawMs = a.observedAt - readyAt;
+  const bRawMs = bFound.observedAt - readyAt;
+  const aMs = Math.max(0, aRawMs);
+  const bMs = Math.max(0, bRawMs);
+  const udp = await netstat("udp");
+  const aEndpoints = udpEndpoints(udp, desktopPid, port);
+  const bEndpoints = udpEndpoints(udp, bPid, port);
+  logAcceptance("bidirectional", {
+    label,
+    desktopPid,
+    bPid,
+    readyA,
+    waiting,
+    goAt,
+    bRunning,
+    readyAt,
+    a,
+    bFound,
+    firstB,
+    aRawMs,
+    bRawMs,
+    aMs,
+    bMs,
+    slowerMs: Math.max(aMs, bMs),
+    aEndpoints,
+    bEndpoints,
+    aSnapshot,
+    bSnapshot,
+  });
+  assert.equal(aEndpoints.length, 1);
+  assert.equal(bEndpoints.length, 1);
+  assert.deepEqual(aSnapshot.status, { kind: "running" });
+  assert.deepEqual(bSnapshot.status, { kind: "running" });
+  assert.deepEqual(aSnapshot.peers, [bDevice]);
+  assert.deepEqual(bFound.snapshot, bSnapshot);
+  assert.deepEqual(bSnapshot.peers, [aDevice]);
+  assert.equal(aSnapshot.localName, aDevice.displayName);
+  assert.equal(a.page.name, aDevice.displayName);
+  assert.equal(bSnapshot.localName, bDevice.displayName);
+  assert.equal(aDevice.platform, "Windows");
+  assert.equal(bDevice.platform, "Windows");
+  assert.ok(a.page.nameVisible && a.page.statusVisible && a.page.countVisible);
+  assert.equal(a.page.status, "运行中");
+  assert.equal(a.page.alertVisible, false);
+  assert.deepEqual(a.page.rows, uiRows([bDevice]));
+  assert.equal(a.page.count, "在线设备（1）");
+  assert.ok(Number.isFinite(Number(bRunning.payload)) && Number.isFinite(bFound.unixMs));
+  assert.ok(aMs <= 5000 && bMs <= 5000, `${label}: A <- B ${aMs} ms, B <- A ${bMs} ms`);
+  return { a, aSnapshot, bSnapshot, bDevice };
+}
+
+async function assertLifecycleChange(cdp, before, page, peers, label) {
+  const snapshot = await readSnapshot(cdp);
+  const probe = await readProbe(cdp);
+  const [listenerId] = before.probe.activeIds;
+  const dispatched = probe.windowDispatches.slice(before.probe.windowDispatches.length);
+  const callbacks = probe.appCallbacks.slice(before.probe.appCallbacks.length);
+  logAcceptance("visible change", { label, page, snapshot, dispatched, callbacks });
+  assert.equal(page.timeOrigin, before.probe.timeOrigin);
+  assert.equal(probe.timeOrigin, page.timeOrigin);
+  assert.deepEqual(probe.activeIds, [listenerId]);
+  assert.deepEqual(probe.dispatchIds, []);
+  assert.deepEqual(snapshot, { ...before.snapshot, sequence: before.snapshot.sequence + 1, peers });
+  assert.deepEqual(dispatched, [snapshot]);
+  assert.equal(callbacks.length, 1);
+  assert.equal(callbacks[0].id, listenerId);
+  assert.deepEqual(callbacks[0].payload, snapshot);
+  assert.equal(page.name, snapshot.localName);
+  if (!peers.length) assertHealthyEmpty(page, snapshot);
+  return { snapshot, probe };
+}
+
+async function assertOfflineLifecycle(fixture, variant) {
+  const {
+    app,
+    peer,
+    waiting,
+    cdp,
+    port,
+    debugPort,
+    packets,
+    goodbyes,
+    desktopPid,
+    desktopDeadline,
+    startPeer,
+  } = fixture;
+  const expectedOrigin = variant === "release" ? releaseOrigin : devUrl;
+  const initial = await observePage(
+    cdp,
+    (page) => page.status === "运行中" && new URL(page.url).origin === expectedOrigin,
+    `healthy A document at ${expectedOrigin} (attached at ${cdp.attachedUrl})`,
+    Math.max(0, desktopDeadline - performance.now()),
+  );
+  assert.ok(initial.observedAt <= desktopDeadline, "A exceeded the startup deadline");
+  const [initialSnapshot, firstA, vite, owned] = await Promise.all([
+    readSnapshot(cdp),
+    until(() => packets[0], "initial A announcement", 5000),
+    tcpListeners(1420),
+    ownedProcesses(app),
+  ]);
+  const aDevice = firstA.device;
+  const readyA = Math.max(initial.observedAt, firstA.receivedAt);
+  const viteOwners = owned.filter(({ pid }) => vite.some((listener) => listener.pid === pid));
+  logAcceptance("native A ready", {
+    variant,
+    command: variant === "dev" ? 'cmd.exe /d /s /c "pnpm tauri dev"' : app.desktopPath,
+    desktop: app.desktop,
+    attachedUrl: cdp.attachedUrl,
+    initial,
+    initialSnapshot,
+    firstA,
+    readyA,
+    udpPort: port,
+    group,
+    debugPort,
+    vite,
+    viteOwners,
+  });
+  assertHealthyEmpty(initial.page, initialSnapshot);
+  assert.ok(initial.page.nameVisible && initial.page.statusVisible && initial.page.countVisible);
+  assert.match(aDevice.displayName, /^Windows · [A-F0-9]{4}$/u);
+  assert.equal(aDevice.displayName, initialSnapshot.localName);
+  assert.equal(aDevice.displayName, initial.page.name);
+  assert.equal(aDevice.platform, "Windows");
+  if (variant === "release") {
+    assert.deepEqual(vite, [], "Release must run with Vite off");
+  } else {
+    assert.deepEqual(
+      vite.map(({ address }) => address),
+      [`${loopback}:1420`],
+    );
+    if (variant === "dev") assert.equal(viteOwners.length, 1, "Vite belongs to this dev launch");
+  }
+  await assertDesktopAndLoopback(desktopPid, debugPort);
+  await assertSingleEndpoint(desktopPid, port);
+
+  const b0 = await discoverLifecyclePeer(fixture, {
+    label: "B0",
+    peer,
+    waiting,
+    timeOrigin: initial.page.timeOrigin,
+    firstA,
+    readyA,
+  });
+  await cdp.command("Page.enable");
+  await cdp.command("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(${installProbe.toString()})(false)`,
+  });
+  const timeOrigin = await reload(cdp, b0.a.page.timeOrigin);
+  const afterReload = await rendered(cdp, timeOrigin, [b0.bDevice]);
+  const probe = await readProbe(cdp);
+  const reads = requestsFor(probe, "snapshot");
+  assert.equal(reads.length, 1);
+  assert.deepEqual(reads[0].result, b0.aSnapshot);
+  assert.equal(probe.timeOrigin, timeOrigin);
+  assert.deepEqual(probe.windowDispatches, []);
+  assert.deepEqual(probe.appCallbacks, []);
+  const listener = assertWindowListener(probe, variant !== "release");
+  assert.ok(listener.at <= reads[0].requestedAt);
+  assert.deepEqual(afterReload, { ...b0.a.page, timeOrigin });
+  assert.deepEqual(await peerSnapshot(peer), b0.bSnapshot);
+  assert.ok((await ownedProcesses(app)).some((entry) => sameProcess(app.desktop, entry)));
+  await assertSingleEndpoint(desktopPid, port);
+  logAcceptance("reload", {
+    desktopPid,
+    before: b0.a.page,
+    after: afterReload,
+    probe,
+    bSnapshot: b0.bSnapshot,
+  });
+
+  const peerGoodbyes = (id) => goodbyes.filter(({ instanceId }) => instanceId === id);
+  const normalPage = observeRendered(cdp, timeOrigin, [], "运行中", 5000);
+  const stopAt = performance.now();
+  const stop = async () => {
+    peer.send("STOP");
+    return until(() => peer.exit, "B0 normal exit", 5000);
+  };
+  const [normal, normalExit, goodbye] = await Promise.all([
+    normalPage,
+    stop(),
+    until(() => peerGoodbyes(b0.bDevice.instanceId)[0], "B0 UDP goodbye", 5000),
+  ]);
+  const normalRawMs = normal.observedAt - goodbye.receivedAt;
+  const normalMs = Math.max(0, normalRawMs);
+  logAcceptance("normal offline", { stopAt, normalExit, goodbye, normal, normalRawMs, normalMs });
+  assert.equal(normalExit.code, 0);
+  assert.equal(normalExit.signal, null);
+  assert.ok(normalMs <= 1000, `B0 goodbye to empty DOM: ${normalMs} ms`);
+  const normalChange = await assertLifecycleChange(
+    cdp,
+    { snapshot: b0.aSnapshot, probe },
+    normal.page,
+    [],
+    "B0 offline",
+  );
+  await sleep(Math.max(0, goodbye.receivedAt + 4000 - performance.now()));
+  const b0Goodbyes = peerGoodbyes(b0.bDevice.instanceId);
+  const b0Later = announcedAfter(packets, b0.bDevice.instanceId, goodbye.receivedAt);
+  assert.deepEqual(b0Goodbyes, [goodbye]);
+  assert.equal(b0Later, undefined);
+  assertHealthyEmpty(await readUi(cdp), await readSnapshot(cdp));
+  const quiet = await readProbe(cdp);
+  assert.deepEqual(quiet.appCallbacks, normalChange.probe.appCallbacks);
+  assert.deepEqual(quiet.windowDispatches, normalChange.probe.windowDispatches);
+  logAcceptance("after goodbye", {
+    observedMs: performance.now() - goodbye.receivedAt,
+    goodbyeCount: b0Goodbyes.length,
+    laterAnnouncements: 0,
+  });
+
+  const peer1 = startPeer();
+  const b1 = await discoverLifecyclePeer(fixture, {
+    label: "B1",
+    peer: peer1,
+    waiting: await peer1.waitForMessage("WAITING"),
+    timeOrigin,
+    firstA,
+    readyA,
+  });
+  const b1Change = await assertLifecycleChange(
+    cdp,
+    normalChange,
+    b1.a.page,
+    [b1.bDevice],
+    "B1 online",
+  );
+  const afterJoin = performance.now();
+  const heartbeat = await until(
+    () => announcedAfter(packets, b1.bDevice.instanceId, afterJoin),
+    "B1 new UDP heartbeat",
+    5000,
+  );
+  await until(() => performance.now() >= heartbeat.receivedAt + 1500, "B1 termination phase", 2500);
+  const crashPage = observeRendered(cdp, timeOrigin, [], "运行中", 15_000);
+  const killAt = performance.now();
+  const terminate = async () => {
+    assert.equal(peer1.child.kill(), true);
+    return until(() => peer1.exit, "B1 forced exit", 5000);
+  };
+  const [crash, crashExit] = await Promise.all([crashPage, terminate()]);
+  const lastB1 = packets.findLast(({ device }) => device.instanceId === b1.bDevice.instanceId);
+  const killAfterMs = killAt - lastB1.receivedAt;
+  const crashMs = crash.observedAt - lastB1.receivedAt;
+  const b1Goodbyes = peerGoodbyes(b1.bDevice.instanceId);
+  logAcceptance("forced offline", {
+    heartbeat,
+    lastB1,
+    killAt,
+    killAfterMs,
+    crashExit,
+    goodbyeCount: b1Goodbyes.length,
+    crash,
+    crashMs,
+  });
+  assert.equal(crashExit.code, null);
+  assert.equal(crashExit.signal, "SIGTERM");
+  assert.ok(
+    killAfterMs >= 1000 && killAfterMs <= 2500,
+    `B1 terminated ${killAfterMs} ms after last announcement`,
+  );
+  assert.deepEqual(b1Goodbyes, []);
+  assert.ok(
+    crashMs >= 12_000 && crashMs <= 13_000,
+    `B1 last announcement to empty DOM: ${crashMs} ms`,
+  );
+  const crashChange = await assertLifecycleChange(cdp, b1Change, crash.page, [], "B1 offline");
+
+  const peer2 = startPeer();
+  const b2 = await discoverLifecyclePeer(fixture, {
+    label: "B2",
+    peer: peer2,
+    waiting: await peer2.waitForMessage("WAITING"),
+    timeOrigin,
+    firstA,
+    readyA,
+  });
+  await assertLifecycleChange(cdp, crashChange, b2.a.page, [b2.bDevice], "B2 online");
+  assert.deepEqual(peerGoodbyes(b1.bDevice.instanceId), []);
+  assert.ok((await ownedProcesses(app)).some((entry) => sameProcess(app.desktop, entry)));
+  const ids = [
+    aDevice.instanceId,
+    b0.bDevice.instanceId,
+    b1.bDevice.instanceId,
+    b2.bDevice.instanceId,
+  ];
+  assert.equal(new Set(ids).size, 4);
+  logAcceptance("lifecycle", {
+    variant,
+    desktopPid,
+    bPids: [peer.child.pid, peer1.child.pid, peer2.child.pid],
+    ids,
+    timeOrigin,
+  });
+}
+
 async function main() {
   assert.equal(process.platform, "win32", "this acceptance test uses Windows and WebView2");
-  const [, , peerExe, mode] = process.argv;
+  const [, , peerExe, mode, variant, ...extra] = process.argv;
   assert.ok(
-    peerExe && (mode === undefined || mode === "--retry" || mode === "--recovery"),
-    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--retry|--recovery]",
+    peerExe &&
+      !extra.length &&
+      (mode === "--acceptance"
+        ? ["dev", "release", "debug-exe"].includes(variant)
+        : variant === undefined && [undefined, "--retry", "--recovery"].includes(mode)),
+    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--retry|--recovery|--acceptance <dev|release|debug-exe>]",
   );
-  await Promise.all([access(executable), access(peerExe)]);
+  await access(peerExe);
+  if (variant !== "dev") await access(variant === "release" ? releaseExecutable : executable);
 
-  if (mode === "--retry") {
+  if (mode === "--acceptance") {
+    await withDiscoveryFixture(peerExe, (fixture) => assertOfflineLifecycle(fixture, variant), {
+      acceptance: variant,
+    });
+    console.log(`T07 Windows offline lifecycle passed (${variant})`);
+  } else if (mode === "--retry") {
     for (const fault of ["network", "bind", "send"]) {
       await withDiscoveryFixture(peerExe, (fixture) => assertFaultRetry(fixture, fault), { fault });
     }

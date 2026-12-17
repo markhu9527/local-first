@@ -1,4 +1,5 @@
 use std::ffi::OsStr;
+use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 
@@ -22,14 +23,24 @@ pub(crate) struct DiscoveryState {
 
 struct DiscoveryRuntime {
     config: Option<DiscoveryConfig>,
+    interfaces: Vec<Ipv4Addr>,
     service: DiscoveryService,
 }
 
 impl DiscoveryRuntime {
     #[cfg(windows)]
-    fn apply_network_change(&mut self, config: Option<DiscoveryConfig>) {
+    fn apply_network_change(&mut self, config: Option<DiscoveryConfig>, interfaces: Vec<Ipv4Addr>) {
         self.config = config;
-        self.service.recover_network(config);
+        self.interfaces = interfaces;
+        self.service
+            .recover_network_on_interfaces(config, &self.interfaces);
+    }
+
+    fn retry(&mut self) -> DiscoverySnapshot {
+        match self.config {
+            Some(config) => self.service.retry_on_interfaces(config, &self.interfaces),
+            None => self.service.snapshot(),
+        }
     }
 }
 
@@ -85,6 +96,7 @@ pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Erro
     });
     let runtime = Arc::new(Mutex::new(DiscoveryRuntime {
         config: Some(config),
+        interfaces: vec![config.interface],
         service,
     }));
     app.manage(DiscoveryState {
@@ -126,11 +138,7 @@ pub(crate) fn discovery_snapshot(state: State<'_, DiscoveryState>) -> DiscoveryS
 
 #[tauri::command]
 pub(crate) fn discovery_retry(state: State<'_, DiscoveryState>) -> DiscoverySnapshot {
-    let mut runtime = state.runtime.lock().expect("设备发现服务锁已损坏");
-    match runtime.config {
-        Some(config) => runtime.service.retry(config),
-        None => runtime.service.snapshot(),
-    }
+    state.runtime.lock().expect("设备发现服务锁已损坏").retry()
 }
 
 pub(crate) fn on_run_event(app: &tauri::AppHandle, event: RunEvent) {

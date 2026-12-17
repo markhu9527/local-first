@@ -203,7 +203,9 @@ impl Drop for PeerProcess {
 }
 
 fn observer() -> (UdpSocket, u16) {
-    let socket = open_socket(DiscoveryConfig::loopback(0)).unwrap();
+    let socket = open_socket(DiscoveryConfig::loopback(0), &[Ipv4Addr::LOCALHOST])
+        .unwrap()
+        .socket;
     let port = socket.local_addr().unwrap().port();
     (socket, port)
 }
@@ -257,6 +259,36 @@ fn loopback_sender(source: Ipv4Addr) -> UdpSocket {
 fn assert_single_peer(snapshot: &DiscoverySnapshot, peer: &DeviceInfo) {
     assert_eq!(snapshot.status, DiscoveryStatus::Running);
     assert_eq!(snapshot.peers.as_slice(), std::slice::from_ref(peer));
+}
+
+#[test]
+fn unavailable_interface_does_not_stop_other_multicast_interfaces() {
+    let (observer, port) = observer();
+    let (tx, events) = mpsc::channel();
+    let mut service = DiscoveryService::new(move |snapshot| tx.send(snapshot).unwrap());
+    let config = DiscoveryConfig {
+        port,
+        ..DiscoveryConfig::default()
+    };
+    let interfaces = [Ipv4Addr::BROADCAST, Ipv4Addr::LOCALHOST];
+
+    service.recover_network_on_interfaces(Some(config), &interfaces);
+    assert_eq!(
+        events.recv_timeout(READY_TIMEOUT).unwrap().status,
+        DiscoveryStatus::Running
+    );
+    let (_, device) = announcement(&observer, Instant::now() + FIRST_PACKET_TIMEOUT);
+    assert_eq!(device, service.shared.local);
+
+    service.stop();
+    let (_, source, packet) = receive_packet(&observer, Instant::now() + FIRST_PACKET_TIMEOUT);
+    assert_eq!(source.ip(), Ipv4Addr::LOCALHOST);
+    assert_eq!(
+        decode_packet(&packet),
+        Some(Message::Goodbye {
+            instance_id: device.instance_id
+        })
+    );
 }
 
 #[test]
@@ -709,7 +741,8 @@ fn oversized_datagram_keeps_receiving() {
     let mut bytes = encode_announce(&oversized).unwrap();
     bytes.resize(600, b' ');
     let group = SocketAddr::from((MULTICAST_GROUP, port));
-    assert_eq!(socket.send_to(&bytes, group).unwrap(), bytes.len());
+    let sender = loopback_sender(Ipv4Addr::LOCALHOST);
+    assert_eq!(sender.send_to(&bytes, group).unwrap(), bytes.len());
     let (_, source, received) = receive_packet(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
     assert_eq!(source.ip(), Ipv4Addr::LOCALHOST);
     assert_eq!(received, bytes);

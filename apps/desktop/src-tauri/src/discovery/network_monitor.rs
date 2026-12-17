@@ -74,6 +74,17 @@ impl NetworkSample {
             last_wake,
         }
     }
+
+    fn multicast_interfaces(&self) -> Vec<Ipv4Addr> {
+        if self.adapters.is_empty() {
+            return self.config.iter().map(|config| config.interface).collect();
+        }
+        // Winsock interprets addresses in 0.0.0.0/8 as interface indices.
+        self.adapters
+            .iter()
+            .map(|adapter| Ipv4Addr::from(adapter.index))
+            .collect()
+    }
 }
 
 pub(super) enum NetworkSource {
@@ -335,7 +346,8 @@ impl NetworkMonitor {
                             break;
                         }
                         if let Some(sample) = &previous {
-                            runtime.apply_network_change(sample.config);
+                            runtime
+                                .apply_network_change(sample.config, sample.multicast_interfaces());
                         } else {
                             let _ = runtime.service.start(initial);
                         }
@@ -384,6 +396,22 @@ mod tests {
             adapters,
             last_wake,
         ))
+    }
+
+    #[test]
+    fn windows_discovery_uses_each_eligible_interface() {
+        let ethernet = adapter(18, Ipv4Addr::new(192, 168, 31, 63), 25);
+        let tunnel = adapter(24, Ipv4Addr::new(198, 18, 0, 1), 5);
+        let wifi = adapter(32, Ipv4Addr::new(192, 168, 31, 249), 35);
+        let sample = samples(vec![tunnel.clone(), wifi, ethernet, tunnel], None).unwrap();
+        assert_eq!(
+            sample.multicast_interfaces(),
+            [18, 24, 32].map(Ipv4Addr::from)
+        );
+        let loopback = parse_loopback_sample("online 45173 7\n").unwrap();
+        assert_eq!(loopback.multicast_interfaces(), [Ipv4Addr::LOCALHOST]);
+        let offline = parse_loopback_sample("offline 8\n").unwrap();
+        assert!(offline.multicast_interfaces().is_empty());
     }
 
     #[test]

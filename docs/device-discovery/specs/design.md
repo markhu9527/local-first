@@ -25,6 +25,8 @@
 
 首版在允许组播的同一 IPv4 网段内验证。各实例约定相同的组播地址和 UDP 端口，将[组播 TTL](https://doc.rust-lang.org/std/net/struct.UdpSocket.html#method.set_multicast_ttl_v4) 设为 1。若网络隔离了设备或过滤了组播，列表可能为空。界面应区分“暂未发现设备”和本机能检测到的监听错误。
 
+Windows 端用一个 UDP 套接字加入当前可用的 IPv4 组播接口，并在每个成功加入的接口上发送公告。单个网卡暂时不可用时，其他接口继续收发。其他桌面平台沿用系统默认组播接口。[Windows 组播接口选择](https://learn.microsoft.com/en-us/windows/win32/api/ws2ipdef/ns-ws2ipdef-ip_mreq)
+
 以 20 台设备同时运行、每条公告最多 256 字节估算，稳定运行时整个网段平均每秒发送约 7 条公告，应用数据约 1.7 KB。只要列表未变，周期心跳就不会触发前端更新。
 
 ### 报文与设备标识

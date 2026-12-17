@@ -8,7 +8,7 @@ mod transport;
 mod loopback_tests;
 
 use std::io::{self, ErrorKind};
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use peers::PeerTable;
 use protocol::{Message, decode_packet, encode_announce, encode_goodbye};
-use transport::{MULTICAST_GROUP, SOCKET_TIMEOUT, open_socket, send_announcement};
+use transport::{DiscoverySocket, SOCKET_TIMEOUT, open_socket};
 
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(3);
 const EXPIRY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -200,6 +200,14 @@ impl DiscoveryService {
 
     /// 收发线程建立后返回，首份公告发送成功后状态变为 `Running`。
     pub fn start(&mut self, config: DiscoveryConfig) -> io::Result<()> {
+        self.start_on_interfaces(config, &[config.interface])
+    }
+
+    fn start_on_interfaces(
+        &mut self,
+        config: DiscoveryConfig,
+        interfaces: &[Ipv4Addr],
+    ) -> io::Result<()> {
         if self.worker.is_some() {
             return Err(io::Error::new(
                 ErrorKind::AlreadyExists,
@@ -207,7 +215,7 @@ impl DiscoveryService {
             ));
         }
         self.shared.reset(DiscoveryStatus::Starting);
-        match self.spawn_worker(config) {
+        match self.spawn_worker(config, interfaces) {
             Ok(worker) => {
                 self.worker = Some(worker);
                 Ok(())
@@ -223,19 +231,40 @@ impl DiscoveryService {
 
     /// 回收失败的收发线程，使用同一实例重新启动并返回最新快照。
     pub fn retry(&mut self, config: DiscoveryConfig) -> DiscoverySnapshot {
+        self.retry_on_interfaces(config, &[config.interface])
+    }
+
+    /// 通过当前网卡重试，同一组网卡复用发现端口。
+    pub fn retry_on_interfaces(
+        &mut self,
+        config: DiscoveryConfig,
+        interfaces: &[Ipv4Addr],
+    ) -> DiscoverySnapshot {
         let snapshot = self.snapshot();
         if !matches!(snapshot.status, DiscoveryStatus::Failed { .. }) {
             return snapshot;
         }
 
-        self.recover_network(Some(config))
+        self.recover_network_on_interfaces(Some(config), interfaces)
     }
 
     /// 等待旧线程退出并清空列表，在当前网络上重建同一实例的发现会话。
     pub fn recover_network(&mut self, config: Option<DiscoveryConfig>) -> DiscoverySnapshot {
+        let interfaces = config
+            .as_ref()
+            .map_or(&[][..], |config| std::slice::from_ref(&config.interface));
+        self.recover_network_on_interfaces(config, interfaces)
+    }
+
+    /// 在一个套接字上加入所选 IPv4 网卡，并通过成功加入的网卡收发公告。
+    pub fn recover_network_on_interfaces(
+        &mut self,
+        config: Option<DiscoveryConfig>,
+        interfaces: &[Ipv4Addr],
+    ) -> DiscoverySnapshot {
         self.stop_worker(WorkerSignal::Rebuild);
         if let Some(config) = config {
-            let _ = self.start(config);
+            let _ = self.start_on_interfaces(config, interfaces);
         } else {
             self.shared.reset(DiscoveryStatus::Failed {
                 message: "无可用网络".into(),
@@ -260,21 +289,21 @@ impl DiscoveryService {
         }
     }
 
-    fn spawn_worker(&self, config: DiscoveryConfig) -> io::Result<Worker> {
+    fn spawn_worker(&self, config: DiscoveryConfig, interfaces: &[Ipv4Addr]) -> io::Result<Worker> {
         if config.port == 0 {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "设备发现端口必须大于 0",
             ));
         }
-        let socket = open_socket(config)?;
+        let socket = open_socket(config, interfaces)?;
         let shared = Arc::clone(&self.shared);
         let signal = Arc::new(AtomicU8::new(WorkerSignal::Run as u8));
         let worker_signal = Arc::clone(&signal);
         let thread = thread::Builder::new()
             .name("local-first-discovery".into())
             .spawn(move || {
-                if let Err(message) = run_discovery(&shared, socket, config, &worker_signal)
+                if let Err(message) = run_discovery(&shared, socket, &worker_signal)
                     && worker_signal.load(Ordering::Acquire) == WorkerSignal::Run as u8
                 {
                     shared.set_status(DiscoveryStatus::Failed { message });
@@ -295,14 +324,14 @@ impl Drop for DiscoveryService {
 
 fn run_discovery(
     shared: &Shared,
-    socket: UdpSocket,
-    config: DiscoveryConfig,
+    socket: DiscoverySocket,
     signal: &AtomicU8,
 ) -> Result<(), String> {
     let packet =
         encode_announce(&shared.local).map_err(|error| format!("无法编码本机公告：{error}"))?;
     let announce = || {
-        send_announcement(&socket, &packet, config)
+        socket
+            .announce(&packet)
             .map_err(|error| format!("无法发送设备公告：{error}"))
     };
     if signal.load(Ordering::Acquire) != WorkerSignal::Run as u8 {
@@ -338,12 +367,13 @@ fn run_discovery(
         let timeout = Duration::from_millis(timeout_ms);
         if timeout != read_timeout {
             socket
+                .socket
                 .set_read_timeout(Some(timeout))
                 .map_err(|error| format!("无法设置设备发现接收超时：{error}"))?;
             read_timeout = timeout;
         }
 
-        let received = socket.recv(&mut buffer);
+        let received = socket.socket.recv(&mut buffer);
         if signal.load(Ordering::Acquire) != WorkerSignal::Run as u8 {
             break;
         }
@@ -363,8 +393,7 @@ fn run_discovery(
     if signal.load(Ordering::Acquire) == WorkerSignal::Exit as u8
         && let Ok(packet) = encode_goodbye(shared.local.instance_id)
     {
-        let address = SocketAddr::from((MULTICAST_GROUP, config.port));
-        let _ = socket.send_to(&packet, address);
+        let _ = socket.send(&packet);
     }
     Ok(())
 }

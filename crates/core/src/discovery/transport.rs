@@ -2,14 +2,52 @@ use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::time::Duration;
 
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
 use super::DiscoveryConfig;
 
 pub(super) const MULTICAST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 42, 99);
 pub(super) const SOCKET_TIMEOUT: Duration = Duration::from_millis(200);
 
-pub(super) fn open_socket(config: DiscoveryConfig) -> io::Result<UdpSocket> {
+pub(super) struct DiscoverySocket {
+    pub(super) socket: UdpSocket,
+    config: DiscoveryConfig,
+    interfaces: Vec<Ipv4Addr>,
+}
+
+impl DiscoverySocket {
+    pub(super) fn announce(&self, packet: &[u8]) -> io::Result<()> {
+        #[cfg(debug_assertions)]
+        check_loopback_fault(self.config, "send", ErrorKind::PermissionDenied)?;
+        self.send(packet)
+    }
+
+    pub(super) fn send(&self, packet: &[u8]) -> io::Result<()> {
+        let socket = SockRef::from(&self.socket);
+        let destination = SocketAddrV4::new(MULTICAST_GROUP, self.config.port);
+        let mut sent = false;
+        let mut last_error = None;
+        for interface in &self.interfaces {
+            match socket
+                .set_multicast_if_v4(interface)
+                .and_then(|()| self.socket.send_to(packet, destination))
+            {
+                Ok(_) => sent = true,
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if sent {
+            Ok(())
+        } else {
+            Err(last_error.unwrap_or_else(|| ErrorKind::NetworkUnreachable.into()))
+        }
+    }
+}
+
+pub(super) fn open_socket(
+    config: DiscoveryConfig,
+    interfaces: &[Ipv4Addr],
+) -> io::Result<DiscoverySocket> {
     let socket_error = |error| operation_error("无法打开设备发现套接字", error);
     let socket =
         Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(socket_error)?;
@@ -17,15 +55,10 @@ pub(super) fn open_socket(config: DiscoveryConfig) -> io::Result<UdpSocket> {
     bind_socket(&socket, config).map_err(|error| {
         operation_error(&format!("无法绑定设备发现端口 {}", config.port), error)
     })?;
-    join_multicast(&socket, config).map_err(|error| {
-        let context = match error.kind() {
-            ErrorKind::NetworkDown
-            | ErrorKind::NetworkUnreachable
-            | ErrorKind::AddrNotAvailable => "无可用网络",
-            _ => "无法配置设备发现组播",
-        };
-        operation_error(context, error)
-    })?;
+    #[cfg(debug_assertions)]
+    check_loopback_fault(config, "network", ErrorKind::NetworkUnreachable)
+        .map_err(multicast_error)?;
+    let interfaces = join_multicast(&socket, interfaces).map_err(multicast_error)?;
     socket.set_multicast_loop_v4(true).map_err(socket_error)?;
     socket.set_multicast_ttl_v4(1).map_err(socket_error)?;
 
@@ -36,11 +69,25 @@ pub(super) fn open_socket(config: DiscoveryConfig) -> io::Result<UdpSocket> {
     socket
         .set_write_timeout(Some(SOCKET_TIMEOUT))
         .map_err(socket_error)?;
-    Ok(socket)
+    Ok(DiscoverySocket {
+        socket,
+        config,
+        interfaces,
+    })
 }
 
 fn operation_error(context: &str, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{context}：{error}"))
+}
+
+fn multicast_error(error: io::Error) -> io::Error {
+    let context = match error.kind() {
+        ErrorKind::NetworkDown | ErrorKind::NetworkUnreachable | ErrorKind::AddrNotAvailable => {
+            "无可用网络"
+        }
+        _ => "无法配置设备发现组播",
+    };
+    operation_error(context, error)
 }
 
 fn bind_socket(socket: &Socket, config: DiscoveryConfig) -> io::Result<()> {
@@ -49,21 +96,23 @@ fn bind_socket(socket: &Socket, config: DiscoveryConfig) -> io::Result<()> {
     socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, config.port).into())
 }
 
-fn join_multicast(socket: &Socket, config: DiscoveryConfig) -> io::Result<()> {
-    #[cfg(debug_assertions)]
-    check_loopback_fault(config, "network", ErrorKind::NetworkUnreachable)?;
-    socket.join_multicast_v4(&MULTICAST_GROUP, &config.interface)?;
-    socket.set_multicast_if_v4(&config.interface)
-}
-
-pub(super) fn send_announcement(
-    socket: &UdpSocket,
-    packet: &[u8],
-    config: DiscoveryConfig,
-) -> io::Result<usize> {
-    #[cfg(debug_assertions)]
-    check_loopback_fault(config, "send", ErrorKind::PermissionDenied)?;
-    socket.send_to(packet, SocketAddrV4::new(MULTICAST_GROUP, config.port))
+fn join_multicast(socket: &Socket, interfaces: &[Ipv4Addr]) -> io::Result<Vec<Ipv4Addr>> {
+    let mut joined = Vec::with_capacity(interfaces.len());
+    let mut last_error = None;
+    for &interface in interfaces {
+        if joined.contains(&interface) {
+            continue;
+        }
+        match socket.join_multicast_v4(&MULTICAST_GROUP, &interface) {
+            Ok(()) => joined.push(interface),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if joined.is_empty() {
+        Err(last_error.unwrap_or_else(|| ErrorKind::NetworkUnreachable.into()))
+    } else {
+        Ok(joined)
+    }
 }
 
 #[cfg(debug_assertions)]

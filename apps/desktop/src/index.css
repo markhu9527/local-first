@@ -268,7 +268,8 @@ button:focus-visible {
   /* 保持雷达中心位置，空间不足时给下方提示让出本机标签的高度。 */
   top: min(var(--plot-height) * 0.46, 100% - 76px);
   left: 50%;
-  width: min(76%, 344px, var(--plot-height) - 64px);
+  /* 默认窗口沿用原型直径，大窗口按绘图区高度放大，窄屏和矮窗口保留边距。 */
+  width: min(76%, max(344px, var(--plot-height) * 0.8), var(--plot-height) - 64px);
   transform: translate(-50%, -50%);
 }
 .radar-field::before {

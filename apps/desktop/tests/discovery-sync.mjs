@@ -959,6 +959,37 @@ async function assertFullSnapshotsForVisibleChanges(
   return snapshot;
 }
 
+async function assertRadarResize(cdp) {
+  async function measure(width, height) {
+    await cdp.command("Emulation.setDeviceMetricsOverride", {
+      width,
+      height,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await twoFrames(cdp);
+    return cdp.evaluate(`[".radar-ring", ".pulse"].map(selector => {
+      const element = document.querySelector(selector);
+      return [element.offsetWidth, element.offsetHeight];
+    })`);
+  }
+
+  try {
+    const initial = await measure(800, 540);
+    const large = await measure(1920, 1009);
+    const diameter = large[0][0];
+    assert.equal(initial[0][0], 344);
+    assert.ok(diameter > initial[0][0] * 1.5, "radar should grow with the window");
+    assert.deepEqual(large, [
+      [diameter, diameter],
+      [diameter, diameter],
+    ]);
+    assert.deepEqual(await measure(800, 540), initial);
+  } finally {
+    await cdp.command("Emulation.clearDeviceMetricsOverride");
+  }
+}
+
 async function assertDeviceControls(cdp, snapshot) {
   const before = await readProbe(cdp);
   const peers = Array.from({ length: 10 }, (_, i) => ({
@@ -986,6 +1017,7 @@ async function assertDeviceControls(cdp, snapshot) {
   };
 
   await publish(peers);
+  await assertRadarResize(cdp);
   const page = await readUi(cdp);
   assert.equal(page.count, peers.length);
   assert.deepEqual(page.rows, uiRows(peers));

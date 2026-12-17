@@ -450,15 +450,19 @@ function installProbe(gateResponses) {
 }
 
 function inspectUi() {
-  const name = [...document.querySelectorAll("dt")].find(
-    (label) => label.textContent.trim() === "本机名称",
-  )?.nextElementSibling;
+  const name = document.querySelector(".local .device-name");
   const status = document.querySelector('[role="status"]');
   const alert = document.querySelector('[role="alert"]');
-  const heading = document.getElementById("online-devices-heading");
+  const count = document.querySelector(".sidebar-header .count");
   const visible = (node) =>
     !!node?.getClientRects().length && getComputedStyle(node).visibility === "visible";
-  const emptyHint = heading?.parentElement.querySelector("p");
+  const emptyHint = document.querySelector(".message > p");
+  const devices = (selector) =>
+    [...document.querySelectorAll(selector)].map((button) => ({
+      visible: visible(button),
+      name: button.textContent.trim(),
+      description: button.getAttribute("aria-description"),
+    }));
   const retry = [...document.querySelectorAll("button")].find(
     (button) => button.textContent.trim() === "重试",
   );
@@ -472,16 +476,15 @@ function inspectUi() {
     alert: alert?.textContent.trim(),
     alertVisible: visible(alert),
     emptyHint: visible(emptyHint) && emptyHint.textContent.trim(),
+    emptyList: document.querySelector(".sidebar-empty")?.textContent,
+    message: document.querySelector(".message strong")?.textContent,
+    scanning: visible(document.querySelector(".pulse")),
     retryVisible: visible(retry),
     retryDisabled: retry?.disabled ?? false,
-    count: heading?.textContent.trim(),
-    countVisible: visible(heading),
-    rows: [...document.querySelectorAll('ul[aria-labelledby="online-devices-heading"] > li')].map(
-      (row) => ({
-        visible: [...row.children].every(visible),
-        values: [...row.children].map((cell) => cell.textContent.trim()),
-      }),
-    ),
+    count: count ? Number(count.textContent) : null,
+    countVisible: visible(count),
+    rows: devices('ul[aria-label="在线设备"] > li > button'),
+    pins: devices(".peers button"),
   };
 }
 
@@ -489,7 +492,8 @@ const readUi = (cdp) => cdp.evaluate(`(${inspectUi.toString()})()`);
 const uiRows = (peers) =>
   peers.map(({ displayName, platform }) => ({
     visible: true,
-    values: [displayName, platform, "在线"],
+    name: displayName,
+    description: `${platform}，在线`,
   }));
 const readSnapshot = (cdp) =>
   cdp.evaluate("window.__TAURI_INTERNALS__.invoke('discovery_snapshot')");
@@ -534,7 +538,7 @@ async function observePage(cdp, matches, description, timeout) {
   );
 }
 
-async function observeRendered(cdp, timeOrigin, peers, status = "运行中", timeout) {
+async function observeRendered(cdp, timeOrigin, peers, status = "发现中", timeout) {
   const rows = uiRows(peers);
   const sample = await observePage(
     cdp,
@@ -545,8 +549,11 @@ async function observeRendered(cdp, timeOrigin, peers, status = "运行中", tim
     `rendered ${status} with ${peers.length} peer(s)`,
     timeout,
   );
-  assert.equal(sample.page.count, `在线设备（${peers.length}）`);
-  assert.ok(sample.page.nameVisible && sample.page.statusVisible && sample.page.countVisible);
+  assert.ok(sample.page.nameVisible && sample.page.statusVisible);
+  assert.deepEqual(sample.page.pins, rows);
+  const running = status === "发现中";
+  assert.equal(sample.page.count, running ? peers.length : null);
+  assert.equal(sample.page.countVisible, running);
   return sample;
 }
 
@@ -624,6 +631,10 @@ async function assertSubscriptionOrderAndLateSnapshot(cdp, initialPage, peer, in
     source: `(${installProbe.toString()})(true)`,
   });
   const abandoned = await holdStartup(cdp, initialPage.timeOrigin);
+  const starting = await rendered(cdp, abandoned.timeOrigin, [], "正在启动发现服务");
+  assert.equal(starting.message, undefined);
+  assert.equal(starting.emptyList, undefined);
+  assert.equal(starting.scanning, true);
   console.log("startup responses held before reload", JSON.stringify(abandoned));
   // Keep the first document's native responses gated while a real reload destroys it.
   const held = await holdStartup(cdp, abandoned.timeOrigin);
@@ -695,7 +706,7 @@ async function assertSubscriptionOrderAndLateSnapshot(cdp, initialPage, peer, in
   await twoFrames(cdp);
   const pageAfterOldRead = await readUi(cdp);
   assert.deepEqual(pageAfterOldRead, pageBeforeOldRead);
-  assert.equal(pageAfterOldRead.count, "在线设备（1）");
+  assert.equal(pageAfterOldRead.count, 1);
   assert.deepEqual(pageAfterOldRead.rows, uiRows([peerB]));
   const complete = await readProbe(cdp);
   assert.equal(requestsFor(complete, "snapshot").length, 1);
@@ -805,7 +816,7 @@ async function assertQuietHeartbeats(cdp, peer, peerA, peerB, joined, packets) {
   const beforeSnapshot = await readSnapshot(cdp);
   assert.deepEqual(beforeSnapshot, joined);
   const beforePage = await readUi(cdp);
-  assert.equal(beforePage.count, "在线设备（1）");
+  assert.equal(beforePage.count, 1);
   await cdp.evaluate("window.__discoverySyncProbe.clearDispatchIds()");
   const before = await readProbe(cdp);
 
@@ -942,10 +953,76 @@ async function assertFullSnapshotsForVisibleChanges(
     });
     assert.equal(requestsFor(after, "snapshot").length, requestsFor(before, "snapshot").length);
     assert.equal(page.timeOrigin, timeOrigin);
-    assert.equal(page.count, `在线设备（${peers.length}）`);
+    assert.equal(page.count, peers.length);
     assert.deepEqual(page.rows, uiRows(peers));
   }
   return snapshot;
+}
+
+async function assertDeviceControls(cdp, snapshot) {
+  const before = await readProbe(cdp);
+  const peers = Array.from({ length: 10 }, (_, i) => ({
+    instanceId: crypto.randomUUID(),
+    displayName: i < 2 ? "同名设备" : `Windows · ${1000 + i}`,
+    platform: "Windows",
+  }));
+  let sequence = snapshot.sequence;
+  const publish = async (devices) => {
+    const next = { ...snapshot, sequence: ++sequence, peers: devices };
+    await cdp.evaluate(
+      `window.dispatchEvent(new CustomEvent("discovery-changed", {detail: ${JSON.stringify(next)}}))`,
+    );
+    await twoFrames(cdp);
+  };
+  const click = async (selector) => {
+    await cdp.evaluate(`document.querySelector('${selector}').click()`);
+    await twoFrames(cdp);
+  };
+  const checkSelection = async (row, pin = row) => {
+    const selected = await cdp.evaluate(`['.device-row', '.peers button'].map(selector =>
+      [...document.querySelectorAll(selector)].flatMap((button, i) =>
+        button.getAttribute("aria-pressed") === "true" ? [i] : []))`);
+    assert.deepEqual(selected, row === undefined ? [[], []] : [[row], [pin]]);
+  };
+
+  await publish(peers);
+  const page = await readUi(cdp);
+  assert.equal(page.count, peers.length);
+  assert.deepEqual(page.rows, uiRows(peers));
+  assert.deepEqual(page.pins, uiRows(peers.slice(0, 8)));
+  await checkSelection(0);
+  await click(".peers button:nth-child(2)");
+  await checkSelection(1);
+  await click(".device-list li:nth-child(2) button");
+  await checkSelection();
+  await click(".device-list li:last-child button");
+  await checkSelection(9, 1);
+  assert.deepEqual((await readUi(cdp)).pins, uiRows(peers.slice(8)));
+  await click('[aria-label="切换到深色主题"]');
+  await click('[aria-label="收起设备列表"]');
+  assert.equal(await cdp.evaluate('document.querySelector("main").dataset.theme'), "dark");
+  assert.equal((await readUi(cdp)).countVisible, false);
+  await checkSelection(9, 1);
+  await click('[aria-label="展开设备列表"]');
+  await click('[aria-label="切换到浅色主题"]');
+  assert.equal(await cdp.evaluate('document.querySelector("main").dataset.theme'), "light");
+  assert.equal((await readUi(cdp)).countVisible, true);
+  await click('[aria-label="上一页"]');
+  assert.deepEqual((await readUi(cdp)).pins, page.pins);
+  await click('[aria-label="下一页"]');
+  await click(".peers button:last-child");
+  await checkSelection(9, 1);
+  await publish(peers.slice(2));
+  await checkSelection(7);
+  await cdp.command("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape" });
+  await twoFrames(cdp);
+  await checkSelection();
+  await click(".peers button");
+  await publish(peers.slice(3));
+  await checkSelection();
+  const after = await readProbe(cdp);
+  assert.deepEqual(after.requests, before.requests, "device controls run without IPC");
+  assert.deepEqual(after.windowListenerChanges, before.windowListenerChanges);
 }
 
 async function assertStatusSnapshotRenders(cdp, snapshot, timeOrigin) {
@@ -958,27 +1035,36 @@ async function assertStatusSnapshotRenders(cdp, snapshot, timeOrigin) {
   await cdp.evaluate(
     `window.dispatchEvent(new CustomEvent('discovery-changed', { detail: ${JSON.stringify(failed)} }))`,
   );
-  const page = await rendered(cdp, timeOrigin, snapshot.peers, "运行失败");
-  assert.equal(page.alert, message);
-  assert.equal(page.alertVisible, true);
+  const page = await rendered(cdp, timeOrigin, [], "发现失败");
+  assertFailedPage(page, message);
   assert.equal(page.name, snapshot.localName);
-  assert.equal(page.count, "在线设备（1）");
   console.log("injected status snapshot rendered", JSON.stringify({ failed, page }));
+  await assertDeviceControls(cdp, { ...snapshot, sequence: failed.sequence });
 }
 
 function assertHealthyEmpty(page, snapshot) {
   assert.deepEqual(snapshot.status, { kind: "running" });
   assert.deepEqual(snapshot.peers, []);
   assert.deepEqual(page.rows, []);
-  assert.equal(page.status, "运行中");
-  assert.equal(page.count, "在线设备（0）");
-  assert.equal(page.emptyHint, "请在同一局域网的另一台设备上打开 Local First");
+  assert.deepEqual(page.pins, []);
+  assert.equal(page.scanning, true);
+  assert.equal(page.emptyList, "暂无在线设备");
+  assert.equal(page.message, "暂未发现设备");
+  assert.equal(page.status, "发现中");
+  assert.equal(page.count, 0);
+  assert.equal(page.emptyHint, "请在同一局域网的另一台设备上打开 Local First。");
   assert.equal(page.alertVisible, false);
   assert.equal(page.retryVisible, false);
 }
 
 function assertFailedPage(page, message, disabled = false) {
-  assert.equal(page.status, "运行失败");
+  assert.deepEqual(page.rows, []);
+  assert.deepEqual(page.pins, []);
+  assert.equal(page.count, null);
+  assert.equal(page.scanning, false);
+  assert.equal(page.emptyList, undefined);
+  assert.equal(page.message, "无法启动设备发现");
+  assert.equal(page.status, "发现失败");
   assert.equal(page.alertVisible, true);
   assert.equal(page.alert, message);
   assert.equal(page.emptyHint, false);
@@ -1061,10 +1147,10 @@ async function assertFaultPersists(fixture, fault, firstFailed, timeOrigin) {
   } else {
     assert.deepEqual(held.result, failed);
   }
-  const disabledPage = await rendered(cdp, timeOrigin, [], "运行失败");
+  const disabledPage = await rendered(cdp, timeOrigin, [], "发现失败");
   assertFailedPage(disabledPage, failed.status.message, true);
   const delivered = await releaseRetry(cdp, held);
-  const page = await rendered(cdp, timeOrigin, [], "运行失败");
+  const page = await rendered(cdp, timeOrigin, [], "发现失败");
   assertFailedPage(page, failed.status.message);
   assert.deepEqual(await readSnapshot(cdp), failed);
   await assertRetryEndpoints(fixture, 0, "fault persists");
@@ -1087,7 +1173,7 @@ async function peerFound(peer, after) {
 async function assertFaultRetry(fixture, fault) {
   const { app, peer, cdp, port, debugPort, packets, marker, instanceId } = fixture;
   const sending = fault === "send";
-  const expectedStatus = sending ? "运行中" : "运行失败";
+  const expectedStatus = sending ? "发现中" : "发现失败";
   const expectedMessage = {
     network: "无可用网络：T05 注入 network (NetworkUnreachable)",
     bind: `无法绑定设备发现端口 ${port}：T05 注入 bind (AddrInUse)`,
@@ -1143,7 +1229,7 @@ async function assertFaultRetry(fixture, fault) {
     await writeFile(marker, "", { flag: "wx" });
   }
 
-  const failedPage = await rendered(cdp, timeOrigin, failedPeers, "运行失败");
+  const failedPage = await rendered(cdp, timeOrigin, [], "发现失败");
   const firstFailed = await readSnapshot(cdp);
   assert.deepEqual(firstFailed.status, { kind: "failed", message: expectedMessage });
   assert.deepEqual(firstFailed.peers, failedPeers);
@@ -1212,10 +1298,10 @@ async function assertFaultRecovery(fixture, fault, { failed, timeOrigin, peerB, 
   assert.equal(a.page.timeOrigin, timeOrigin);
   assert.equal(a.page.name, peerA.displayName);
   assert.equal(a.page.name, failed.localName);
-  assert.equal(a.page.status, "运行中");
+  assert.equal(a.page.status, "发现中");
   assert.equal(a.page.alertVisible, false);
   assert.equal(a.page.retryVisible, false);
-  assert.equal(a.page.count, "在线设备（1）");
+  assert.equal(a.page.count, 1);
   assert.deepEqual(a.page.rows, uiRows([peerB]));
   assert.equal(bSnapshot.localName, peerB.displayName);
   assert.deepEqual(bSnapshot.status, { kind: "running" });
@@ -1832,7 +1918,7 @@ async function assertProductionMonitor(temp) {
     cdp = await attach(app, debugPort);
     const { page, snapshot } = await until(async () => {
       const page = await readUi(cdp);
-      if (page.status !== "运行中" && page.status !== "运行失败") return;
+      if (page.status !== "发现中" && page.status !== "发现失败") return;
       const snapshot = await readSnapshot(cdp);
       return snapshot.status.kind !== "starting" && { page, snapshot };
     }, "production discovery snapshot");
@@ -1976,7 +2062,7 @@ async function confirmRecovery(
   const proof = await assertRecoveryEvents(ctx, before, [starting, running, joined], retries);
   assert.deepEqual(proof.snapshot.peers, [peerB]);
   assert.deepEqual(a.page.rows, uiRows([peerB]));
-  assert.equal(a.page.count, "在线设备（1）");
+  assert.equal(a.page.count, 1);
   assert.equal(a.page.alertVisible, false);
   assert.equal(a.page.retryVisible, false);
   const bSnapshot = await peerSnapshot(newPeer);
@@ -2035,7 +2121,7 @@ async function takeNetworkOffline(ctx, stage, wake, monitorId) {
     ...nextStarting(before.snapshot),
     status: { kind: "failed", message: "无可用网络" },
   };
-  const page = await rendered(cdp, timeOrigin, [], "运行失败");
+  const page = await rendered(cdp, timeOrigin, [], "发现失败");
   assertFailedPage(page, offline.status.message);
   const proof = await assertRecoveryEvents(ctx, before, [offline]);
   console.log("T06 offline", JSON.stringify({ stage, changeAt, ...proof }));
@@ -2102,7 +2188,7 @@ async function assertRecoveryRetry(ctx, bReadyAt, monitorId) {
   const persistentFailure = { ...failed, sequence: persistentStarting.sequence + 1 };
   const { held } = await holdRetry(cdp, 1);
   assert.deepEqual(held.result, persistentFailure);
-  assertFailedPage(await rendered(cdp, timeOrigin, [], "运行失败"), failed.status.message, true);
+  assertFailedPage(await rendered(cdp, timeOrigin, [], "发现失败"), failed.status.message, true);
   const delivered = await releaseRetry(cdp, held);
   const persistent = await assertRecoveryEvents(
     ctx,
@@ -2150,12 +2236,12 @@ async function assertNetworkRecovery(fixture) {
   const pid = app.child.pid;
   const initial = await until(async () => {
     const page = await readUi(cdp);
-    return page.status === "运行中" && page;
+    return page.status === "发现中" && page;
   }, "A running before network recovery");
   assert.equal(new URL(await cdp.evaluate("location.href")).origin, devUrl);
   const { device: originalA } = await until(() => packets[0], "A initial UDP announcement");
   assert.equal(initial.name, originalA.displayName);
-  assert.equal(initial.count, "在线设备（0）");
+  assert.equal(initial.count, 0);
   assert.ok(![instanceId, newInstanceId].includes(originalA.instanceId));
   await assertDesktopAndLoopback(pid, debugPort);
   await assertSingleEndpoint(pid, port);
@@ -2355,12 +2441,12 @@ async function assertDiscoverySync({
   const pid = app.child.pid;
   const initial = await until(async () => {
     const page = await readUi(cdp);
-    return page.status === "运行中" && page;
+    return page.status === "发现中" && page;
   }, "A running before B starts");
   const runningUrl = await cdp.evaluate("location.href");
   assert.equal(new URL(runningUrl).origin, devUrl, "Debug app uses Vite");
   assert.match(initial.name, /^Windows · [A-F0-9]{4}$/u);
-  assert.equal(initial.count, "在线设备（0）");
+  assert.equal(initial.count, 0);
   const { device: peerA } = await until(() => packets[0], "A first UDP announcement");
   assert.equal(peerA.displayName, initial.name);
   assert.equal(peerA.platform, "Windows");
@@ -2419,7 +2505,7 @@ async function discoverLifecyclePeer(
   assert.notEqual(bPid, desktopPid);
   const aObserved = observePage(
     cdp,
-    (page) => page.timeOrigin === timeOrigin && page.status === "运行中" && page.rows.length === 1,
+    (page) => page.timeOrigin === timeOrigin && page.status === "发现中" && page.rows.length === 1,
     `${label} rendered on A`,
     5500,
   );
@@ -2480,10 +2566,11 @@ async function discoverLifecyclePeer(
   assert.equal(aDevice.platform, "Windows");
   assert.equal(bDevice.platform, "Windows");
   assert.ok(a.page.nameVisible && a.page.statusVisible && a.page.countVisible);
-  assert.equal(a.page.status, "运行中");
+  assert.equal(a.page.status, "发现中");
   assert.equal(a.page.alertVisible, false);
   assert.deepEqual(a.page.rows, uiRows([bDevice]));
-  assert.equal(a.page.count, "在线设备（1）");
+  assert.deepEqual(a.page.pins, uiRows([bDevice]));
+  assert.equal(a.page.count, 1);
   assert.ok(Number.isFinite(Number(bRunning.payload)) && Number.isFinite(bFound.unixMs));
   assert.ok(aMs <= 5000 && bMs <= 5000, `${label}: A <- B ${aMs} ms, B <- A ${bMs} ms`);
   return { a, aSnapshot, bSnapshot, bDevice };
@@ -2527,7 +2614,7 @@ async function assertOfflineLifecycle(fixture, variant) {
   const expectedOrigin = variant === "release" ? releaseOrigin : devUrl;
   const initial = await observePage(
     cdp,
-    (page) => page.status === "运行中" && new URL(page.url).origin === expectedOrigin,
+    (page) => page.status === "发现中" && new URL(page.url).origin === expectedOrigin,
     `healthy A document at ${expectedOrigin} (attached at ${cdp.attachedUrl})`,
     Math.max(0, desktopDeadline - performance.now()),
   );
@@ -2610,7 +2697,7 @@ async function assertOfflineLifecycle(fixture, variant) {
   });
 
   const peerGoodbyes = (id) => goodbyes.filter(({ instanceId }) => instanceId === id);
-  const normalPage = observeRendered(cdp, timeOrigin, [], "运行中", 5000);
+  const normalPage = observeRendered(cdp, timeOrigin, [], "发现中", 5000);
   const stopAt = performance.now();
   const stop = async () => {
     peer.send("STOP");
@@ -2672,7 +2759,7 @@ async function assertOfflineLifecycle(fixture, variant) {
     5000,
   );
   await until(() => performance.now() >= heartbeat.receivedAt + 1500, "B1 termination phase", 2500);
-  const crashPage = observeRendered(cdp, timeOrigin, [], "运行中", 15_000);
+  const crashPage = observeRendered(cdp, timeOrigin, [], "发现中", 15_000);
   const killAt = performance.now();
   const terminate = async () => {
     assert.equal(peer1.child.kill(), true);

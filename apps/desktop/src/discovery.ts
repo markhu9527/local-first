@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
-type DeviceInfo = {
+export type DeviceInfo = {
   instanceId: string;
   displayName: string;
   platform: string;
@@ -15,6 +15,10 @@ export type DiscoverySnapshot = {
   status: DiscoveryStatus;
   peers: DeviceInfo[];
 };
+
+export function readDiscovery(): Promise<DiscoverySnapshot> {
+  return invoke<DiscoverySnapshot>("discovery_snapshot");
+}
 
 export function retryDiscovery(): Promise<DiscoverySnapshot> {
   return invoke<DiscoverySnapshot>("discovery_retry");
@@ -35,7 +39,7 @@ export function subscribeDiscovery(
   queueMicrotask(async () => {
     if (!active) return;
     try {
-      const snapshot = await invoke<DiscoverySnapshot>("discovery_snapshot");
+      const snapshot = await readDiscovery();
       if (active) onSnapshot(snapshot);
     } catch (error) {
       if (active) onError(error);

@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use peers::PeerTable;
 use protocol::{Message, decode_packet, encode_announce, encode_goodbye};
-use transport::{MULTICAST_GROUP, SOCKET_TIMEOUT, open_socket};
+use transport::{MULTICAST_GROUP, SOCKET_TIMEOUT, open_socket, send_announcement};
 
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(3);
 const EXPIRY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -212,6 +212,18 @@ impl DiscoveryService {
         }
     }
 
+    /// 回收失败的收发线程，使用同一实例重新启动并返回最新快照。
+    pub fn retry(&mut self, config: DiscoveryConfig) -> DiscoverySnapshot {
+        let snapshot = self.snapshot();
+        if !matches!(snapshot.status, DiscoveryStatus::Failed { .. }) {
+            return snapshot;
+        }
+
+        self.stop();
+        let _ = self.start(config);
+        self.snapshot()
+    }
+
     pub fn snapshot(&self) -> DiscoverySnapshot {
         let state = self.shared.state.lock().expect("设备发现状态锁已损坏");
         self.shared.snapshot(&state)
@@ -231,16 +243,14 @@ impl DiscoveryService {
                 "设备发现端口必须大于 0",
             ));
         }
-        let socket = open_socket(config).map_err(|error| {
-            io::Error::new(error.kind(), format!("无法打开设备发现套接字：{error}"))
-        })?;
+        let socket = open_socket(config)?;
         let shared = Arc::clone(&self.shared);
         let stopping = Arc::new(AtomicBool::new(false));
         let stop_signal = Arc::clone(&stopping);
         let thread = thread::Builder::new()
             .name("local-first-discovery".into())
             .spawn(move || {
-                if let Err(message) = run_discovery(&shared, socket, config.port, &stop_signal) {
+                if let Err(message) = run_discovery(&shared, socket, config, &stop_signal) {
                     shared.set_status(DiscoveryStatus::Failed { message });
                 }
             })
@@ -260,21 +270,19 @@ impl Drop for DiscoveryService {
 fn run_discovery(
     shared: &Shared,
     socket: UdpSocket,
-    port: u16,
+    config: DiscoveryConfig,
     stopping: &AtomicBool,
 ) -> Result<(), String> {
-    let address = SocketAddr::from((MULTICAST_GROUP, port));
     let packet =
         encode_announce(&shared.local).map_err(|error| format!("无法编码本机公告：{error}"))?;
-    let send_announcement = || {
-        socket
-            .send_to(&packet, address)
+    let announce = || {
+        send_announcement(&socket, &packet, config)
             .map_err(|error| format!("无法发送设备公告：{error}"))
     };
     if stopping.load(Ordering::Relaxed) {
         return Ok(());
     }
-    send_announcement()?;
+    announce()?;
     let started = Instant::now();
     let mut next_announcement = started + ANNOUNCE_INTERVAL;
     let mut next_check = started + EXPIRY_CHECK_INTERVAL;
@@ -287,7 +295,7 @@ fn run_discovery(
         let now = Instant::now();
         shared.check_expiry(now, &mut next_check);
         if now >= next_announcement {
-            send_announcement()?;
+            announce()?;
             next_announcement += ANNOUNCE_INTERVAL;
             if next_announcement <= now {
                 next_announcement = now + ANNOUNCE_INTERVAL;
@@ -323,6 +331,7 @@ fn run_discovery(
         }
     }
     if let Ok(packet) = encode_goodbye(shared.local.instance_id) {
+        let address = SocketAddr::from((MULTICAST_GROUP, config.port));
         let _ = socket.send_to(&packet, address);
     }
     Ok(())

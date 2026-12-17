@@ -238,6 +238,127 @@ fn assert_single_peer(snapshot: &DiscoverySnapshot, peer: &DeviceInfo) {
 }
 
 #[test]
+fn retry_keeps_failed_start_retriable() {
+    let (tx, events) = mpsc::channel();
+    let mut service = DiscoveryService::new(move |snapshot| tx.send(snapshot).unwrap());
+    let config = DiscoveryConfig::loopback(0);
+
+    let start_error = service.start(config).unwrap_err();
+    assert_eq!(start_error.kind(), ErrorKind::InvalidInput);
+    let first = events.recv_timeout(READY_TIMEOUT).unwrap();
+    assert_eq!(first.sequence, 1);
+    assert_eq!(
+        first.status,
+        DiscoveryStatus::Failed {
+            message: "设备发现端口必须大于 0".into(),
+        }
+    );
+    assert!(first.peers.is_empty());
+    assert_eq!(service.snapshot(), first);
+
+    let mut previous = first.clone();
+    for _ in 0..2 {
+        let response = service.retry(config);
+        let starting = events.recv_timeout(READY_TIMEOUT).unwrap();
+        let failed = events.recv_timeout(READY_TIMEOUT).unwrap();
+        assert_eq!(
+            starting,
+            DiscoverySnapshot {
+                sequence: previous.sequence + 1,
+                local_name: first.local_name.clone(),
+                status: DiscoveryStatus::Starting,
+                peers: vec![],
+            }
+        );
+        assert_eq!(
+            failed,
+            DiscoverySnapshot {
+                sequence: previous.sequence + 2,
+                ..first.clone()
+            }
+        );
+        assert_eq!(response, failed);
+        assert!(service.worker.is_none());
+        previous = failed;
+    }
+
+    assert_eq!(previous.sequence, first.sequence + 4);
+    assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+}
+
+#[test]
+fn retry_reaps_failed_worker() {
+    let (_observer, port) = observer();
+    let (tx, events) = mpsc::channel();
+    let mut service = DiscoveryService::new(move |snapshot| tx.send(snapshot).unwrap());
+    let config = DiscoveryConfig::loopback(port);
+    let original_local = service.shared.local.clone();
+
+    service.start(config).unwrap();
+    let running = events.recv_timeout(READY_TIMEOUT).unwrap();
+    assert_eq!(running.status, DiscoveryStatus::Running);
+    assert!(running.peers.is_empty());
+
+    let peer = DeviceInfo {
+        instance_id: Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap(),
+        display_name: "T05 Peer".into(),
+        platform: "Windows".into(),
+    };
+    service
+        .shared
+        .receive_datagram(&encode_announce(&peer).unwrap(), Instant::now());
+    let joined = events.recv_timeout(READY_TIMEOUT).unwrap();
+    assert_single_peer(&joined, &peer);
+
+    let failure = DiscoveryStatus::Failed {
+        message: "测试发现线程回收".into(),
+    };
+    service.shared.set_status(failure.clone());
+    let failed = events.recv_timeout(READY_TIMEOUT).unwrap();
+    assert_eq!(failed.status, failure);
+    assert_eq!(failed.peers, vec![peer]);
+    let old_worker = service.worker.as_ref().unwrap();
+    assert!(!old_worker.thread.is_finished());
+    let old_stopping = Arc::clone(&old_worker.stopping);
+    let old_thread_id = old_worker.thread.thread().id();
+
+    let response = service.retry(config);
+    assert!(old_stopping.load(Ordering::Relaxed));
+    let new_thread_id = service.worker.as_ref().unwrap().thread.thread().id();
+    assert_ne!(new_thread_id, old_thread_id);
+    assert_eq!(service.shared.local, original_local);
+
+    let starting = events.recv_timeout(READY_TIMEOUT).unwrap();
+    let running = events.recv_timeout(READY_TIMEOUT).unwrap();
+    assert_eq!(
+        starting,
+        DiscoverySnapshot {
+            sequence: failed.sequence + 1,
+            local_name: failed.local_name,
+            status: DiscoveryStatus::Starting,
+            peers: vec![],
+        }
+    );
+    assert_eq!(
+        running,
+        DiscoverySnapshot {
+            sequence: failed.sequence + 2,
+            status: DiscoveryStatus::Running,
+            ..starting.clone()
+        }
+    );
+    assert!(response == starting || response == running);
+    for _ in 0..8 {
+        assert_eq!(service.retry(config), running);
+        assert_eq!(
+            service.worker.as_ref().unwrap().thread.thread().id(),
+            new_thread_id
+        );
+    }
+    assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+}
+
+#[test]
 fn solo_announcement_cadence() {
     let (socket, port) = observer();
     assert!(socket.multicast_loop_v4().unwrap());

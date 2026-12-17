@@ -1,8 +1,29 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64">
   <title>Local First</title>
-  <rect width="64" height="64" rx="16" fill="#512b08" />
-  <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="5">
-    <path d="M16 23h31l-8-8" stroke="#ffc35c" />
-    <path d="M48 41H17l8 8" stroke="#fff" />
+  <defs>
+    <clipPath id="tile"><rect width="64" height="64" rx="15" /></clipPath>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="#ffc35c" />
+  <g clip-path="url(#tile)">
+    <path d="M11 46.5c.5-7 5-11.5 12-12.5h20c7 1 11.5 5.5 12 12.5z" fill="#566c8e" />
+    <rect x="-1" y="46" width="66" height="4.6" fill="#fff0ce" />
+    <g fill="#566c8e">
+      <rect x="17.5" y="40" width="8.6" height="18" rx="4.3" />
+      <rect x="36.5" y="40" width="8.6" height="13.5" rx="4.3" />
+    </g>
+    <path d="M20.6 55.3v1.8M23 55.3v1.8M39.6 50.8v1.8M42 50.8v1.8" fill="none" stroke="#ffc35c" stroke-linecap="round" stroke-width="1" />
+    <g transform="rotate(-6 32 25)">
+      <path d="M18.5 20 19 9.5l7.5 5zM45.5 20 45 9.5l-7.5 5z" fill="#566c8e" stroke="#566c8e" stroke-linejoin="round" stroke-width="4" />
+      <path d="M16 26.5c0-8.5 7-13.5 16-13.5s16 5 16 13.5c0 6.5-7 11-16 11s-16-4.5-16-11z" fill="#566c8e" />
+      <circle cx="25.5" cy="25.5" r="3.3" fill="#ffc35c" />
+      <circle cx="38.5" cy="25.5" r="3.3" fill="#ffc35c" />
+      <circle cx="25.6" cy="25.7" r="2.2" fill="#2a1a08" />
+      <circle cx="38.6" cy="25.7" r="2.2" fill="#2a1a08" />
+      <circle cx="26.4" cy="24.7" r=".7" fill="#fff" />
+      <circle cx="39.4" cy="24.7" r=".7" fill="#fff" />
+      <path d="M30.8 30.2h2.4L32 31.6z" fill="#ffc35c" stroke="#ffc35c" stroke-linejoin="round" stroke-width=".7" />
+      <path d="M30.6 33h2.8v1.2a1.4 1.4 0 0 1-2.8 0z" fill="#f2879a" />
+      <path d="M32 31.7v.6m0 0q-1.1 1-2.4.4m2.4-.4q1.1 1 2.4.4" fill="none" stroke="#ffc35c" stroke-linecap="round" stroke-width=".8" />
+    </g>
   </g>
 </svg>

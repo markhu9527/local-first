@@ -9,7 +9,7 @@ mod loopback_tests;
 
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -117,6 +117,15 @@ impl Shared {
         });
     }
 
+    fn reset(&self, status: DiscoveryStatus) {
+        self.update(|state| {
+            let cleared = state.peers.clear();
+            let changed = state.status != status;
+            state.status = status;
+            cleared || changed
+        });
+    }
+
     fn receive_datagram(&self, packet: &[u8], received: Instant) {
         let Some(message) = decode_packet(packet) else {
             return;
@@ -143,8 +152,15 @@ impl Shared {
     }
 }
 
+#[repr(u8)]
+enum WorkerSignal {
+    Run = 0,
+    Exit = 1,
+    Rebuild = 2,
+}
+
 struct Worker {
-    stopping: Arc<AtomicBool>,
+    signal: Arc<AtomicU8>,
     thread: JoinHandle<()>,
 }
 
@@ -190,14 +206,7 @@ impl DiscoveryService {
                 "设备发现线程已启动",
             ));
         }
-        self.shared.update(|state| {
-            if state.status == DiscoveryStatus::Starting {
-                return false;
-            }
-            state.status = DiscoveryStatus::Starting;
-            state.peers = PeerTable::default();
-            true
-        });
+        self.shared.reset(DiscoveryStatus::Starting);
         match self.spawn_worker(config) {
             Ok(worker) => {
                 self.worker = Some(worker);
@@ -219,8 +228,19 @@ impl DiscoveryService {
             return snapshot;
         }
 
-        self.stop();
-        let _ = self.start(config);
+        self.recover_network(Some(config))
+    }
+
+    /// 等待旧线程退出并清空列表，在当前网络上重建同一实例的发现会话。
+    pub fn recover_network(&mut self, config: Option<DiscoveryConfig>) -> DiscoverySnapshot {
+        self.stop_worker(WorkerSignal::Rebuild);
+        if let Some(config) = config {
+            let _ = self.start(config);
+        } else {
+            self.shared.reset(DiscoveryStatus::Failed {
+                message: "无可用网络".into(),
+            });
+        }
         self.snapshot()
     }
 
@@ -230,8 +250,12 @@ impl DiscoveryService {
     }
 
     pub fn stop(&mut self) {
+        self.stop_worker(WorkerSignal::Exit);
+    }
+
+    fn stop_worker(&mut self, signal: WorkerSignal) {
         if let Some(worker) = self.worker.take() {
-            worker.stopping.store(true, Ordering::Relaxed);
+            worker.signal.store(signal as u8, Ordering::Release);
             let _ = worker.thread.join();
         }
     }
@@ -245,19 +269,21 @@ impl DiscoveryService {
         }
         let socket = open_socket(config)?;
         let shared = Arc::clone(&self.shared);
-        let stopping = Arc::new(AtomicBool::new(false));
-        let stop_signal = Arc::clone(&stopping);
+        let signal = Arc::new(AtomicU8::new(WorkerSignal::Run as u8));
+        let worker_signal = Arc::clone(&signal);
         let thread = thread::Builder::new()
             .name("local-first-discovery".into())
             .spawn(move || {
-                if let Err(message) = run_discovery(&shared, socket, config, &stop_signal) {
+                if let Err(message) = run_discovery(&shared, socket, config, &worker_signal)
+                    && worker_signal.load(Ordering::Acquire) == WorkerSignal::Run as u8
+                {
                     shared.set_status(DiscoveryStatus::Failed { message });
                 }
             })
             .map_err(|error| {
                 io::Error::new(error.kind(), format!("无法创建设备发现线程：{error}"))
             })?;
-        Ok(Worker { stopping, thread })
+        Ok(Worker { signal, thread })
     }
 }
 
@@ -271,7 +297,7 @@ fn run_discovery(
     shared: &Shared,
     socket: UdpSocket,
     config: DiscoveryConfig,
-    stopping: &AtomicBool,
+    signal: &AtomicU8,
 ) -> Result<(), String> {
     let packet =
         encode_announce(&shared.local).map_err(|error| format!("无法编码本机公告：{error}"))?;
@@ -279,7 +305,7 @@ fn run_discovery(
         send_announcement(&socket, &packet, config)
             .map_err(|error| format!("无法发送设备公告：{error}"))
     };
-    if stopping.load(Ordering::Relaxed) {
+    if signal.load(Ordering::Acquire) != WorkerSignal::Run as u8 {
         return Ok(());
     }
     announce()?;
@@ -291,7 +317,7 @@ fn run_discovery(
 
     // Winsock 将被截断的 UDP 报文报为接收错误。完整接收后再校验协议长度。
     let mut buffer = vec![0; 65_535];
-    while !stopping.load(Ordering::Relaxed) {
+    while signal.load(Ordering::Acquire) == WorkerSignal::Run as u8 {
         let now = Instant::now();
         shared.check_expiry(now, &mut next_check);
         if now >= next_announcement {
@@ -317,7 +343,11 @@ fn run_discovery(
             read_timeout = timeout;
         }
 
-        match socket.recv(&mut buffer) {
+        let received = socket.recv(&mut buffer);
+        if signal.load(Ordering::Acquire) != WorkerSignal::Run as u8 {
+            break;
+        }
+        match received {
             Ok(length) => {
                 let received = Instant::now();
                 shared.receive_datagram(&buffer[..length], received);
@@ -330,7 +360,9 @@ fn run_discovery(
             Err(error) => return Err(format!("无法接收设备公告：{error}")),
         }
     }
-    if let Ok(packet) = encode_goodbye(shared.local.instance_id) {
+    if signal.load(Ordering::Acquire) == WorkerSignal::Exit as u8
+        && let Ok(packet) = encode_goodbye(shared.local.instance_id)
+    {
         let address = SocketAddr::from((MULTICAST_GROUP, config.port));
         let _ = socket.send_to(&packet, address);
     }

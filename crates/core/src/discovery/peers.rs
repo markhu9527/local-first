@@ -64,6 +64,12 @@ impl PeerTable {
         true
     }
 
+    pub(super) fn clear(&mut self) -> bool {
+        let changed = !self.entries.is_empty();
+        self.entries.clear();
+        changed
+    }
+
     pub(super) fn devices(&self) -> Vec<DeviceInfo> {
         self.entries
             .iter()

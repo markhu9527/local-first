@@ -1,6 +1,8 @@
 use super::protocol::{Message, decode_packet, encode_announce};
 use super::transport::{MULTICAST_GROUP, open_socket};
-use super::{DeviceInfo, DiscoveryConfig, DiscoveryService, DiscoverySnapshot, DiscoveryStatus};
+use super::{
+    DeviceInfo, DiscoveryConfig, DiscoveryService, DiscoverySnapshot, DiscoveryStatus, WorkerSignal,
+};
 use std::env;
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -238,6 +240,210 @@ fn assert_single_peer(snapshot: &DiscoverySnapshot, peer: &DeviceInfo) {
 }
 
 #[test]
+fn recover_network_replaces_socket_without_goodbye() {
+    let (old_observer, old_port) = observer();
+    let (new_observer, new_port) = observer();
+    assert_ne!(old_port, new_port);
+
+    let sender = loopback_sender(Ipv4Addr::LOCALHOST);
+    let old_network = (MULTICAST_GROUP, old_port);
+    let new_network = (MULTICAST_GROUP, new_port);
+    let old_peer = DeviceInfo {
+        instance_id: Uuid::from_u128(1),
+        display_name: "Old network".into(),
+        platform: "Windows".into(),
+    };
+    let new_peer = DeviceInfo {
+        instance_id: Uuid::from_u128(2),
+        display_name: "New network".into(),
+        platform: "Windows".into(),
+    };
+    let old_packet = encode_announce(&old_peer).unwrap();
+    let new_packet = encode_announce(&new_peer).unwrap();
+    let (tx, events) = mpsc::channel();
+    let mut service = DiscoveryService::new(move |snapshot| tx.send(snapshot).unwrap());
+
+    service.start(DiscoveryConfig::loopback(old_port)).unwrap();
+    let (_, old_announcement) = announcement(&old_observer, Instant::now() + FIRST_PACKET_TIMEOUT);
+    assert_eq!(
+        events.recv_timeout(READY_TIMEOUT).unwrap().status,
+        DiscoveryStatus::Running
+    );
+    sender.send_to(&old_packet, old_network).unwrap();
+    let before = events.recv_timeout(READY_TIMEOUT).unwrap();
+    assert_single_peer(&before, &old_peer);
+    assert_eq!(service.snapshot(), before);
+    assert_eq!(
+        announcement(&old_observer, Instant::now() + FIRST_PACKET_TIMEOUT).1,
+        old_peer
+    );
+
+    let switch_requested = Instant::now();
+    service.recover_network(Some(DiscoveryConfig::loopback(new_port)));
+    let starting = events.recv_timeout(READY_TIMEOUT).unwrap();
+    let running_empty = events.recv_timeout(READY_TIMEOUT).unwrap();
+    assert_eq!(starting.sequence, before.sequence + 1);
+    assert_eq!(starting.status, DiscoveryStatus::Starting);
+    assert!(starting.peers.is_empty());
+    assert_eq!(running_empty.sequence, starting.sequence + 1);
+    assert_eq!(running_empty.status, DiscoveryStatus::Running);
+    assert!(running_empty.peers.is_empty());
+    assert_eq!(running_empty.local_name, before.local_name);
+
+    let (first_on_new_port, new_announcement) =
+        announcement(&new_observer, switch_requested + FIRST_PACKET_TIMEOUT);
+    assert_eq!(new_announcement.instance_id, old_announcement.instance_id);
+    assert_eq!(new_announcement.display_name, old_announcement.display_name);
+    assert!(first_on_new_port.duration_since(switch_requested) <= FIRST_PACKET_TIMEOUT);
+
+    sender.send_to(&new_packet, new_network).unwrap();
+    let joined = events.recv_timeout(READY_TIMEOUT).unwrap();
+    assert_eq!(joined.sequence, running_empty.sequence + 1);
+    assert_single_peer(&joined, &new_peer);
+    assert_single_peer(&service.snapshot(), &new_peer);
+
+    let quiet_until = Instant::now() + Duration::from_secs(4);
+    let mut old_announcements = 0;
+    let mut old_goodbyes = 0;
+    while Instant::now() < quiet_until {
+        sender.send_to(&old_packet, old_network).unwrap();
+        sender.send_to(&new_packet, new_network).unwrap();
+        let next_replay = quiet_until.min(Instant::now() + Duration::from_millis(250));
+        while let Some((_, _, packet)) = try_receive_packet(&old_observer, next_replay) {
+            match decode_packet(&packet) {
+                Some(Message::Announce(device))
+                    if device.instance_id == old_announcement.instance_id =>
+                {
+                    old_announcements += 1;
+                }
+                Some(Message::Goodbye { instance_id })
+                    if instance_id == old_announcement.instance_id =>
+                {
+                    old_goodbyes += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(old_announcements, 0);
+    assert_eq!(old_goodbyes, 0);
+    assert_eq!(service.snapshot(), joined);
+    assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    println!(
+        "Core switch {old_port}->{new_port}, sequences {}->{}, first packet {:?}, old announcements {old_announcements}, old goodbyes {old_goodbyes}",
+        before.sequence,
+        joined.sequence,
+        first_on_new_port.duration_since(switch_requested)
+    );
+}
+
+#[test]
+fn recover_network_keeps_failure_retriable() {
+    let (old_observer, old_port) = observer();
+    let (new_observer, new_port) = observer();
+    assert_ne!(old_port, new_port);
+    let (tx, events) = mpsc::channel();
+    let mut service = DiscoveryService::new(move |snapshot| tx.send(snapshot).unwrap());
+    service.start(DiscoveryConfig::loopback(old_port)).unwrap();
+    let (_, old_announcement) = announcement(&old_observer, Instant::now() + FIRST_PACKET_TIMEOUT);
+    assert_eq!(
+        events.recv_timeout(READY_TIMEOUT).unwrap().status,
+        DiscoveryStatus::Running
+    );
+
+    let old_peer = DeviceInfo {
+        instance_id: Uuid::from_u128(1),
+        display_name: "Old network".into(),
+        platform: "Windows".into(),
+    };
+    loopback_sender(Ipv4Addr::LOCALHOST)
+        .send_to(
+            &encode_announce(&old_peer).unwrap(),
+            (MULTICAST_GROUP, old_port),
+        )
+        .unwrap();
+    let before = events.recv_timeout(READY_TIMEOUT).unwrap();
+    assert_single_peer(&before, &old_peer);
+
+    let offline = service.recover_network(None);
+    assert_eq!(
+        offline,
+        DiscoverySnapshot {
+            sequence: before.sequence + 1,
+            local_name: before.local_name.clone(),
+            status: DiscoveryStatus::Failed {
+                message: "无可用网络".into(),
+            },
+            peers: vec![],
+        }
+    );
+    assert!(service.worker.is_none());
+    assert_eq!(events.recv_timeout(READY_TIMEOUT).unwrap(), offline);
+    assert_eq!(service.recover_network(None), offline);
+    assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+    let invalid = DiscoveryConfig::loopback(0);
+    let mut previous = offline;
+    for automatic in [true, false] {
+        let response = if automatic {
+            service.recover_network(Some(invalid))
+        } else {
+            service.retry(invalid)
+        };
+        let starting = events.recv_timeout(READY_TIMEOUT).unwrap();
+        let failed = events.recv_timeout(READY_TIMEOUT).unwrap();
+        assert_eq!(
+            starting,
+            DiscoverySnapshot {
+                sequence: previous.sequence + 1,
+                status: DiscoveryStatus::Starting,
+                ..previous.clone()
+            }
+        );
+        assert_eq!(
+            failed,
+            DiscoverySnapshot {
+                sequence: starting.sequence + 1,
+                status: DiscoveryStatus::Failed {
+                    message: "设备发现端口必须大于 0".into(),
+                },
+                ..starting
+            }
+        );
+        assert_eq!(response, failed);
+        assert!(service.worker.is_none());
+        previous = failed;
+    }
+
+    let config = DiscoveryConfig::loopback(new_port);
+    let retried_at = Instant::now();
+    service.retry(config);
+    let (first_packet, recovered) = announcement(&new_observer, retried_at + FIRST_PACKET_TIMEOUT);
+    assert_eq!(recovered, old_announcement);
+    let starting = events.recv_timeout(READY_TIMEOUT).unwrap();
+    let running = events.recv_timeout(READY_TIMEOUT).unwrap();
+    assert_eq!(starting.status, DiscoveryStatus::Starting);
+    assert_eq!(starting.sequence, previous.sequence + 1);
+    assert!(starting.peers.is_empty());
+    assert_eq!(
+        running,
+        DiscoverySnapshot {
+            sequence: starting.sequence + 1,
+            status: DiscoveryStatus::Running,
+            ..starting
+        }
+    );
+    assert!(service.worker.is_some());
+    assert_eq!(service.retry(config), running);
+    assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    println!(
+        "Core retry on {new_port}, first packet {:?}, empty Running sequence {}",
+        first_packet.duration_since(retried_at),
+        running.sequence
+    );
+}
+
+#[test]
 fn retry_keeps_failed_start_retriable() {
     let (tx, events) = mpsc::channel();
     let mut service = DiscoveryService::new(move |snapshot| tx.send(snapshot).unwrap());
@@ -319,11 +525,14 @@ fn retry_reaps_failed_worker() {
     assert_eq!(failed.peers, vec![peer]);
     let old_worker = service.worker.as_ref().unwrap();
     assert!(!old_worker.thread.is_finished());
-    let old_stopping = Arc::clone(&old_worker.stopping);
+    let old_signal = Arc::clone(&old_worker.signal);
     let old_thread_id = old_worker.thread.thread().id();
 
     let response = service.retry(config);
-    assert!(old_stopping.load(Ordering::Relaxed));
+    assert_eq!(
+        old_signal.load(Ordering::Acquire),
+        WorkerSignal::Rebuild as u8
+    );
     let new_thread_id = service.worker.as_ref().unwrap().thread.thread().id();
     assert_ne!(new_thread_id, old_thread_id);
     assert_eq!(service.shared.local, original_local);

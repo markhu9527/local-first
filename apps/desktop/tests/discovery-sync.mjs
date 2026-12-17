@@ -249,13 +249,16 @@ function recordAnnouncements(observer, port) {
   return packets;
 }
 
-// CDP installs this in each new document before the React entry point. Tauri's native
-// listener IDs remain observable even when the corresponding JS handler no longer exists.
+// CDP installs this before React. The Tauri event probe also sees stale native IDs even
+// when no JS callback for them exists in this document.
 function installProbe(gateResponses) {
   if (window !== window.top) return;
   const event = "discovery-changed";
   const requests = [];
   const dispatchIds = [];
+  const windowDispatches = [];
+  const windowListenerChanges = [];
+  const windowListeners = new Map();
   const appCallbacks = [];
   const gates = new Map();
   const errors = [];
@@ -269,21 +272,62 @@ function installProbe(gateResponses) {
     },
   });
 
+  const add = window.addEventListener;
+  const remove = window.removeEventListener;
+  const dispatch = window.dispatchEvent;
+  window.addEventListener = function (type, listener, options) {
+    if (this === window && type === event && typeof listener === "function") {
+      const id = `window:${windowListenerChanges.length + 1}`;
+      const wrapped = (message) => {
+        listener.call(window, message);
+        appCallbacks.push({
+          id,
+          payload: structuredClone(message.detail),
+          handledAt: performance.now(),
+        });
+      };
+      windowListeners.set(listener, { id, wrapped });
+      windowListenerChanges.push({ action: "add", id, at: performance.now() });
+      return add.call(this, type, wrapped, options);
+    }
+    return add.call(this, type, listener, options);
+  };
+  window.removeEventListener = function (type, listener, options) {
+    const registered = this === window && type === event && windowListeners.get(listener);
+    if (registered) {
+      windowListeners.delete(listener);
+      windowListenerChanges.push({ action: "remove", id: registered.id, at: performance.now() });
+      return remove.call(this, type, registered.wrapped, options);
+    }
+    return remove.call(this, type, listener, options);
+  };
+  window.dispatchEvent = function (message) {
+    if (this === window && message.type === event) {
+      windowDispatches.push(structuredClone(message.detail));
+    }
+    return dispatch.call(this, message);
+  };
+
   window.__discoverySyncProbe = {
     read: () => ({
       timeOrigin: performance.timeOrigin,
       requests,
       dispatchIds,
+      windowDispatches,
+      windowListenerChanges,
       appCallbacks,
       errors,
-      activeIds: requests
-        .filter(
-          ({ command, handlerId, result }) =>
-            command === "listen" &&
-            Number.isInteger(result) &&
-            window.__TAURI_INTERNALS__.callbacks.has(handlerId),
-        )
-        .map(({ result }) => result),
+      activeIds: [
+        ...requests
+          .filter(
+            ({ command, handlerId, result }) =>
+              command === "listen" &&
+              Number.isInteger(result) &&
+              window.__TAURI_INTERNALS__.callbacks.has(handlerId),
+          )
+          .map(({ result }) => result),
+        ...Array.from(windowListeners.values(), ({ id }) => id),
+      ],
     }),
     release(index) {
       const release = gates.get(index);
@@ -442,43 +486,103 @@ async function rendered(cdp, timeOrigin, peers, status = "运行中") {
   }, `rendered ${status} with ${peers.length} peer(s)`);
 }
 
+function assertWindowListener(probe) {
+  assert.deepEqual(requestsFor(probe, "listen"), []);
+  assert.deepEqual(requestsFor(probe, "unlisten"), []);
+  assert.deepEqual(
+    probe.windowListenerChanges.map(({ action }) => action),
+    ["add", "remove", "add"],
+  );
+  const [first, removed, current] = probe.windowListenerChanges;
+  assert.equal(removed.id, first.id);
+  assert.notEqual(first.id, current.id);
+  assert.deepEqual(probe.activeIds, [current.id]);
+  return current;
+}
+
+function assertDispatch(probe, listenerId, snapshot, beforeWindowDispatches = 0) {
+  const tauriEvent = typeof listenerId === "number";
+  assert.deepEqual(
+    probe.dispatchIds,
+    tauriEvent ? [listenerId] : [],
+    "native discovery listener ids",
+  );
+  assert.deepEqual(
+    probe.windowDispatches.slice(beforeWindowDispatches),
+    tauriEvent ? [] : [snapshot],
+  );
+}
+
+async function holdStartup(cdp, previousTimeOrigin) {
+  const timeOrigin = await reload(cdp, previousTimeOrigin);
+  const probe = await until(async () => {
+    const probe = await readProbe(cdp);
+    const listens = requestsFor(probe, "listen");
+    if (listens.length) {
+      return (
+        listens.length >= 2 && listens.every(({ receivedAt }) => receivedAt !== undefined) && probe
+      );
+    }
+    return requestsFor(probe, "snapshot")[0]?.receivedAt !== undefined && probe;
+  }, "native startup IPC response held");
+  const listens = requestsFor(probe, "listen");
+  const reads = requestsFor(probe, "snapshot");
+  assert.equal(probe.timeOrigin, timeOrigin);
+  if (listens.length) {
+    assert.equal(listens.length, 2);
+    assert.notEqual(listens[0].result, listens[1].result);
+    assert.equal(reads.length, 0);
+    assert.deepEqual(requestsFor(probe, "unlisten"), []);
+    assert.deepEqual(
+      probe.activeIds,
+      listens.map(({ result }) => result),
+    );
+    assert.ok(listens.every(({ releasedAt }) => releasedAt === undefined));
+  } else {
+    const current = assertWindowListener(probe);
+    assert.equal(reads.length, 1);
+    assert.ok(current.at <= reads[0].requestedAt);
+    assert.equal(reads[0].callbackAt, undefined);
+    assert.equal(reads[0].releasedAt, undefined);
+  }
+  return probe;
+}
+
 async function assertSubscriptionOrderAndLateSnapshot(cdp, initialPage, peer, instanceId, packets) {
   const { identifier } = await cdp.command("Page.addScriptToEvaluateOnNewDocument", {
     source: `(${installProbe.toString()})(true)`,
   });
-  const timeOrigin = await reload(cdp, initialPage.timeOrigin);
-  const held = await until(async () => {
-    const probe = await readProbe(cdp);
-    const listens = requestsFor(probe, "listen");
-    return (
-      listens.length >= 2 && listens.every(({ receivedAt }) => receivedAt !== undefined) && probe
-    );
-  }, "two native listen responses held");
+  const abandoned = await holdStartup(cdp, initialPage.timeOrigin);
+  console.log("startup responses held before reload", JSON.stringify(abandoned));
+  // Keep the first document's native responses gated while a real reload destroys it.
+  const held = await holdStartup(cdp, abandoned.timeOrigin);
+  const { timeOrigin } = held;
   const [first, current] = requestsFor(held, "listen");
-  assert.equal(requestsFor(held, "listen").length, 2);
-  assert.notEqual(first.result, current.result);
-  assert.equal(requestsFor(held, "snapshot").length, 0);
-  assert.equal(requestsFor(held, "unlisten").length, 0);
-  assert.deepEqual(held.activeIds, [first.result, current.result]);
-
   const release = (record) => cdp.evaluate(`window.__discoverySyncProbe.release(${record.index})`);
-  const firstReleasedAt = await release(first);
-  const cancelled = await until(async () => {
-    const probe = await readProbe(cdp);
-    return (
-      requestsFor(probe, "unlisten").some(({ receivedAt }) => receivedAt !== undefined) && probe
+  let listenerId;
+  let listenerReadyAt;
+  if (first) {
+    await release(first);
+    const cancelled = await until(async () => {
+      const probe = await readProbe(cdp);
+      return (
+        requestsFor(probe, "unlisten").some(({ receivedAt }) => receivedAt !== undefined) && probe
+      );
+    }, "StrictMode unlisten for the late first registration");
+    assert.deepEqual(
+      requestsFor(cancelled, "unlisten").map(({ eventId }) => eventId),
+      [first.result],
     );
-  }, "StrictMode unlisten for the late first registration");
-  const unlistens = requestsFor(cancelled, "unlisten");
-  assert.deepEqual(
-    unlistens.map(({ eventId }) => eventId),
-    [first.result],
-  );
-  assert.deepEqual(cancelled.activeIds, [current.result]);
-  assert.equal(requestsFor(cancelled, "snapshot").length, 0);
+    assert.deepEqual(cancelled.activeIds, [current.result]);
+    assert.deepEqual(requestsFor(cancelled, "snapshot"), []);
+    listenerId = current.result;
+    listenerReadyAt = await release(current);
+  } else {
+    const listener = assertWindowListener(held);
+    listenerId = listener.id;
+    listenerReadyAt = listener.at;
+  }
   await cdp.evaluate("window.__discoverySyncProbe.clearDispatchIds()");
-
-  const currentReleasedAt = await release(current);
   const oldRead = await until(
     async () =>
       requestsFor(await readProbe(cdp), "snapshot").find(
@@ -487,7 +591,7 @@ async function assertSubscriptionOrderAndLateSnapshot(cdp, initialPage, peer, in
     "native initial snapshot response held",
   );
   const old = oldRead.result;
-  assert.ok(currentReleasedAt <= oldRead.requestedAt);
+  assert.ok(listenerReadyAt <= oldRead.requestedAt);
   assert.equal(old.status.kind, "running");
   assert.equal(old.localName, initialPage.name);
   assert.deepEqual(old.peers, []);
@@ -504,7 +608,7 @@ async function assertSubscriptionOrderAndLateSnapshot(cdp, initialPage, peer, in
   const joined = { ...old, sequence: old.sequence + 1, peers: [peerB] };
   assert.deepEqual(
     beforeOldRead.appCallbacks.map(({ id, payload }) => ({ id, payload })),
-    [{ id: current.result, payload: joined }],
+    [{ id: listenerId, payload: joined }],
   );
   assert.equal(requestsFor(beforeOldRead, "snapshot")[0].callbackAt, undefined);
   const oldReleasedAt = await release(oldRead);
@@ -526,33 +630,32 @@ async function assertSubscriptionOrderAndLateSnapshot(cdp, initialPage, peer, in
   assert.equal(requestsFor(complete, "snapshot").length, 1);
   assert.deepEqual(
     requestsFor(complete, "unlisten").map(({ eventId }) => eventId),
-    [first.result],
+    first ? [first.result] : [],
   );
   await cdp.command("Page.removeScriptToEvaluateOnNewDocument", { identifier });
   console.log(
     "subscription order and late snapshot",
     JSON.stringify({
       timeOrigin,
-      first,
-      current,
-      firstReleasedAt,
-      currentReleasedAt,
-      unlistens,
+      listenerReadyAt,
+      windowListenerChanges: complete.windowListenerChanges,
+      tauriListenRequests: requestsFor(complete, "listen"),
+      tauriUnlistenRequests: requestsFor(complete, "unlisten"),
       activeIds: complete.activeIds,
       snapshotRequest: delivered,
       appCallbacks: complete.appCallbacks,
       oldReleasedAt,
       running,
-      readsWithBothHeld: requestsFor(held, "snapshot").length,
-      readsWithCurrentHeld: requestsFor(cancelled, "snapshot").length,
-      discoveryDispatchIds: complete.dispatchIds,
+      nativeDispatchIds: complete.dispatchIds,
+      windowDispatches: complete.windowDispatches,
       pageAfterOldRead,
     }),
   );
+  assertDispatch(complete, listenerId, joined);
   return { joined, peerB, timeOrigin };
 }
 
-async function assertReloadKeepsOneNativeListener(cdp, joined, previousTimeOrigin) {
+async function assertReloadKeepsOneListener(cdp, joined, previousTimeOrigin) {
   await cdp.command("Page.addScriptToEvaluateOnNewDocument", {
     source: `(${installProbe.toString()})(false)`,
   });
@@ -564,7 +667,8 @@ async function assertReloadKeepsOneNativeListener(cdp, joined, previousTimeOrigi
     const probe = await until(async () => {
       const current = await readProbe(cdp);
       return (
-        requestsFor(current, "unlisten").some(({ receivedAt }) => receivedAt !== undefined) &&
+        (current.windowListenerChanges.length > 0 ||
+          requestsFor(current, "unlisten").some(({ receivedAt }) => receivedAt !== undefined)) &&
         current
       );
     }, `round ${round} StrictMode unlisten completed`);
@@ -573,14 +677,18 @@ async function assertReloadKeepsOneNativeListener(cdp, joined, previousTimeOrigi
     const unlistens = requestsFor(probe, "unlisten");
     assert.equal(probe.timeOrigin, timeOrigin);
     assert.equal(probe.appCallbacks.length, 0);
-    assert.equal(listens.length, 2);
     assert.equal(reads.length, 1);
     assert.deepEqual(reads[0].result, joined);
-    assert.deepEqual(
-      unlistens.map(({ eventId }) => eventId),
-      [listens[0].result],
-    );
-    assert.deepEqual(probe.activeIds, [listens[1].result]);
+    if (listens.length) {
+      assert.equal(listens.length, 2);
+      assert.deepEqual(
+        unlistens.map(({ eventId }) => eventId),
+        [listens[0].result],
+      );
+      assert.deepEqual(probe.activeIds, [listens[1].result]);
+    } else {
+      assert.ok(assertWindowListener(probe).at <= reads[0].requestedAt);
+    }
     assert.equal(page.name, joined.localName);
     [currentListenId] = probe.activeIds;
     console.log(
@@ -589,7 +697,8 @@ async function assertReloadKeepsOneNativeListener(cdp, joined, previousTimeOrigi
         round,
         timeOrigin,
         currentListenId,
-        cancelledId: unlistens[0].eventId,
+        cancelledId: unlistens[0]?.eventId ?? probe.windowListenerChanges[1].id,
+        nativeListenRequests: listens.length,
         snapshot: reads[0].result,
         eventCallbacks: probe.appCallbacks.length,
         page,
@@ -647,6 +756,7 @@ async function assertQuietHeartbeats(cdp, peer, peerA, peerB, joined, packets) {
   const after = await readProbe(cdp);
   const counts = {
     nativeDispatchLookups: after.dispatchIds.length - before.dispatchIds.length,
+    windowDispatches: after.windowDispatches.length - before.windowDispatches.length,
     appEventCallbacks: after.appCallbacks.length - before.appCallbacks.length,
     snapshotRequests:
       requestsFor(after, "snapshot").length - requestsFor(before, "snapshot").length,
@@ -669,7 +779,12 @@ async function assertQuietHeartbeats(cdp, peer, peerA, peerB, joined, packets) {
     observed.fromB.length >= 4 &&
       observed.fromB.every(({ wire }) => wire === observed.fromB[0].wire),
   );
-  assert.deepEqual(counts, { nativeDispatchLookups: 0, appEventCallbacks: 0, snapshotRequests: 0 });
+  assert.deepEqual(counts, {
+    nativeDispatchLookups: 0,
+    windowDispatches: 0,
+    appEventCallbacks: 0,
+    snapshotRequests: 0,
+  });
   assert.deepEqual(afterSnapshot, beforeSnapshot);
   assert.deepEqual(afterPage, beforePage);
   assert.deepEqual(
@@ -737,12 +852,13 @@ async function assertFullSnapshotsForVisibleChanges(
         label,
         currentListenId,
         nativeDispatchIds: after.dispatchIds,
+        windowDispatches: after.windowDispatches.length - before.windowDispatches.length,
         appCallbacks,
         snapshot,
         page,
       }),
     );
-    assert.deepEqual(after.dispatchIds, [currentListenId], "native discovery listener ids");
+    assertDispatch(after, currentListenId, snapshot, before.windowDispatches.length);
     assert.deepEqual(
       appCallbacks.map(({ id }) => id),
       [currentListenId],
@@ -761,15 +877,16 @@ async function assertFullSnapshotsForVisibleChanges(
   return snapshot;
 }
 
-async function assertStatusSnapshotRenders(cdp, snapshot, { currentListenId, timeOrigin }) {
+async function assertStatusSnapshotRenders(cdp, snapshot, timeOrigin) {
   const message = "T04 状态测试";
   const failed = {
     ...snapshot,
     sequence: snapshot.sequence + 1,
     status: { kind: "failed", message },
   };
-  await cdp.evaluate(`window.__internal_unstable_listeners_function_id__(
-    ${JSON.stringify({ event: "discovery-changed", payload: failed })}, [${currentListenId}])`);
+  await cdp.evaluate(
+    `window.dispatchEvent(new CustomEvent('discovery-changed', { detail: ${JSON.stringify(failed)} }))`,
+  );
   const page = await rendered(cdp, timeOrigin, snapshot.peers, "运行失败");
   assert.equal(page.alert, message);
   assert.equal(page.alertVisible, true);
@@ -845,10 +962,8 @@ async function main() {
     const { device: peerA } = await until(() => packets[0], "A first UDP announcement");
     assert.equal(peerA.displayName, initial.name);
     assert.equal(peerA.platform, "Windows");
-    const initialIds =
-      await cdp.evaluate(`Object.getOwnPropertyNames(window.__internal_unstable_listeners_object_id__['discovery-changed'])
-      .filter((id) => window.__TAURI_INTERNALS__.callbacks.has(window.__internal_unstable_listeners_object_id__['discovery-changed'][id].handlerId)).map(Number)`);
-    assert.equal(initialIds.length, 1);
+    const initialNativeIds = await cdp.evaluate(`Object.getOwnPropertyNames(
+      window.__internal_unstable_listeners_object_id__?.['discovery-changed'] ?? {}).map(Number)`);
     console.log(
       "initial document",
       JSON.stringify({
@@ -856,7 +971,7 @@ async function main() {
         runningUrl,
         timeOrigin: initial.timeOrigin,
         peerA,
-        activeIds: initialIds,
+        initialNativeIds,
       }),
     );
     await assertDesktopAndLoopback(pid, debugPort);
@@ -870,7 +985,7 @@ async function main() {
       instanceId,
       packets,
     );
-    const current = await assertReloadKeepsOneNativeListener(cdp, joined, timeOrigin);
+    const current = await assertReloadKeepsOneListener(cdp, joined, timeOrigin);
     requireRunning(app, "A");
     assert.equal(app.child.pid, pid);
     await assertSingleEndpoint(pid, port);
@@ -882,7 +997,7 @@ async function main() {
       joined,
       current,
     );
-    await assertStatusSnapshotRenders(cdp, finalSnapshot, current);
+    await assertStatusSnapshotRenders(cdp, finalSnapshot, current.timeOrigin);
   } catch (error) {
     failure = error;
   } finally {

@@ -1,5 +1,4 @@
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 type DeviceInfo = {
   instanceId: string;
@@ -22,38 +21,25 @@ export function subscribeDiscovery(
   onError: (error: unknown) => void,
 ): () => void {
   let active = true;
-  let unlisten: UnlistenFn | undefined;
 
-  function unsubscribe(): void {
-    active = false;
-    window.removeEventListener("pagehide", unsubscribe);
-    if (unlisten) {
-      const stop = unlisten;
-      unlisten = undefined;
-      void Promise.resolve(stop()).catch((error: unknown) => {
-        console.error("取消设备发现订阅失败", error);
-      });
-    }
+  function handleChange(event: Event) {
+    onSnapshot((event as CustomEvent<DiscoverySnapshot>).detail);
   }
 
-  async function connect() {
+  window.addEventListener("discovery-changed", handleChange);
+  // Let React clean up its first StrictMode effect before it issues a read.
+  queueMicrotask(async () => {
+    if (!active) return;
     try {
-      unlisten = await listen<DiscoverySnapshot>("discovery-changed", ({ payload }) => {
-        if (active) onSnapshot(payload);
-      });
-      if (!active) {
-        unsubscribe();
-        return;
-      }
-
       const snapshot = await invoke<DiscoverySnapshot>("discovery_snapshot");
       if (active) onSnapshot(snapshot);
     } catch (error) {
       if (active) onError(error);
     }
-  }
+  });
 
-  window.addEventListener("pagehide", unsubscribe);
-  void connect();
-  return unsubscribe;
+  return () => {
+    active = false;
+    window.removeEventListener("discovery-changed", handleChange);
+  };
 }

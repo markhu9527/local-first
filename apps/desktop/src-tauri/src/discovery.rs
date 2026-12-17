@@ -3,10 +3,10 @@ use std::num::NonZeroU16;
 use std::sync::Mutex;
 
 use local_first_core::discovery::{DiscoveryConfig, DiscoveryService, DiscoverySnapshot};
-use tauri::{Emitter, Manager, RunEvent, State};
+use tauri::{Config, Manager, RunEvent, State};
 
 const LOOPBACK_PORT_ENV: &str = "LOCAL_FIRST_DISCOVERY_LOOPBACK_PORT";
-const DISCOVERY_CHANGED: &str = "discovery-changed";
+const MAIN_WINDOW: &str = "main";
 
 fn parse_discovery_config(value: Option<&OsStr>) -> Result<DiscoveryConfig, String> {
     let Some(value) = value else {
@@ -19,12 +19,44 @@ fn parse_discovery_config(value: Option<&OsStr>) -> Result<DiscoveryConfig, Stri
     Ok(DiscoveryConfig::loopback(port.get()))
 }
 
+fn main_origin(config: &Config) -> String {
+    if tauri::is_dev()
+        && let Some(url) = &config.build.dev_url
+    {
+        return url.origin().ascii_serialization();
+    }
+    if cfg!(windows) {
+        let https = config
+            .app
+            .windows
+            .iter()
+            .any(|window| window.label == MAIN_WINDOW && window.use_https_scheme);
+        if https {
+            "https://tauri.localhost".into()
+        } else {
+            "http://tauri.localhost".into()
+        }
+    } else {
+        "tauri://localhost".into()
+    }
+}
+
 pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let port = std::env::var_os(LOOPBACK_PORT_ENV);
     let config = parse_discovery_config(port.as_deref())?;
+    let origin = serde_json::to_string(&main_origin(app.config()))?;
     let app_handle = app.handle().clone();
     app.manage(Mutex::new(DiscoveryService::new(move |snapshot| {
-        let _ = app_handle.emit(DISCOVERY_CHANGED, snapshot);
+        if let Some(window) = app_handle.get_webview_window(MAIN_WINDOW)
+            && let Ok(detail) = serde_json::to_string(&snapshot)
+        {
+            // Check the origin in the document that actually receives the script.
+            let _ = window.eval(format!(
+                "if (this.location.protocol + '//' + this.location.host === {origin}) {{\
+                   this.dispatchEvent(new CustomEvent('discovery-changed', {{ detail: {detail} }}));\
+                 }}"
+            ));
+        }
     })));
     let service = app.state::<Mutex<DiscoveryService>>();
     // Core 会在快照中报告组播启动失败，页面可照常打开。

@@ -115,6 +115,17 @@ impl Shared {
             true
         });
     }
+
+    fn receive_datagram(&self, packet: &[u8], received: Instant) {
+        let Some(device) = decode_announce(packet) else {
+            return;
+        };
+        self.update(|state| {
+            state
+                .peers
+                .receive_announcement(self.local.instance_id, device, received)
+        });
+    }
 }
 
 struct Worker {
@@ -263,13 +274,7 @@ fn run_discovery(
         match socket.recv(&mut buffer) {
             Ok(length) => {
                 let received = Instant::now();
-                if let Some(device) = decode_announce(&buffer[..length]) {
-                    shared.update(|state| {
-                        state
-                            .peers
-                            .receive_announcement(shared.local.instance_id, device, received)
-                    });
-                }
+                shared.receive_datagram(&buffer[..length], received);
             }
             Err(error)
                 if matches!(

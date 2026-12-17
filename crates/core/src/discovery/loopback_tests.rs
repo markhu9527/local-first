@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use socket2::{Domain, Protocol, Socket, Type};
 use uuid::Uuid;
 
 const PORT_ENV: &str = "LOCAL_FIRST_DISCOVERY_LOOPBACK_PORT";
@@ -182,7 +184,7 @@ fn observer() -> (UdpSocket, u16) {
     (socket, port)
 }
 
-fn receive_packet(socket: &UdpSocket, deadline: Instant) -> (Instant, Vec<u8>) {
+fn receive_packet(socket: &UdpSocket, deadline: Instant) -> (Instant, SocketAddr, Vec<u8>) {
     let mut bytes = [0; 65_535];
     while Instant::now() < deadline {
         match socket.recv_from(&mut bytes) {
@@ -192,8 +194,7 @@ fn receive_packet(socket: &UdpSocket, deadline: Instant) -> (Instant, Vec<u8>) {
                     received <= deadline,
                     "multicast packet arrived after the deadline"
                 );
-                assert_eq!(source.ip(), Ipv4Addr::LOCALHOST);
-                return (received, bytes[..length].to_vec());
+                return (received, source, bytes[..length].to_vec());
             }
             Err(error)
                 if matches!(
@@ -207,11 +208,21 @@ fn receive_packet(socket: &UdpSocket, deadline: Instant) -> (Instant, Vec<u8>) {
 }
 
 fn announcement(socket: &UdpSocket, deadline: Instant) -> (Instant, DeviceInfo) {
-    let (received, bytes) = receive_packet(socket, deadline);
+    let (received, source, bytes) = receive_packet(socket, deadline);
+    assert_eq!(source.ip(), Ipv4Addr::LOCALHOST);
     (
         received,
         decode_announce(&bytes).expect("expected a valid announcement"),
     )
+}
+
+fn loopback_sender(source: Ipv4Addr) -> UdpSocket {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+    socket.bind(&SocketAddr::from((source, 0)).into()).unwrap();
+    socket.set_multicast_if_v4(&Ipv4Addr::LOCALHOST).unwrap();
+    socket.set_multicast_loop_v4(true).unwrap();
+    socket.set_multicast_ttl_v4(1).unwrap();
+    socket.into()
 }
 
 fn assert_single_peer(snapshot: &DiscoverySnapshot, peer: &DeviceInfo) {
@@ -266,7 +277,8 @@ fn oversized_datagram_keeps_receiving() {
     bytes.resize(600, b' ');
     let group = SocketAddr::from((MULTICAST_GROUP, port));
     assert_eq!(socket.send_to(&bytes, group).unwrap(), bytes.len());
-    let (_, received) = receive_packet(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+    let (_, source, received) = receive_packet(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+    assert_eq!(source.ip(), Ipv4Addr::LOCALHOST);
     assert_eq!(received, bytes);
 
     let mut b = PeerProcess::spawn(port);
@@ -279,6 +291,105 @@ fn oversized_datagram_keeps_receiving() {
     println!("oversized: 600 bytes observed, following valid peer accepted");
     a.stop();
     b.stop();
+}
+
+#[test]
+fn replayed_announcements_keep_instance_order_across_sources() {
+    let (observer, port) = observer();
+    let mut a = PeerProcess::spawn(port);
+    a.send("GO");
+    a.running();
+    let (_, local) = announcement(&observer, Instant::now() + FIRST_PACKET_TIMEOUT);
+    assert_eq!(local.instance_id, a.instance_id);
+    let local_packet = encode_announce(&local).unwrap();
+
+    let initial = a.snapshot();
+    assert_eq!(initial.status, DiscoveryStatus::Running);
+    assert!(initial.peers.is_empty());
+
+    let primary = loopback_sender(Ipv4Addr::LOCALHOST);
+    let secondary = loopback_sender(Ipv4Addr::new(127, 0, 0, 2));
+    let group = SocketAddr::from((MULTICAST_GROUP, port));
+    let local_source = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let send_and_observe = |sender: &UdpSocket, packet: &[u8]| {
+        let sender_addr = sender.local_addr().unwrap();
+        assert_eq!(sender.send_to(packet, group).unwrap(), packet.len());
+        let deadline = Instant::now() + FIRST_PACKET_TIMEOUT;
+        loop {
+            let (_, source, bytes) = receive_packet(&observer, deadline);
+            if source == sender_addr {
+                assert_eq!(bytes.as_slice(), packet);
+                return source;
+            }
+            assert_eq!(source, local_source);
+            assert_eq!(bytes, local_packet);
+        }
+    };
+    let expect_change = |a: &mut PeerProcess, delta, expected: &[DeviceInfo]| {
+        let (_, event) = a.found(Instant::now() + DISCOVERY_TIMEOUT);
+        assert_eq!(event.status, DiscoveryStatus::Running);
+        assert_eq!(event.peers, expected);
+        assert_eq!(event.sequence, initial.sequence + delta);
+        assert_eq!(a.snapshot(), event);
+        event
+    };
+
+    let p = DeviceInfo {
+        instance_id: Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap(),
+        display_name: "Shared".into(),
+        platform: "Windows".into(),
+    };
+    let q = DeviceInfo {
+        instance_id: Uuid::parse_str("550e8400-e29b-41d4-a716-446655440001").unwrap(),
+        ..p.clone()
+    };
+    let renamed = DeviceInfo {
+        display_name: "Zulu".into(),
+        ..p.clone()
+    };
+    let updated = DeviceInfo {
+        platform: "macOS".into(),
+        ..renamed.clone()
+    };
+    let p_packet = encode_announce(&p).unwrap();
+
+    let primary_source = send_and_observe(&primary, &p_packet);
+    let first = expect_change(&mut a, 1, std::slice::from_ref(&p));
+
+    send_and_observe(&primary, &p_packet);
+    let secondary_source = send_and_observe(&secondary, &p_packet);
+    let single_replay = a.snapshot();
+    assert_eq!(single_replay, first);
+
+    send_and_observe(&secondary, &local_packet);
+    send_and_observe(&secondary, &encode_announce(&q).unwrap());
+    let together = expect_change(&mut a, 2, &[p, q.clone()]);
+
+    send_and_observe(&primary, &p_packet);
+    send_and_observe(&secondary, &p_packet);
+    let double_replay = a.snapshot();
+    assert_eq!(double_replay, together);
+
+    send_and_observe(&secondary, &encode_announce(&renamed).unwrap());
+    let after_rename = expect_change(&mut a, 3, &[renamed, q.clone()]);
+    send_and_observe(&primary, &encode_announce(&updated).unwrap());
+    let after_platform = expect_change(&mut a, 4, &[updated, q]);
+
+    let row_counts = [
+        &initial,
+        &first,
+        &single_replay,
+        &together,
+        &double_replay,
+        &after_rename,
+        &after_platform,
+    ]
+    .map(|snapshot| snapshot.peers.len());
+    println!(
+        "sources {primary_source} and {secondary_source}, same-name IDs [{}, {}], row counts {row_counts:?}",
+        together.peers[0].instance_id, together.peers[1].instance_id
+    );
+    a.stop();
 }
 
 #[test]

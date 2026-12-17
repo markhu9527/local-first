@@ -7,7 +7,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use super::DiscoveryConfig;
 
 pub(super) const MULTICAST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 42, 99);
-const SOCKET_TIMEOUT: Duration = Duration::from_millis(200);
+pub(super) const SOCKET_TIMEOUT: Duration = Duration::from_millis(200);
 
 pub(super) fn open_socket(config: DiscoveryConfig) -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;

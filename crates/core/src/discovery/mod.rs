@@ -19,9 +19,10 @@ use uuid::Uuid;
 
 use peers::PeerTable;
 use protocol::{decode_announce, encode_announce};
-use transport::{MULTICAST_GROUP, open_socket};
+use transport::{MULTICAST_GROUP, SOCKET_TIMEOUT, open_socket};
 
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(3);
+const EXPIRY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiscoveryConfig {
@@ -125,6 +126,17 @@ impl Shared {
                 .peers
                 .receive_announcement(self.local.instance_id, device, received)
         });
+    }
+
+    fn check_expiry(&self, now: Instant, next_check: &mut Instant) {
+        if now < *next_check {
+            return;
+        }
+        self.update(|state| state.peers.expire(now));
+        *next_check += EXPIRY_CHECK_INTERVAL;
+        if *next_check <= now {
+            *next_check = now + EXPIRY_CHECK_INTERVAL;
+        }
     }
 }
 
@@ -257,13 +269,17 @@ fn run_discovery(
             .map_err(|error| format!("无法发送设备公告：{error}"))
     };
     send_announcement()?;
-    let mut next_announcement = Instant::now() + ANNOUNCE_INTERVAL;
+    let started = Instant::now();
+    let mut next_announcement = started + ANNOUNCE_INTERVAL;
+    let mut next_check = started + EXPIRY_CHECK_INTERVAL;
+    let mut read_timeout = SOCKET_TIMEOUT;
     shared.set_status(DiscoveryStatus::Running);
 
     // Winsock 将被截断的 UDP 报文报为接收错误。完整接收后再校验协议长度。
     let mut buffer = vec![0; 65_535];
     while !stopping.load(Ordering::Relaxed) {
         let now = Instant::now();
+        shared.check_expiry(now, &mut next_check);
         if now >= next_announcement {
             send_announcement()?;
             next_announcement += ANNOUNCE_INTERVAL;
@@ -271,6 +287,22 @@ fn run_discovery(
                 next_announcement = now + ANNOUNCE_INTERVAL;
             }
         }
+
+        let remaining = next_check
+            .min(next_announcement)
+            .saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            continue;
+        }
+        let timeout_ms = remaining.min(SOCKET_TIMEOUT).as_millis().max(1) as u64;
+        let timeout = Duration::from_millis(timeout_ms);
+        if timeout != read_timeout {
+            socket
+                .set_read_timeout(Some(timeout))
+                .map_err(|error| format!("无法设置设备发现接收超时：{error}"))?;
+            read_timeout = timeout;
+        }
+
         match socket.recv(&mut buffer) {
             Ok(length) => {
                 let received = Instant::now();

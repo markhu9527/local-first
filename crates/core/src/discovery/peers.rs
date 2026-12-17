@@ -1,8 +1,10 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
 use super::DeviceInfo;
+
+const PEER_TIMEOUT: Duration = Duration::from_secs(12);
 
 struct PeerEntry {
     device: DeviceInfo,
@@ -43,6 +45,13 @@ impl PeerTable {
         true
     }
 
+    pub(super) fn expire(&mut self, now: Instant) -> bool {
+        let before = self.entries.len();
+        self.entries
+            .retain(|entry| now.saturating_duration_since(entry.last_seen) < PEER_TIMEOUT);
+        self.entries.len() != before
+    }
+
     pub(super) fn devices(&self) -> Vec<DeviceInfo> {
         self.entries
             .iter()
@@ -55,10 +64,27 @@ impl PeerTable {
 mod tests {
     use super::PeerTable;
     use crate::discovery::protocol::{decode_announce, encode_announce};
-    use crate::discovery::{DeviceInfo, DiscoveryService, DiscoveryStatus};
+    use crate::discovery::{DeviceInfo, DiscoveryService, DiscoverySnapshot, DiscoveryStatus};
     use serde_json::Value;
+    use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant};
     use uuid::Uuid;
+
+    fn running_service() -> (DiscoveryService, Receiver<DiscoverySnapshot>) {
+        let (tx, events) = mpsc::channel();
+        let service = DiscoveryService::new(move |snapshot| tx.send(snapshot).unwrap());
+        service.shared.set_status(DiscoveryStatus::Running);
+        assert_eq!(events.try_recv().unwrap(), service.snapshot());
+        (service, events)
+    }
+
+    fn peer(id: u128) -> DeviceInfo {
+        DeviceInfo {
+            instance_id: Uuid::from_u128(id),
+            display_name: "Shared".into(),
+            platform: "Windows".into(),
+        }
+    }
 
     #[test]
     fn announce_refreshes_only_last_seen() {
@@ -149,5 +175,87 @@ mod tests {
         assert_eq!(recovered.peers, vec![changed]);
         assert_eq!(recovered.sequence, original.sequence + 1);
         assert_eq!(last_seen(), t3);
+    }
+
+    #[test]
+    fn expiry_checks_each_second_at_twelve_seconds() {
+        let (service, events) = running_service();
+        let shared = &service.shared;
+        let t0 = Instant::now();
+        let mut next_check = t0 + Duration::from_secs(1);
+        let (p, q, r) = (peer(1), peer(2), peer(3));
+        for (device, received) in [(&p, t0), (&q, t0 + Duration::from_millis(1)), (&r, t0)] {
+            shared.receive_datagram(&encode_announce(device).unwrap(), received);
+        }
+        let online = service.snapshot();
+        assert_eq!(events.try_iter().count(), 3);
+
+        for second in 1..=11 {
+            shared.check_expiry(t0 + Duration::from_secs(second), &mut next_check);
+            assert_eq!(next_check, t0 + Duration::from_secs(second + 1));
+            assert_eq!(service.snapshot(), online);
+            assert_eq!(events.try_iter().count(), 0);
+        }
+
+        for (millis, expected, delta, changed) in [
+            (11_999, vec![p, q.clone(), r], 0, false),
+            (12_000, vec![q.clone()], 1, true),
+            (12_001, vec![q], 1, false),
+            (13_000, vec![], 2, true),
+        ] {
+            shared.check_expiry(t0 + Duration::from_millis(millis), &mut next_check);
+            let snapshot = service.snapshot();
+            assert_eq!(snapshot.peers, expected, "at {millis} ms");
+            assert_eq!(snapshot.status, DiscoveryStatus::Running);
+            assert_eq!(snapshot.sequence, online.sequence + delta);
+            let emitted: Vec<_> = events.try_iter().collect();
+            if changed {
+                assert_eq!(emitted, vec![snapshot]);
+            } else {
+                assert!(emitted.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn expiry_refreshes_after_short_packet_loss_and_readmits_peer() {
+        let (service, events) = running_service();
+        let shared = &service.shared;
+        let t0 = Instant::now();
+        let mut next_check = t0 + Duration::from_secs(1);
+        let p = peer(1);
+        let packet = encode_announce(&p).unwrap();
+        let mut invalid: Value = serde_json::from_slice(&packet).unwrap();
+        invalid["version"] = 2.into();
+        let invalid = serde_json::to_vec(&invalid).unwrap();
+
+        shared.receive_datagram(&packet, t0);
+        let online = service.snapshot();
+        assert_eq!(events.try_recv().unwrap(), online);
+
+        for second in 1..=20 {
+            let now = t0 + Duration::from_secs(second);
+            if second == 9 {
+                shared.receive_datagram(&packet, now);
+            }
+            if second == 20 {
+                shared.receive_datagram(&invalid, now);
+            }
+            shared.check_expiry(now, &mut next_check);
+            assert_eq!(service.snapshot(), online, "at {second} seconds");
+            assert_eq!(events.try_iter().count(), 0);
+        }
+
+        shared.check_expiry(t0 + Duration::from_secs(21), &mut next_check);
+        let expired = service.snapshot();
+        assert!(expired.peers.is_empty());
+        assert_eq!(expired.sequence, online.sequence + 1);
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), vec![expired]);
+
+        shared.receive_datagram(&packet, t0 + Duration::from_millis(21_001));
+        let returned = service.snapshot();
+        assert_eq!(returned.peers, vec![p]);
+        assert_eq!(returned.sequence, online.sequence + 2);
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), vec![returned]);
     }
 }

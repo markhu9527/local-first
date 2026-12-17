@@ -24,8 +24,9 @@ export function subscribeDiscovery(
   let active = true;
   let unlisten: UnlistenFn | undefined;
 
-  function unsubscribe() {
+  function unsubscribe(): void {
     active = false;
+    window.removeEventListener("pagehide", unsubscribe);
     if (unlisten) {
       const stop = unlisten;
       unlisten = undefined;
@@ -52,6 +53,7 @@ export function subscribeDiscovery(
     }
   }
 
+  window.addEventListener("pagehide", unsubscribe);
   void connect();
   return unsubscribe;
 }

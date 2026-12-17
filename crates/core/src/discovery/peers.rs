@@ -117,6 +117,40 @@ mod tests {
     }
 
     #[test]
+    fn status_change_publishes_full_snapshot_once() {
+        let (service, events) = running_service();
+        let shared = &service.shared;
+        let device = peer(1);
+        shared.receive_datagram(&encode_announce(&device).unwrap(), Instant::now());
+        let online = service.snapshot();
+        assert_eq!(online.peers, vec![device]);
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), vec![online.clone()]);
+
+        let failed = DiscoverySnapshot {
+            sequence: online.sequence + 1,
+            status: DiscoveryStatus::Failed {
+                message: "T04 状态测试".into(),
+            },
+            ..online.clone()
+        };
+        shared.set_status(failed.status.clone());
+        assert_eq!(service.snapshot(), failed);
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), vec![failed.clone()]);
+
+        shared.set_status(failed.status.clone());
+        assert_eq!(service.snapshot(), failed);
+        assert!(events.try_iter().next().is_none());
+
+        shared.set_status(DiscoveryStatus::Running);
+        let recovered = DiscoverySnapshot {
+            sequence: online.sequence + 2,
+            ..online
+        };
+        assert_eq!(service.snapshot(), recovered);
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), vec![recovered]);
+    }
+
+    #[test]
     fn invalid_datagrams_preserve_peer_and_last_seen() {
         let service = DiscoveryService::new(|_| {});
         let shared = &service.shared;

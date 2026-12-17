@@ -16,6 +16,10 @@ export type DiscoverySnapshot = {
   peers: DeviceInfo[];
 };
 
+export function retryDiscovery(): Promise<DiscoverySnapshot> {
+  return invoke<DiscoverySnapshot>("discovery_retry");
+}
+
 export function subscribeDiscovery(
   onSnapshot: (next: DiscoverySnapshot) => void,
   onError: (error: unknown) => void,

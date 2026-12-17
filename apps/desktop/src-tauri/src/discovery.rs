@@ -8,6 +8,11 @@ use tauri::{Config, Manager, RunEvent, State};
 const LOOPBACK_PORT_ENV: &str = "LOCAL_FIRST_DISCOVERY_LOOPBACK_PORT";
 const MAIN_WINDOW: &str = "main";
 
+pub(crate) struct DiscoveryState {
+    config: DiscoveryConfig,
+    service: Mutex<DiscoveryService>,
+}
+
 fn parse_discovery_config(value: Option<&OsStr>) -> Result<DiscoveryConfig, String> {
     let Some(value) = value else {
         return Ok(DiscoveryConfig::default());
@@ -46,7 +51,7 @@ pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Erro
     let config = parse_discovery_config(port.as_deref())?;
     let origin = serde_json::to_string(&main_origin(app.config()))?;
     let app_handle = app.handle().clone();
-    app.manage(Mutex::new(DiscoveryService::new(move |snapshot| {
+    let service = DiscoveryService::new(move |snapshot| {
         if let Some(window) = app_handle.get_webview_window(MAIN_WINDOW)
             && let Ok(detail) = serde_json::to_string(&snapshot)
         {
@@ -57,23 +62,44 @@ pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Erro
                  }}"
             ));
         }
-    })));
-    let service = app.state::<Mutex<DiscoveryService>>();
+    });
+    app.manage(DiscoveryState {
+        config,
+        service: Mutex::new(service),
+    });
+    let state = app.state::<DiscoveryState>();
     // Core 会在快照中报告组播启动失败，页面可照常打开。
-    let _ = service.lock().expect("设备发现服务锁已损坏").start(config);
+    let _ = state
+        .service
+        .lock()
+        .expect("设备发现服务锁已损坏")
+        .start(state.config);
     Ok(())
 }
 
 #[tauri::command]
-pub(crate) fn discovery_snapshot(state: State<'_, Mutex<DiscoveryService>>) -> DiscoverySnapshot {
-    state.lock().expect("设备发现服务锁已损坏").snapshot()
+pub(crate) fn discovery_snapshot(state: State<'_, DiscoveryState>) -> DiscoverySnapshot {
+    state
+        .service
+        .lock()
+        .expect("设备发现服务锁已损坏")
+        .snapshot()
+}
+
+#[tauri::command]
+pub(crate) fn discovery_retry(state: State<'_, DiscoveryState>) -> DiscoverySnapshot {
+    state
+        .service
+        .lock()
+        .expect("设备发现服务锁已损坏")
+        .retry(state.config)
 }
 
 pub(crate) fn on_run_event(app: &tauri::AppHandle, event: RunEvent) {
     if matches!(event, RunEvent::Exit)
-        && let Some(service) = app.try_state::<Mutex<DiscoveryService>>()
+        && let Some(state) = app.try_state::<DiscoveryState>()
     {
-        service.lock().expect("设备发现服务锁已损坏").stop();
+        state.service.lock().expect("设备发现服务锁已损坏").stop();
     }
 }
 

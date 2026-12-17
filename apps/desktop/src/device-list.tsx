@@ -1,5 +1,5 @@
-import { type JSX, useEffect, useState } from "react";
-import { type DiscoverySnapshot, subscribeDiscovery } from "@/discovery";
+import { type JSX, useCallback, useEffect, useRef, useState } from "react";
+import { type DiscoverySnapshot, retryDiscovery, subscribeDiscovery } from "@/discovery";
 
 const statusLabels = {
   starting: "启动中",
@@ -10,18 +10,34 @@ const statusLabels = {
 export function DeviceList(): JSX.Element {
   const [snapshot, setSnapshot] = useState<DiscoverySnapshot>();
   const [connectionError, setConnectionError] = useState<string>();
+  const [retryError, setRetryError] = useState<string>();
+  const [retrying, setRetrying] = useState(false);
+  const retryPending = useRef(false);
+
+  const acceptSnapshot = useCallback((next: DiscoverySnapshot): void => {
+    setSnapshot((current) => (current && current.sequence >= next.sequence ? current : next));
+    setConnectionError(undefined);
+  }, []);
 
   useEffect(
-    () =>
-      subscribeDiscovery(
-        (next) => {
-          setSnapshot((current) => (current && current.sequence >= next.sequence ? current : next));
-          setConnectionError(undefined);
-        },
-        (error) => setConnectionError(String(error)),
-      ),
-    [],
+    () => subscribeDiscovery(acceptSnapshot, (error) => setConnectionError(String(error))),
+    [acceptSnapshot],
   );
+
+  async function handleRetry(): Promise<void> {
+    if (retryPending.current) return;
+    retryPending.current = true;
+    setRetrying(true);
+    setRetryError(undefined);
+    try {
+      acceptSnapshot(await retryDiscovery());
+    } catch (error) {
+      setRetryError(`无法重试设备发现：${error}`);
+    } finally {
+      retryPending.current = false;
+      setRetrying(false);
+    }
+  }
 
   const status = snapshot?.status;
   const peers = snapshot?.peers ?? [];
@@ -42,13 +58,31 @@ export function DeviceList(): JSX.Element {
           </dd>
         </div>
       </dl>
-      {errorMessage && (
-        <p
-          className="break-words rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800"
-          role="alert"
-        >
-          {errorMessage}
-        </p>
+      {(errorMessage || status?.kind === "failed") && (
+        <div className="space-y-3 rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800">
+          {errorMessage && (
+            <p className="break-words" role="alert">
+              {errorMessage}
+            </p>
+          )}
+          {status?.kind === "failed" && (
+            <>
+              {retryError && (
+                <p className="break-words" role="alert">
+                  {retryError}
+                </p>
+              )}
+              <button
+                className="rounded-md border border-red-300 bg-white px-3 py-1.5 font-medium hover:bg-red-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={retrying}
+                onClick={handleRetry}
+                type="button"
+              >
+                重试
+              </button>
+            </>
+          )}
+        </div>
       )}
       <section
         className="overflow-hidden rounded-xl border border-neutral-200 bg-white"

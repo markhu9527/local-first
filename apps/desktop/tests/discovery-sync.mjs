@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
-import { access, mkdtemp, realpath, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -15,6 +15,7 @@ const executable = resolve("target/debug/local-first.exe");
 const loopback = "127.0.0.1";
 const group = "239.255.42.99";
 const discoveryPort = "LOCAL_FIRST_DISCOVERY_LOOPBACK_PORT";
+const faultDirectory = "LOCAL_FIRST_DISCOVERY_FAULT_DIR";
 const devUrl = `http://${loopback}:1420`;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
 const exec = promisify(execFile);
@@ -172,10 +173,14 @@ async function assertDesktopAndLoopback(pid, debugPort) {
   console.log("native window and DevTools", { pid, title, endpoint: listeners[0][1] });
 }
 
-async function assertSingleEndpoint(pid, port) {
-  const endpoints = (await netstat("udp")).filter(
+function udpEndpoints(entries, pid, port) {
+  return entries.filter(
     (parts) => parts[0] === "UDP" && parts[1].endsWith(`:${port}`) && parts[3] === String(pid),
   );
+}
+
+async function assertSingleEndpoint(pid, port) {
+  const endpoints = udpEndpoints(await netstat("udp"), pid, port);
   assert.equal(endpoints.length, 1, `A UDP endpoints at ${port}`);
   console.log("A UDP endpoint", { pid, endpoint: endpoints[0][1] });
 }
@@ -186,6 +191,7 @@ function launchPeer(peerExe, port) {
     ["--exact", "discovery::loopback_tests::peer_child", "--ignored", "--nocapture"],
     {
       [discoveryPort]: String(port),
+      [faultDirectory]: undefined,
     },
     "pipe",
   );
@@ -204,7 +210,7 @@ function launchPeer(peerExe, port) {
       requireRunning(proc, "B");
       proc.child.stdin.write(`${command}\n`);
     },
-    waitFor: (kind) =>
+    waitFor: (kind, timeout = 5000) =>
       until(
         () => {
           requireRunning(proc, "B");
@@ -214,7 +220,7 @@ function launchPeer(peerExe, port) {
           if (index >= 0) return messages.splice(index, 1)[0].slice(kind.length + 1);
         },
         `B ${kind}`,
-        5000,
+        timeout,
       ),
   };
 }
@@ -262,6 +268,7 @@ function installProbe(gateResponses) {
   const appCallbacks = [];
   const gates = new Map();
   const errors = [];
+  let gateNextRetry = false;
   const nativeFetch = window.fetch.bind(window);
   window.__internal_unstable_listeners_object_id__ ??= Object.create(null);
   const listeners = window.__internal_unstable_listeners_object_id__;
@@ -334,6 +341,10 @@ function installProbe(gateResponses) {
       if (!release) throw new Error(`no response held for request ${index}`);
       return release();
     },
+    holdNextRetry() {
+      if (gateNextRetry) throw new Error("already holding the next discovery_retry");
+      gateNextRetry = true;
+    },
     clearDispatchIds() {
       dispatchIds.length = 0;
     },
@@ -360,16 +371,20 @@ function installProbe(gateResponses) {
       return nativeFetch(input, init);
     const command = decodeURIComponent(url.pathname.slice(1));
     const isSnapshot = command === "discovery_snapshot";
+    const isRetry = command === "discovery_retry";
     const isListen = command === "plugin:event|listen";
-    if (!isSnapshot && !isListen && command !== "plugin:event|unlisten")
+    if (!isSnapshot && !isRetry && !isListen && command !== "plugin:event|unlisten")
       return nativeFetch(input, init);
     const args = JSON.parse(init.body);
-    if (!isSnapshot && args.event !== event) return nativeFetch(input, init);
+    if (!isSnapshot && !isRetry && args.event !== event) return nativeFetch(input, init);
+    const holdRetry = isRetry && gateNextRetry;
+    if (holdRetry) gateNextRetry = false;
 
     const record = {
       index: requests.length,
-      command: isSnapshot ? "snapshot" : isListen ? "listen" : "unlisten",
+      command: isRetry ? "retry" : isSnapshot ? "snapshot" : isListen ? "listen" : "unlisten",
       requestedAt: performance.now(),
+      args: isRetry ? args : undefined,
       eventId: args.eventId,
       handlerId: args.handler,
     };
@@ -378,7 +393,7 @@ function installProbe(gateResponses) {
       watchCallback(args.handler, ({ id, payload }) => {
         appCallbacks.push({ id, payload: structuredClone(payload), handledAt: performance.now() });
       });
-    } else if (isSnapshot) {
+    } else if (isSnapshot || isRetry) {
       const callbackId = Number(new Headers(init.headers).get("Tauri-Callback"));
       watchCallback(callbackId, () => {
         record.callbackAt = performance.now();
@@ -394,7 +409,7 @@ function installProbe(gateResponses) {
     } catch (error) {
       errors.push(`${command}: ${error}`);
     }
-    if (gateResponses && (isListen || isSnapshot)) {
+    if (holdRetry || (gateResponses && (isListen || isSnapshot))) {
       await new Promise((resolve) => {
         const release = () => {
           clearTimeout(timer);
@@ -423,6 +438,10 @@ function inspectUi() {
   const heading = document.getElementById("online-devices-heading");
   const visible = (node) =>
     !!node?.getClientRects().length && getComputedStyle(node).visibility === "visible";
+  const emptyHint = heading?.parentElement.querySelector("p");
+  const retry = [...document.querySelectorAll("button")].find(
+    (button) => button.textContent.trim() === "重试",
+  );
   return {
     timeOrigin: performance.timeOrigin,
     name: name?.textContent.trim(),
@@ -431,6 +450,9 @@ function inspectUi() {
     statusVisible: visible(status),
     alert: alert?.textContent.trim(),
     alertVisible: visible(alert),
+    emptyHint: visible(emptyHint) && emptyHint.textContent.trim(),
+    retryVisible: visible(retry),
+    retryDisabled: retry?.disabled ?? false,
     count: heading?.textContent.trim(),
     countVisible: visible(heading),
     rows: [...document.querySelectorAll('ul[aria-labelledby="online-devices-heading"] > li')].map(
@@ -895,6 +917,397 @@ async function assertStatusSnapshotRenders(cdp, snapshot, timeOrigin) {
   console.log("injected status snapshot rendered", JSON.stringify({ failed, page }));
 }
 
+function assertHealthyEmpty(page, snapshot) {
+  assert.deepEqual(snapshot.status, { kind: "running" });
+  assert.deepEqual(snapshot.peers, []);
+  assert.equal(page.status, "运行中");
+  assert.equal(page.count, "在线设备（0）");
+  assert.equal(page.emptyHint, "请在同一局域网的另一台设备上打开 Local First");
+  assert.equal(page.alertVisible, false);
+  assert.equal(page.retryVisible, false);
+}
+
+function assertFailedPage(page, message, disabled = false) {
+  assert.equal(page.status, "运行失败");
+  assert.equal(page.alertVisible, true);
+  assert.equal(page.alert, message);
+  assert.equal(page.emptyHint, false);
+  assert.equal(page.retryVisible, true, "重试按钮可见");
+  assert.equal(page.retryDisabled, disabled);
+}
+
+async function holdRetry(cdp, clicks) {
+  const before = await readProbe(cdp);
+  const count = requestsFor(before, "retry").length;
+  await cdp.evaluate(`(() => {
+    const button = [...document.querySelectorAll('button')].find(
+      (button) => button.textContent.trim() === '重试'
+    );
+    if (!button || button.disabled) throw new Error('retry button is not enabled');
+    window.__discoverySyncProbe.holdNextRetry();
+    for (let index = 0; index < ${clicks}; index += 1) button.click();
+  })()`);
+  const after = await until(async () => {
+    const probe = await readProbe(cdp);
+    return requestsFor(probe, "retry")[count]?.receivedAt !== undefined && probe;
+  }, "native discovery_retry response held");
+  const requests = requestsFor(after, "retry");
+  assert.equal(requests.length, count + 1, `${clicks} button click(s) send one request`);
+  const held = requests[count];
+  assert.deepEqual(held.args, {});
+  assert.equal(held.releasedAt, undefined);
+  assert.equal(held.callbackAt, undefined);
+  return { before, held };
+}
+
+async function releaseRetry(cdp, held) {
+  const releasedAt = await cdp.evaluate(`window.__discoverySyncProbe.release(${held.index})`);
+  const delivered = await until(async () => {
+    const request = (await readProbe(cdp)).requests[held.index];
+    return request.callbackAt !== undefined && request;
+  }, "actual delivery of discovery_retry callback");
+  assert.equal(delivered.releasedAt, releasedAt);
+  assert.ok(delivered.callbackAt >= releasedAt);
+  await twoFrames(cdp);
+  return delivered;
+}
+
+function assertRetryEvents(before, after, snapshots) {
+  assert.deepEqual(after.windowDispatches.slice(before.windowDispatches.length), snapshots);
+  assert.deepEqual(
+    after.appCallbacks.slice(before.appCallbacks.length).map(({ payload }) => payload),
+    snapshots,
+  );
+}
+
+function nextStarting(failed) {
+  return { ...failed, sequence: failed.sequence + 1, status: { kind: "starting" }, peers: [] };
+}
+
+async function assertRetryEndpoints({ app, peer, port }, a, stage) {
+  const entries = await netstat("udp");
+  const aPid = app.child.pid;
+  const bPid = peer.child.pid;
+  const counts = {
+    a: udpEndpoints(entries, aPid, port).length,
+    b: udpEndpoints(entries, bPid, port).length,
+  };
+  assert.deepEqual(counts, { a, b: 1 });
+  console.log("T05 UDP endpoints", JSON.stringify({ stage, port, aPid, bPid, counts }));
+}
+
+async function assertFaultPersists(fixture, fault, firstFailed, timeOrigin) {
+  const { cdp } = fixture;
+  const { before, held } = await holdRetry(cdp, 1);
+  const after = await until(async () => {
+    const probe = await readProbe(cdp);
+    return probe.windowDispatches.length >= before.windowDispatches.length + 2 && probe;
+  }, "retry publishes Starting and Failed");
+  const starting = nextStarting(firstFailed);
+  const failed = { ...firstFailed, sequence: firstFailed.sequence + 2, peers: [] };
+  assertRetryEvents(before, after, [starting, failed]);
+  if (fault === "send") {
+    assert.ok(isDeepStrictEqual(held.result, starting) || isDeepStrictEqual(held.result, failed));
+  } else {
+    assert.deepEqual(held.result, failed);
+  }
+  const disabledPage = await rendered(cdp, timeOrigin, [], "运行失败");
+  assertFailedPage(disabledPage, failed.status.message, true);
+  const delivered = await releaseRetry(cdp, held);
+  const page = await rendered(cdp, timeOrigin, [], "运行失败");
+  assertFailedPage(page, failed.status.message);
+  assert.deepEqual(await readSnapshot(cdp), failed);
+  await assertRetryEndpoints(fixture, 0, "fault persists");
+  console.log("T05 persistent retry", JSON.stringify({ fault, starting, failed, delivered, page }));
+  return failed;
+}
+
+async function peerSnapshot(peer) {
+  peer.send("SNAPSHOT");
+  return JSON.parse(await peer.waitFor("SNAPSHOT"));
+}
+
+async function peerFound(peer) {
+  const payload = await peer.waitFor("FOUND");
+  const observedAt = performance.now();
+  const separator = payload.indexOf(" ");
+  const unixMs = Number(payload.slice(0, separator));
+  return { observedAt, unixMs, snapshot: JSON.parse(payload.slice(separator + 1)) };
+}
+
+async function assertFaultRetry(fixture, fault) {
+  const { app, peer, cdp, port, debugPort, packets, marker, instanceId } = fixture;
+  const sending = fault === "send";
+  const expectedStatus = sending ? "运行中" : "运行失败";
+  const expectedMessage = {
+    network: "无可用网络：T05 注入 network (NetworkUnreachable)",
+    bind: `无法绑定设备发现端口 ${port}：T05 注入 bind (AddrInUse)`,
+    send: "无法发送设备公告：T05 注入 send (PermissionDenied)",
+  }[fault];
+  const unprobed = await until(async () => {
+    const page = await readUi(cdp);
+    return page.status === expectedStatus && page;
+  }, `${fault}: initial ${expectedStatus} on A`);
+  await assertDesktopAndLoopback(app.child.pid, debugPort);
+  await cdp.command("Page.enable");
+  await cdp.command("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(${installProbe.toString()})(false)`,
+  });
+  const timeOrigin = await reload(cdp, unprobed.timeOrigin);
+  const url = await cdp.evaluate("location.href");
+  assert.equal(new URL(url).origin, devUrl, "Debug app uses Vite");
+  const initial = await rendered(cdp, timeOrigin, [], expectedStatus);
+  const probe = await readProbe(cdp);
+  assertWindowListener(probe);
+  assert.equal(requestsFor(probe, "snapshot").length, 1);
+
+  let originalA;
+  if (sending) {
+    const snapshot = await readSnapshot(cdp);
+    assertHealthyEmpty(initial, snapshot);
+    originalA = (await until(() => packets[0], "A first UDP announcement")).device;
+    assert.equal(initial.name, originalA.displayName);
+    console.log(
+      "T05 healthy empty",
+      JSON.stringify({ url, snapshot, page: initial, peerA: originalA }),
+    );
+  }
+
+  peer.send("GO");
+  const peerRunningUnixMs = Number(await peer.waitFor("RUNNING"));
+  const { device: peerB } = await until(
+    () => packets.find(({ device }) => device.instanceId === instanceId),
+    "B first UDP announcement",
+  );
+  assert.equal(peerB.platform, "Windows");
+
+  let firstFound;
+  const failedPeers = sending ? [peerB] : [];
+  if (sending) {
+    const [joinedPage, found] = await Promise.all([
+      rendered(cdp, timeOrigin, [peerB]),
+      peerFound(peer),
+    ]);
+    assert.deepEqual(found.snapshot.peers, [originalA]);
+    assert.equal(joinedPage.name, originalA.displayName);
+    firstFound = found.snapshot;
+    await writeFile(marker, "", { flag: "wx" });
+  }
+
+  const failedPage = await rendered(cdp, timeOrigin, failedPeers, "运行失败");
+  const firstFailed = await readSnapshot(cdp);
+  assert.deepEqual(firstFailed.status, { kind: "failed", message: expectedMessage });
+  assert.deepEqual(firstFailed.peers, failedPeers);
+  assert.equal(failedPage.name, firstFailed.localName);
+  console.log(
+    "T05 first failure",
+    JSON.stringify({ fault, url, peerRunningUnixMs, peerB, firstFailed, page: failedPage }),
+  );
+  assertFailedPage(failedPage, expectedMessage);
+  const failed = await assertFaultPersists(fixture, fault, firstFailed, timeOrigin);
+
+  if (sending) {
+    const bClearedUnixMs = Number(await peer.waitFor("RUNNING", 16_000));
+    const lastA = packets.findLast(({ device }) => device.instanceId === originalA.instanceId);
+    assert.ok(lastA);
+    const empty = await peerSnapshot(peer);
+    assert.deepEqual(empty, { ...firstFound, sequence: firstFound.sequence + 1, peers: [] });
+    console.log(
+      "T05 B expired A",
+      JSON.stringify({
+        lastA,
+        bClearedUnixMs,
+        expiryMs: bClearedUnixMs - (performance.timeOrigin + lastA.receivedAt),
+        snapshot: empty,
+      }),
+    );
+  }
+
+  await assertFaultRecovery(fixture, fault, { failed, timeOrigin, peerB, originalA });
+}
+
+async function assertFaultRecovery(fixture, fault, { failed, timeOrigin, peerB, originalA }) {
+  const { app, peer, cdp, packets, marker } = fixture;
+  const { pid: aPid } = app.child;
+  const { pid: bPid } = peer.child;
+  await rm(marker);
+  const markerRemovedAt = performance.now();
+  const [{ before, held }, a, b, ready] = await Promise.all([
+    holdRetry(cdp, 8),
+    rendered(cdp, timeOrigin, [peerB]).then((page) => ({ page, observedAt: performance.now() })),
+    peerFound(peer),
+    until(
+      () =>
+        packets.find(
+          ({ receivedAt, device }) =>
+            receivedAt >= markerRemovedAt && device.instanceId !== peerB.instanceId,
+        ),
+      "A first UDP announcement after clearing the fault",
+      5000,
+    ),
+  ]);
+  const peerA = ready.device;
+  assert.notEqual(peerA.instanceId, peerB.instanceId);
+  assert.equal(peerA.platform, "Windows");
+  if (originalA) assert.deepEqual(peerA, originalA);
+
+  const [aSnapshot, bSnapshot] = await Promise.all([readSnapshot(cdp), peerSnapshot(peer)]);
+  const starting = nextStarting(failed);
+  const running = { ...starting, sequence: starting.sequence + 1, status: { kind: "running" } };
+  const joined = { ...running, sequence: running.sequence + 1, peers: [peerB] };
+  const recovery = await readProbe(cdp);
+  assertRetryEvents(before, recovery, [starting, running, joined]);
+  assert.ok([starting, running, joined].some((event) => isDeepStrictEqual(event, held.result)));
+  assert.equal(requestsFor(recovery, "retry").length, requestsFor(before, "retry").length + 1);
+  assert.deepEqual(aSnapshot, joined);
+  assert.equal(a.page.timeOrigin, timeOrigin);
+  assert.equal(a.page.name, peerA.displayName);
+  assert.equal(a.page.name, failed.localName);
+  assert.equal(a.page.status, "运行中");
+  assert.equal(a.page.alertVisible, false);
+  assert.equal(a.page.retryVisible, false);
+  assert.equal(a.page.count, "在线设备（1）");
+  assert.deepEqual(a.page.rows, uiRows([peerB]));
+  assert.equal(bSnapshot.localName, peerB.displayName);
+  assert.deepEqual(bSnapshot.status, { kind: "running" });
+  assert.deepEqual(bSnapshot.peers, [peerA]);
+  assert.deepEqual(b.snapshot, bSnapshot);
+  requireRunning(app, "A");
+  requireRunning(peer, "B");
+  assert.equal(app.child.pid, aPid);
+  assert.equal(peer.child.pid, bPid);
+
+  // Node may observe B's stdout before dispatching the corresponding UDP callback.
+  const aMs = Math.max(0, a.observedAt - ready.receivedAt);
+  const bMs = Math.max(0, b.observedAt - ready.receivedAt);
+  assert.ok(aMs <= 5000 && bMs <= 5000, `mutual recovery time: A ${aMs} ms, B ${bMs} ms`);
+  console.log(
+    "T05 mutual recovery",
+    JSON.stringify({
+      fault,
+      aPid,
+      bPid,
+      markerRemovedAt,
+      ready,
+      a,
+      b,
+      aMs,
+      bMs,
+      held,
+      aSnapshot,
+      bSnapshot,
+    }),
+  );
+
+  const results = await cdp.evaluate(`Promise.all(Array.from({ length: 8 }, () =>
+    window.__TAURI_INTERNALS__.invoke('discovery_retry')))`);
+  assert.deepEqual(results, Array(8).fill(joined));
+  await twoFrames(cdp);
+  const afterConcurrent = await readProbe(cdp);
+  const concurrent = requestsFor(afterConcurrent, "retry").slice(
+    requestsFor(recovery, "retry").length,
+  );
+  assert.equal(concurrent.length, 8);
+  for (const request of concurrent) {
+    assert.deepEqual(request.args, {});
+    assert.equal(request.releasedAt, undefined);
+    assert.deepEqual(request.result, joined);
+    assert.ok(request.callbackAt !== undefined);
+  }
+  assertRetryEvents(recovery, afterConcurrent, []);
+  console.log(
+    "T05 concurrent IPC",
+    JSON.stringify({ fault, sequence: joined.sequence, requests: concurrent.length, events: 0 }),
+  );
+
+  if (fault === "send") {
+    await assertLateRetryResponse(fixture, held, timeOrigin, joined, bSnapshot);
+  } else {
+    await releaseRetry(cdp, held);
+    assert.deepEqual(await readUi(cdp), a.page);
+  }
+  await assertRetryEndpoints(fixture, 1, "recovered");
+  await assertRetryCadence(cdp, timeOrigin, peerA, peerB, packets);
+}
+
+async function assertLateRetryResponse(
+  { cdp, sender, port, peer },
+  held,
+  timeOrigin,
+  joined,
+  bSnapshot,
+) {
+  const [peerB] = joined.peers;
+  const peerP = {
+    instanceId: "550e8400-e29b-41d4-a716-446655440002",
+    displayName: "T05 Peer",
+    platform: "Windows",
+  };
+  const before = await readProbe(cdp);
+  await send(sender, port, { type: "announce", ...peerP });
+  const peers = [peerB, peerP];
+  const [withP, bWithP] = await Promise.all([rendered(cdp, timeOrigin, peers), peerFound(peer)]);
+  assert.deepEqual(bWithP.snapshot.peers, [...bSnapshot.peers, peerP]);
+  const added = { ...joined, sequence: joined.sequence + 1, peers };
+  const whileHeld = await readProbe(cdp);
+  assertRetryEvents(before, whileHeld, [added]);
+  assert.ok(added.sequence > held.result.sequence);
+  assert.equal(whileHeld.requests[held.index].callbackAt, undefined);
+
+  const delivered = await releaseRetry(cdp, held);
+  const after = await readUi(cdp);
+  assert.deepEqual(after, withP, "late discovery_retry response keeps the newer two-row UI");
+  await send(sender, port, { type: "goodbye", instanceId: peerP.instanceId });
+  const withoutP = await rendered(cdp, timeOrigin, [peerB]);
+  const bWithoutP = await until(async () => {
+    const snapshot = await peerSnapshot(peer);
+    return isDeepStrictEqual(snapshot.peers, bSnapshot.peers) && snapshot;
+  }, "B removes the additional peer");
+  const removed = { ...joined, sequence: added.sequence + 1 };
+  assertRetryEvents(whileHeld, await readProbe(cdp), [removed]);
+  assert.deepEqual(bWithoutP, { ...bSnapshot, sequence: bWithP.snapshot.sequence + 1 });
+  console.log(
+    "T05 late response",
+    JSON.stringify({ added, delivered, page: after, removed, withoutP, bWithoutP }),
+  );
+}
+
+async function assertRetryCadence(cdp, timeOrigin, peerA, peerB, packets) {
+  const page = await rendered(cdp, timeOrigin, [peerB]);
+  const before = await readProbe(cdp);
+  const observeAfter = performance.now();
+  const window = await until(
+    async () => {
+      assert.deepEqual(await readUi(cdp), page);
+      const newPackets = packets.filter(({ receivedAt }) => receivedAt >= observeAfter);
+      const enough = [peerA, peerB].every(
+        (peer) =>
+          newPackets.filter(({ device }) => device.instanceId === peer.instanceId).length >= 4,
+      );
+      return enough && newPackets;
+    },
+    "four consecutive recovery announcements per peer",
+    18_000,
+  );
+  await twoFrames(cdp);
+  const after = await readProbe(cdp);
+  assertRetryEvents(before, after, []);
+  assert.equal(requestsFor(after, "snapshot").length, requestsFor(before, "snapshot").length);
+  assert.deepEqual(await readUi(cdp), page);
+  assertCadence(window, peerA);
+  assertCadence(window, peerB);
+  console.log(
+    "T05 stable recovery",
+    JSON.stringify({
+      timeOrigin,
+      observeAfter,
+      rows: page.rows.length,
+      snapshotRequests: 0,
+      events: 0,
+    }),
+  );
+}
+
 async function closeSocket(socket) {
   try {
     await new Promise((done) => socket.close(done));
@@ -903,15 +1316,11 @@ async function closeSocket(socket) {
   }
 }
 
-async function main() {
-  assert.equal(process.platform, "win32", "this acceptance test uses Windows and WebView2");
-  const peerExe = process.argv[2];
-  assert.ok(peerExe, "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable>");
-  await Promise.all([access(executable), access(peerExe)]);
-
+async function withDiscoveryFixture(peerExe, verify, fault) {
   const debugPort = await freeDebugPort();
   const temp = await realpath(tmpdir());
-  const profile = await mkdtemp(join(temp, "local-first-t04-"));
+  const prefix = fault ? "local-first-t05-" : "local-first-t04-";
+  const profile = await mkdtemp(join(temp, prefix));
   const observer = createSocket({ type: "udp4", reuseAddr: true });
   const sender = createSocket("udp4");
   let app;
@@ -928,8 +1337,15 @@ async function main() {
     sender.setMulticastLoopback(true);
     sender.setMulticastTTL(1);
 
+    const faults = join(profile, "faults");
+    const marker = fault ? join(faults, fault) : undefined;
+    if (marker) {
+      await mkdir(faults);
+      if (fault !== "send") await writeFile(marker, "", { flag: "wx" });
+    }
     app = launch(executable, [], {
       [discoveryPort]: String(port),
+      [faultDirectory]: marker ? faults : undefined,
       WEBVIEW2_USER_DATA_FOLDER: profile,
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=${loopback} --remote-debugging-port=${debugPort}`,
     });
@@ -942,62 +1358,18 @@ async function main() {
     console.log(
       "launch",
       JSON.stringify({
+        fault,
         aPid: pid,
         bPid: peer.child.pid,
         udpPort: port,
         debugPort,
         profile,
+        marker,
         bInstanceId: instanceId,
       }),
     );
     cdp = await attach(app, debugPort);
-    const initial = await until(async () => {
-      const page = await readUi(cdp);
-      return page.status === "运行中" && page;
-    }, "A running before B starts");
-    const runningUrl = await cdp.evaluate("location.href");
-    assert.equal(new URL(runningUrl).origin, devUrl, "Debug app uses Vite");
-    assert.match(initial.name, /^Windows · [A-F0-9]{4}$/u);
-    assert.equal(initial.count, "在线设备（0）");
-    const { device: peerA } = await until(() => packets[0], "A first UDP announcement");
-    assert.equal(peerA.displayName, initial.name);
-    assert.equal(peerA.platform, "Windows");
-    const initialNativeIds = await cdp.evaluate(`Object.getOwnPropertyNames(
-      window.__internal_unstable_listeners_object_id__?.['discovery-changed'] ?? {}).map(Number)`);
-    console.log(
-      "initial document",
-      JSON.stringify({
-        attachedUrl: cdp.attachedUrl,
-        runningUrl,
-        timeOrigin: initial.timeOrigin,
-        peerA,
-        initialNativeIds,
-      }),
-    );
-    await assertDesktopAndLoopback(pid, debugPort);
-    await assertSingleEndpoint(pid, port);
-
-    await cdp.command("Page.enable");
-    const { joined, peerB, timeOrigin } = await assertSubscriptionOrderAndLateSnapshot(
-      cdp,
-      initial,
-      peer,
-      instanceId,
-      packets,
-    );
-    const current = await assertReloadKeepsOneListener(cdp, joined, timeOrigin);
-    requireRunning(app, "A");
-    assert.equal(app.child.pid, pid);
-    await assertSingleEndpoint(pid, port);
-    await assertQuietHeartbeats(cdp, peer, peerA, peerB, joined, packets);
-    const finalSnapshot = await assertFullSnapshotsForVisibleChanges(
-      cdp,
-      sender,
-      port,
-      joined,
-      current,
-    );
-    await assertStatusSnapshotRenders(cdp, finalSnapshot, current.timeOrigin);
+    await verify({ app, peer, cdp, port, debugPort, packets, sender, marker, instanceId });
   } catch (error) {
     failure = error;
   } finally {
@@ -1025,7 +1397,7 @@ async function main() {
     try {
       const path = await realpath(profile);
       assert.equal(dirname(path), temp);
-      assert.ok(basename(path).startsWith("local-first-t04-"));
+      assert.ok(basename(path).startsWith(prefix));
       await rm(path, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 });
     } catch (error) {
       cleanupErrors.push(error);
@@ -1037,7 +1409,86 @@ async function main() {
     console.error(cleanupError);
   }
   if (failure) throw failure;
-  console.log("T04 WebView2 discovery sync passed");
+}
+
+async function assertDiscoverySync({
+  app,
+  peer,
+  cdp,
+  port,
+  debugPort,
+  packets,
+  sender,
+  instanceId,
+}) {
+  const pid = app.child.pid;
+  const initial = await until(async () => {
+    const page = await readUi(cdp);
+    return page.status === "运行中" && page;
+  }, "A running before B starts");
+  const runningUrl = await cdp.evaluate("location.href");
+  assert.equal(new URL(runningUrl).origin, devUrl, "Debug app uses Vite");
+  assert.match(initial.name, /^Windows · [A-F0-9]{4}$/u);
+  assert.equal(initial.count, "在线设备（0）");
+  const { device: peerA } = await until(() => packets[0], "A first UDP announcement");
+  assert.equal(peerA.displayName, initial.name);
+  assert.equal(peerA.platform, "Windows");
+  const initialNativeIds = await cdp.evaluate(`Object.getOwnPropertyNames(
+    window.__internal_unstable_listeners_object_id__?.['discovery-changed'] ?? {}).map(Number)`);
+  console.log(
+    "initial document",
+    JSON.stringify({
+      attachedUrl: cdp.attachedUrl,
+      runningUrl,
+      timeOrigin: initial.timeOrigin,
+      peerA,
+      initialNativeIds,
+    }),
+  );
+  await assertDesktopAndLoopback(pid, debugPort);
+  await assertSingleEndpoint(pid, port);
+
+  await cdp.command("Page.enable");
+  const { joined, peerB, timeOrigin } = await assertSubscriptionOrderAndLateSnapshot(
+    cdp,
+    initial,
+    peer,
+    instanceId,
+    packets,
+  );
+  const current = await assertReloadKeepsOneListener(cdp, joined, timeOrigin);
+  requireRunning(app, "A");
+  assert.equal(app.child.pid, pid);
+  await assertSingleEndpoint(pid, port);
+  await assertQuietHeartbeats(cdp, peer, peerA, peerB, joined, packets);
+  const finalSnapshot = await assertFullSnapshotsForVisibleChanges(
+    cdp,
+    sender,
+    port,
+    joined,
+    current,
+  );
+  await assertStatusSnapshotRenders(cdp, finalSnapshot, current.timeOrigin);
+}
+
+async function main() {
+  assert.equal(process.platform, "win32", "this acceptance test uses Windows and WebView2");
+  const [, , peerExe, mode] = process.argv;
+  assert.ok(
+    peerExe && (mode === undefined || mode === "--retry"),
+    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--retry]",
+  );
+  await Promise.all([access(executable), access(peerExe)]);
+
+  if (mode === "--retry") {
+    for (const fault of ["network", "bind", "send"]) {
+      await withDiscoveryFixture(peerExe, (fixture) => assertFaultRetry(fixture, fault), fault);
+    }
+    console.log("T05 WebView2 discovery retry passed");
+  } else {
+    await withDiscoveryFixture(peerExe, assertDiscoverySync);
+    console.log("T04 WebView2 discovery sync passed");
+  }
 }
 
 await main();

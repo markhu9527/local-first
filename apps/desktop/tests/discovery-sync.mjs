@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -16,6 +16,7 @@ const loopback = "127.0.0.1";
 const group = "239.255.42.99";
 const discoveryPort = "LOCAL_FIRST_DISCOVERY_LOOPBACK_PORT";
 const faultDirectory = "LOCAL_FIRST_DISCOVERY_FAULT_DIR";
+const networkStateFile = "LOCAL_FIRST_DISCOVERY_NETWORK_STATE_FILE";
 const devUrl = `http://${loopback}:1420`;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
 const exec = promisify(execFile);
@@ -199,29 +200,35 @@ function launchPeer(peerExe, port) {
   const prefix = "DISCOVERY_TEST ";
   const lines = createInterface({ input: proc.child.stdout });
   lines.on("line", (line) => {
-    if (line.startsWith(prefix)) messages.push(line.slice(prefix.length));
+    if (!line.startsWith(prefix)) return;
+    const [tag, ...parts] = line.slice(prefix.length).split(" ");
+    messages.push({ tag, payload: parts.join(" "), observedAt: performance.now() });
   });
   proc.child.stdin.on("error", (error) => {
     proc.error = error;
   });
+  const waitForMessage = (kind, timeout = 5000, after = 0) =>
+    until(
+      () => {
+        requireRunning(proc, "B");
+        const failure = messages.find(({ tag }) => tag === "FAILED");
+        assert.equal(failure, undefined);
+        const index = messages.findIndex(
+          ({ tag, observedAt }) => tag === kind && observedAt >= after,
+        );
+        if (index >= 0) return messages.splice(index, 1)[0];
+      },
+      `B ${kind}`,
+      timeout,
+    );
   return {
     ...proc,
     send: (command) => {
       requireRunning(proc, "B");
       proc.child.stdin.write(`${command}\n`);
     },
-    waitFor: (kind, timeout = 5000) =>
-      until(
-        () => {
-          requireRunning(proc, "B");
-          const failure = messages.find((line) => line.startsWith("FAILED "));
-          assert.equal(failure, undefined);
-          const index = messages.findIndex((line) => line.startsWith(`${kind} `));
-          if (index >= 0) return messages.splice(index, 1)[0].slice(kind.length + 1);
-        },
-        `B ${kind}`,
-        timeout,
-      ),
+    waitForMessage,
+    waitFor: async (kind, timeout) => (await waitForMessage(kind, timeout)).payload,
   };
 }
 
@@ -231,7 +238,7 @@ async function bind(socket, address) {
   return socket.address().port;
 }
 
-function recordAnnouncements(observer, port) {
+function recordAnnouncements(observer, port, goodbyes) {
   const packets = [];
   observer.on("message", (bytes, source) => {
     const receivedAt = performance.now();
@@ -239,13 +246,9 @@ function recordAnnouncements(observer, port) {
     try {
       const wire = decoder.decode(bytes);
       const { version, type, instanceId, displayName, platform } = JSON.parse(wire);
-      if (
-        version === 1 &&
-        type === "announce" &&
-        uuid.test(instanceId) &&
-        typeof displayName === "string" &&
-        typeof platform === "string"
-      ) {
+      if (version !== 1 || !uuid.test(instanceId)) return;
+      if (type === "goodbye") goodbyes?.push({ receivedAt, instanceId });
+      if (type === "announce" && typeof displayName === "string" && typeof platform === "string") {
         packets.push({ receivedAt, wire, device: { instanceId, displayName, platform } });
       }
     } catch {
@@ -1027,9 +1030,8 @@ async function peerSnapshot(peer) {
   return JSON.parse(await peer.waitFor("SNAPSHOT"));
 }
 
-async function peerFound(peer) {
-  const payload = await peer.waitFor("FOUND");
-  const observedAt = performance.now();
+async function peerFound(peer, after) {
+  const { payload, observedAt } = await peer.waitForMessage("FOUND", 5000, after);
   const separator = payload.indexOf(" ");
   const unixMs = Number(payload.slice(0, separator));
   return { observedAt, unixMs, snapshot: JSON.parse(payload.slice(separator + 1)) };
@@ -1272,7 +1274,7 @@ async function assertLateRetryResponse(
   );
 }
 
-async function assertRetryCadence(cdp, timeOrigin, peerA, peerB, packets) {
+async function assertRetryCadence(cdp, timeOrigin, peerA, peerB, packets, task = "T05") {
   const page = await rendered(cdp, timeOrigin, [peerB]);
   const before = await readProbe(cdp);
   const observeAfter = performance.now();
@@ -1297,7 +1299,7 @@ async function assertRetryCadence(cdp, timeOrigin, peerA, peerB, packets) {
   assertCadence(window, peerA);
   assertCadence(window, peerB);
   console.log(
-    "T05 stable recovery",
+    `${task} stable recovery`,
     JSON.stringify({
       timeOrigin,
       observeAfter,
@@ -1316,22 +1318,131 @@ async function closeSocket(socket) {
   }
 }
 
-async function withDiscoveryFixture(peerExe, verify, fault) {
+function launchDesktop(profile, debugPort, discoveryEnv = {}) {
+  const app = launch(executable, [], {
+    [discoveryPort]: undefined,
+    [faultDirectory]: undefined,
+    [networkStateFile]: undefined,
+    ...discoveryEnv,
+    WEBVIEW2_USER_DATA_FOLDER: profile,
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=${loopback} --remote-debugging-port=${debugPort}`,
+  });
+  app.child.stdout.resume();
+  return app;
+}
+
+function stopDesktop(app) {
+  return stopProcess(app, "A", () =>
+    exec(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        `[void](Get-Process -Id ${app.child.pid} -ErrorAction Stop).CloseMainWindow()`,
+      ],
+      windowsOptions,
+    ),
+  );
+}
+
+async function discoveryThreads(pid) {
+  assert.ok(Number.isSafeInteger(pid) && pid > 0);
+  const script = `
+$ErrorActionPreference = 'Stop'
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class DiscoveryThreadProbe {
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr OpenThread(uint access, bool inherit, uint id);
+    [DllImport("kernel32.dll")]
+    public static extern int GetThreadDescription(IntPtr thread, out IntPtr description);
+    [DllImport("kernel32.dll")]
+    public static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr LocalFree(IntPtr memory);
+}
+'@
+foreach ($thread in (Get-Process -Id ${pid}).Threads) {
+  $handle = [DiscoveryThreadProbe]::OpenThread(0x0800, $false, $thread.Id)
+  if ($handle -eq [IntPtr]::Zero) { continue }
+  $description = [IntPtr]::Zero
+  try {
+    if ([DiscoveryThreadProbe]::GetThreadDescription($handle, [ref]$description) -ge 0) {
+      $name = [Runtime.InteropServices.Marshal]::PtrToStringUni($description)
+      if ($name -in @('local-first-network-monitor', 'local-first-discovery')) {
+        '{0} {1}' -f $name, $thread.Id
+      }
+    }
+  } finally {
+    if ($description -ne [IntPtr]::Zero) { [void][DiscoveryThreadProbe]::LocalFree($description) }
+    [void][DiscoveryThreadProbe]::CloseHandle($handle)
+  }
+}
+`;
+  const { stdout } = await exec(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-EncodedCommand",
+      Buffer.from(script, "utf16le").toString("base64"),
+    ],
+    windowsOptions,
+  );
+  const threads = stdout
+    .trim()
+    .split(/\r?\n/u)
+    .map((line) => line.split(" "));
+  const ids = (name) => threads.filter(([label]) => label === name).map(([, id]) => Number(id));
+  return {
+    monitor: ids("local-first-network-monitor"),
+    discovery: ids("local-first-discovery"),
+  };
+}
+
+async function removeProfile(profile, temp, prefix) {
+  const path = await realpath(profile);
+  assert.equal(dirname(path), temp);
+  assert.ok(basename(path).startsWith(prefix));
+  await rm(path, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 });
+}
+
+async function replaceNetworkState(path, sample) {
+  const temporary = `${path}.tmp`;
+  await writeFile(temporary, `${sample}\n`);
+  const changeAt = performance.now();
+  await rename(temporary, path);
+  return changeAt;
+}
+
+async function withDiscoveryFixture(peerExe, verify, { fault, recovery = false } = {}) {
   const debugPort = await freeDebugPort();
   const temp = await realpath(tmpdir());
-  const prefix = fault ? "local-first-t05-" : "local-first-t04-";
+  const prefix = recovery ? "local-first-t06-" : fault ? "local-first-t05-" : "local-first-t04-";
   const profile = await mkdtemp(join(temp, prefix));
-  const observer = createSocket({ type: "udp4", reuseAddr: true });
+  const observers = [];
   const sender = createSocket("udp4");
   let app;
   let peer;
+  let newPeer;
   let cdp;
   let failure;
   const cleanupErrors = [];
-  try {
+  async function observeNetwork() {
+    const observer = createSocket({ type: "udp4", reuseAddr: true });
+    observers.push(observer);
     const port = await bind(observer, "0.0.0.0");
-    const packets = recordAnnouncements(observer, port);
+    const goodbyes = [];
+    const packets = recordAnnouncements(observer, port, goodbyes);
     observer.addMembership(group, loopback);
+    return { port, packets, goodbyes };
+  }
+  try {
+    const { port, packets, goodbyes } = await observeNetwork();
+    const newNetwork = recovery ? await observeNetwork() : undefined;
     await bind(sender, loopback);
     sender.setMulticastInterface(loopback);
     sender.setMulticastLoopback(true);
@@ -1339,17 +1450,17 @@ async function withDiscoveryFixture(peerExe, verify, fault) {
 
     const faults = join(profile, "faults");
     const marker = fault ? join(faults, fault) : undefined;
-    if (marker) {
+    if (marker || recovery) {
       await mkdir(faults);
-      if (fault !== "send") await writeFile(marker, "", { flag: "wx" });
+      if (marker && fault !== "send") await writeFile(marker, "", { flag: "wx" });
     }
-    app = launch(executable, [], {
+    const statePath = recovery ? join(profile, "network-state") : undefined;
+    if (statePath) await replaceNetworkState(statePath, `online ${port} 0`);
+    app = launchDesktop(profile, debugPort, {
       [discoveryPort]: String(port),
-      [faultDirectory]: marker ? faults : undefined,
-      WEBVIEW2_USER_DATA_FOLDER: profile,
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=${loopback} --remote-debugging-port=${debugPort}`,
+      [faultDirectory]: marker || recovery ? faults : undefined,
+      [networkStateFile]: statePath,
     });
-    app.child.stdout.resume();
     peer = launchPeer(resolve(peerExe), port);
     const instanceId = await peer.waitFor("WAITING");
     assert.match(instanceId, uuid);
@@ -1369,36 +1480,56 @@ async function withDiscoveryFixture(peerExe, verify, fault) {
       }),
     );
     cdp = await attach(app, debugPort);
-    await verify({ app, peer, cdp, port, debugPort, packets, sender, marker, instanceId });
+    let recoveryFixture;
+    if (newNetwork) {
+      assert.notEqual(newNetwork.port, port);
+      newPeer = launchPeer(resolve(peerExe), newNetwork.port);
+      const newInstanceId = await newPeer.waitFor("WAITING");
+      assert.match(newInstanceId, uuid);
+      assert.notEqual(newInstanceId, instanceId);
+      assert.ok(![pid, peer.child.pid].includes(newPeer.child.pid));
+      recoveryFixture = {
+        newNetwork,
+        newPeer,
+        newInstanceId,
+        statePath,
+        bindMarker: join(faults, "bind"),
+        temp,
+      };
+      console.log(
+        "T06 second peer waiting",
+        JSON.stringify({ pid: newPeer.child.pid, newPort: newNetwork.port, newInstanceId }),
+      );
+    }
+    await verify({
+      app,
+      peer,
+      cdp,
+      port,
+      debugPort,
+      packets,
+      goodbyes,
+      sender,
+      marker,
+      instanceId,
+      recoveryFixture,
+    });
   } catch (error) {
     failure = error;
   } finally {
     cdp?.close();
     const results = await Promise.allSettled([
-      stopProcess(app, "A", () =>
-        exec(
-          "powershell.exe",
-          [
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            `[void](Get-Process -Id ${app.child.pid} -ErrorAction Stop).CloseMainWindow()`,
-          ],
-          windowsOptions,
-        ),
-      ),
+      stopDesktop(app),
       stopProcess(peer, "B", () => peer.send("STOP")),
-      closeSocket(observer),
+      stopProcess(newPeer, "B1", () => newPeer.send("STOP")),
+      ...observers.map(closeSocket),
       closeSocket(sender),
     ]);
     cleanupErrors.push(
       ...results.filter(({ status }) => status === "rejected").map(({ reason }) => reason),
     );
     try {
-      const path = await realpath(profile);
-      assert.equal(dirname(path), temp);
-      assert.ok(basename(path).startsWith(prefix));
-      await rm(path, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 });
+      await removeProfile(profile, temp, prefix);
     } catch (error) {
       cleanupErrors.push(error);
     }
@@ -1409,6 +1540,527 @@ async function withDiscoveryFixture(peerExe, verify, fault) {
     console.error(cleanupError);
   }
   if (failure) throw failure;
+}
+
+async function assertProductionMonitor(temp) {
+  const debugPort = await freeDebugPort();
+  const prefix = "local-first-t06-native-";
+  const profile = await mkdtemp(join(temp, prefix));
+  let app;
+  let cdp;
+  try {
+    app = launchDesktop(profile, debugPort);
+    cdp = await attach(app, debugPort);
+    const { page, snapshot } = await until(async () => {
+      const page = await readUi(cdp);
+      if (page.status !== "运行中" && page.status !== "运行失败") return;
+      const snapshot = await readSnapshot(cdp);
+      return snapshot.status.kind !== "starting" && { page, snapshot };
+    }, "production discovery snapshot");
+    assert.equal(new URL(await cdp.evaluate("location.href")).origin, devUrl);
+    assert.equal(page.name, snapshot.localName);
+    const pid = app.child.pid;
+    await assertDesktopAndLoopback(pid, debugPort);
+    const threads = await discoveryThreads(pid);
+    assert.equal(threads.monitor.length, 1);
+    const endpoints = udpEndpoints(await netstat("udp"), pid, 45678);
+    assert.equal(endpoints.length, snapshot.status.kind === "running" ? 1 : 0);
+    console.log(
+      "T06 production startup",
+      JSON.stringify({ pid, debugPort, profile, page, snapshot, threads, endpoints }),
+    );
+  } finally {
+    cdp?.close();
+    try {
+      await stopDesktop(app);
+    } finally {
+      await removeProfile(profile, temp, prefix);
+    }
+  }
+}
+
+async function peerLastSeen(peer, instanceId) {
+  const requestedAt = performance.now();
+  peer.send(`LAST_SEEN ${instanceId}`);
+  const { observedAt, payload } = await peer.waitForMessage("SEEN");
+  const { lastSeenUs } = JSON.parse(payload);
+  assert.ok(lastSeenUs === null || Number.isSafeInteger(lastSeenUs));
+  return { lastSeenUs, observedAt, probeMs: observedAt - requestedAt };
+}
+
+async function waitForPeerExpiry(peer, seen, after) {
+  assert.notEqual(seen.lastSeenUs, null);
+  const { payload, observedAt } = await peer.waitForMessage("EMPTY_AT", 14_000, after);
+  const emptyAtUs = Number(payload);
+  const snapshot = await peerSnapshot(peer);
+  assert.deepEqual(snapshot.status, { kind: "running" });
+  assert.deepEqual(snapshot.peers, []);
+  const elapsedMs = (emptyAtUs - seen.lastSeenUs) / 1000;
+  assert.ok(elapsedMs >= 12_000 && elapsedMs <= 13_000, `B expiry ${elapsedMs} ms`);
+  return { seen, emptyAtUs, observedAt, elapsedMs, snapshot };
+}
+
+async function readRecoveryBaseline(cdp) {
+  const snapshot = await readSnapshot(cdp);
+  return { snapshot, probe: await readProbe(cdp) };
+}
+
+async function assertRecoveryEvents(
+  { cdp, timeOrigin, listenerId, originalA },
+  before,
+  events,
+  retries = 0,
+) {
+  const snapshot = await readSnapshot(cdp);
+  const page = await readUi(cdp);
+  const probe = await readProbe(cdp);
+  assert.equal(page.timeOrigin, timeOrigin);
+  assert.equal(snapshot.localName, originalA.displayName);
+  assertRetryEvents(before.probe, probe, events);
+  assert.ok(
+    events.every((event, index) => event.sequence === before.snapshot.sequence + index + 1),
+  );
+  assert.deepEqual(snapshot, events.at(-1) ?? before.snapshot);
+  assert.deepEqual(probe.activeIds, [listenerId]);
+  assert.deepEqual(probe.windowListenerChanges, before.probe.windowListenerChanges);
+  assert.deepEqual(probe.dispatchIds, []);
+  assert.deepEqual(requestsFor(probe, "listen"), []);
+  assert.deepEqual(requestsFor(probe, "unlisten"), []);
+  assert.equal(
+    requestsFor(probe, "retry").length - requestsFor(before.probe, "retry").length,
+    retries,
+  );
+  return {
+    snapshot,
+    page,
+    listenerId,
+    retries,
+    dispatches: events.length,
+    callbacks: events.length,
+  };
+}
+
+async function waitForClearingSnapshots({ cdp, port }, before) {
+  const starting = nextStarting(before.snapshot);
+  const running = { ...starting, sequence: starting.sequence + 1, status: { kind: "running" } };
+  const offset = before.probe.windowDispatches.length;
+  const probe = await until(
+    async () => {
+      const current = await readProbe(cdp);
+      return current.windowDispatches.length >= offset + 2 && current;
+    },
+    `waiting for recovery clearing snapshot (old UDP ${port}, sequence ${before.snapshot.sequence})`,
+    4000,
+  );
+  assert.deepEqual(probe.windowDispatches.slice(offset, offset + 2), [starting, running]);
+  return [starting, running];
+}
+
+function announcedAfter(packets, instanceId, after) {
+  return packets.find(
+    ({ receivedAt, device }) => receivedAt >= after && device.instanceId === instanceId,
+  );
+}
+
+async function firstRecoveryAnnouncement({ originalA, newNetwork }, changeAt, limit = 2800) {
+  const first = await until(
+    () => announcedAfter(newNetwork.packets, originalA.instanceId, changeAt),
+    `A recovery announcement on UDP ${newNetwork.port}`,
+    limit,
+  );
+  assert.deepEqual(first.device, originalA);
+  const firstMs = first.receivedAt - changeAt;
+  assert.ok(firstMs >= 0 && firstMs <= limit, `A first recovery announcement ${firstMs} ms`);
+  return first;
+}
+
+async function confirmRecovery(
+  ctx,
+  { stage, before, clearing, changeAt, first, bReadyAt, previousSeen, retries },
+) {
+  const { cdp, timeOrigin, newPeer, peerB, originalA } = ctx;
+  const [a, b] = await Promise.all([
+    rendered(cdp, timeOrigin, [peerB]).then((page) => ({ page, observedAt: performance.now() })),
+    previousSeen === undefined
+      ? peerFound(newPeer, changeAt)
+      : until(
+          async () => {
+            const current = await peerLastSeen(newPeer, originalA.instanceId);
+            return current.lastSeenUs !== null && current.lastSeenUs > previousSeen && current;
+          },
+          "B sees the new A announcement",
+          5000,
+        ),
+  ]);
+  const [starting, running] = clearing;
+  const joined = { ...running, sequence: running.sequence + 1, peers: [peerB] };
+  const proof = await assertRecoveryEvents(ctx, before, [starting, running, joined], retries);
+  assert.deepEqual(proof.snapshot.peers, [peerB]);
+  assert.deepEqual(a.page.rows, uiRows([peerB]));
+  assert.equal(a.page.count, "在线设备（1）");
+  assert.equal(a.page.alertVisible, false);
+  assert.equal(a.page.retryVisible, false);
+  const bSnapshot = await peerSnapshot(newPeer);
+  assert.deepEqual(b.snapshot ?? bSnapshot, bSnapshot);
+  assert.deepEqual(bSnapshot.status, { kind: "running" });
+  assert.deepEqual(bSnapshot.peers, [originalA]);
+  const readyAt = Math.max(first.receivedAt, bReadyAt);
+  const aMs = Math.max(0, a.observedAt - readyAt);
+  const bMs = Math.max(0, b.observedAt - readyAt);
+  assert.ok(aMs <= 5000 && bMs <= 5000, `A <- B ${aMs} ms, B <- A ${bMs} ms`);
+  console.log(
+    "T06 bidirectional recovery",
+    JSON.stringify({
+      stage,
+      changeAt,
+      firstA: first.receivedAt,
+      bReadyAt,
+      readyAt,
+      aFoundAt: a.observedAt,
+      bFoundAt: b.observedAt,
+      firstMs: first.receivedAt - changeAt,
+      aMs,
+      bMs,
+      previousSeen,
+      b,
+      bSnapshot,
+      clearing,
+      ...proof,
+    }),
+  );
+}
+
+async function assertRecoveryResources({ app, port, newNetwork }, stage, online, monitorId) {
+  const pid = app.child.pid;
+  requireRunning(app, "A");
+  const [threads, entries] = await Promise.all([discoveryThreads(pid), netstat("udp")]);
+  const old = udpEndpoints(entries, pid, port);
+  const current = udpEndpoints(entries, pid, newNetwork.port);
+  assert.equal(threads.monitor.length, 1);
+  if (monitorId !== undefined) assert.deepEqual(threads.monitor, [monitorId]);
+  assert.equal(threads.discovery.length, Number(online));
+  assert.equal(current.length, Number(online));
+  assert.deepEqual(old, []);
+  console.log(
+    "T06 resources",
+    JSON.stringify({ stage, pid, oldPort: port, newPort: newNetwork.port, threads, old, current }),
+  );
+  return threads.monitor[0];
+}
+
+async function takeNetworkOffline(ctx, stage, wake, monitorId) {
+  const { cdp, statePath, timeOrigin } = ctx;
+  const before = await readRecoveryBaseline(cdp);
+  const changeAt = await replaceNetworkState(statePath, `offline ${wake}`);
+  const offline = {
+    ...nextStarting(before.snapshot),
+    status: { kind: "failed", message: "无可用网络" },
+  };
+  const page = await rendered(cdp, timeOrigin, [], "运行失败");
+  assertFailedPage(page, offline.status.message);
+  const proof = await assertRecoveryEvents(ctx, before, [offline]);
+  console.log("T06 offline", JSON.stringify({ stage, changeAt, ...proof }));
+  await assertRecoveryResources(ctx, stage, false, monitorId);
+  return changeAt;
+}
+
+async function recoverOnline(
+  ctx,
+  { stage, wake, bReadyAt, previousSeen, before, previousAnnouncement },
+) {
+  before ??= await readRecoveryBaseline(ctx.cdp);
+  const changeAt = await replaceNetworkState(
+    ctx.statePath,
+    `online ${ctx.newNetwork.port} ${wake}`,
+  );
+  const clearing = await waitForClearingSnapshots(ctx, before);
+  const first = await firstRecoveryAnnouncement(ctx, changeAt);
+  if (previousAnnouncement) {
+    const gapMs = first.receivedAt - previousAnnouncement.receivedAt;
+    assert.ok(gapMs <= 2800, `wake first announcement ${gapMs} ms after prior announcement`);
+    console.log(
+      "T06 wake packet timing",
+      JSON.stringify({
+        previousAnnouncement: previousAnnouncement.receivedAt,
+        changeAt,
+        firstA: first.receivedAt,
+        gapMs,
+      }),
+    );
+  }
+  await confirmRecovery(ctx, { stage, before, clearing, changeAt, first, bReadyAt, previousSeen });
+}
+
+async function assertRecoveryRetry(ctx, bReadyAt, monitorId) {
+  const { cdp, timeOrigin, statePath, newNetwork, newPeer, bindMarker, originalA } = ctx;
+  const changeOfflineAt = await takeNetworkOffline(ctx, "before bind failure", 1, monitorId);
+  const seen = await peerLastSeen(newPeer, originalA.instanceId);
+  await writeFile(bindMarker, "", { flag: "wx" });
+  const before = await readRecoveryBaseline(cdp);
+  const changeAt = await replaceNetworkState(statePath, `online ${newNetwork.port} 1`);
+  const starting = nextStarting(before.snapshot);
+  const failed = {
+    ...starting,
+    sequence: starting.sequence + 1,
+    status: {
+      kind: "failed",
+      message: `无法绑定设备发现端口 ${newNetwork.port}：T05 注入 bind (AddrInUse)`,
+    },
+  };
+  await until(
+    async () => (await readUi(cdp)).alert === failed.status.message,
+    "automatic bind failure",
+    4000,
+  );
+  const automatic = await assertRecoveryEvents(ctx, before, [starting, failed]);
+  assertFailedPage(automatic.page, failed.status.message);
+  assert.deepEqual(automatic.page.rows, []);
+  console.log("T06 automatic bind failure", JSON.stringify({ changeAt, starting, ...automatic }));
+  await assertRecoveryResources(ctx, "automatic bind failure", false, monitorId);
+
+  const failedBefore = await readRecoveryBaseline(cdp);
+  const persistentStarting = nextStarting(failed);
+  const persistentFailure = { ...failed, sequence: persistentStarting.sequence + 1 };
+  const { held } = await holdRetry(cdp, 1);
+  assert.deepEqual(held.result, persistentFailure);
+  assertFailedPage(await rendered(cdp, timeOrigin, [], "运行失败"), failed.status.message, true);
+  const delivered = await releaseRetry(cdp, held);
+  const persistent = await assertRecoveryEvents(
+    ctx,
+    failedBefore,
+    [persistentStarting, persistentFailure],
+    1,
+  );
+  assertFailedPage(persistent.page, failed.status.message);
+  console.log("T06 persistent bind failure", JSON.stringify({ ...persistent, delivered }));
+
+  const stableBefore = await readRecoveryBaseline(cdp);
+  await rm(bindMarker);
+  const [expiry] = await Promise.all([
+    waitForPeerExpiry(newPeer, seen, changeOfflineAt),
+    sleep(4250),
+  ]);
+  const stable = await assertRecoveryEvents(ctx, stableBefore, []);
+  assertFailedPage(stable.page, failed.status.message);
+  console.log("T06 cleared fault with unchanged sample", JSON.stringify({ ...stable, expiry }));
+
+  const manualBefore = await readRecoveryBaseline(cdp);
+  const clickedAt = performance.now();
+  const { held: manual } = await holdRetry(cdp, 8);
+  const clearing = await waitForClearingSnapshots(ctx, manualBefore);
+  assert.ok(clearing.some((snapshot) => isDeepStrictEqual(snapshot, manual.result)));
+  const first = await firstRecoveryAnnouncement(ctx, clickedAt, 2000);
+  const reply = await releaseRetry(cdp, manual);
+  await confirmRecovery(ctx, {
+    stage: "manual retry (eight clicks)",
+    before: manualBefore,
+    clearing,
+    changeAt: clickedAt,
+    first,
+    bReadyAt,
+    retries: 1,
+  });
+  console.log("T06 manual retry command", JSON.stringify(reply));
+  await assertRecoveryResources(ctx, "manual retry", true, monitorId);
+}
+
+async function assertNetworkRecovery(fixture) {
+  const { app, cdp, peer, port, packets, goodbyes, debugPort, instanceId, recoveryFixture } =
+    fixture;
+  const { newNetwork, newPeer, newInstanceId, statePath, temp } = recoveryFixture;
+  const pid = app.child.pid;
+  const initial = await until(async () => {
+    const page = await readUi(cdp);
+    return page.status === "运行中" && page;
+  }, "A running before network recovery");
+  assert.equal(new URL(await cdp.evaluate("location.href")).origin, devUrl);
+  const { device: originalA } = await until(() => packets[0], "A initial UDP announcement");
+  assert.equal(initial.name, originalA.displayName);
+  assert.equal(initial.count, "在线设备（0）");
+  assert.ok(![instanceId, newInstanceId].includes(originalA.instanceId));
+  await assertDesktopAndLoopback(pid, debugPort);
+  await assertSingleEndpoint(pid, port);
+  await cdp.command("Page.enable");
+  await cdp.command("Page.addScriptToEvaluateOnNewDocument", {
+    source: ` (${installProbe.toString()})(false)`,
+  });
+  const timeOrigin = await reload(cdp, initial.timeOrigin);
+  await rendered(cdp, timeOrigin, []);
+  const { id: listenerId } = assertWindowListener(await readProbe(cdp));
+
+  peer.send("GO");
+  const { device: peerB0 } = await until(
+    () => announcedAfter(packets, instanceId, 0),
+    "B0 initial UDP announcement",
+  );
+  const [joinedPage, b0Found] = await Promise.all([
+    rendered(cdp, timeOrigin, [peerB0]),
+    peerFound(peer),
+  ]);
+  assert.deepEqual(b0Found.snapshot.peers, [originalA]);
+  peer.send("WATCH");
+  await peer.waitFor("WATCHING");
+
+  const ctx = { ...fixture, ...recoveryFixture, timeOrigin, listenerId, originalA };
+  const beforeSwitch = await readRecoveryBaseline(cdp);
+  assert.deepEqual(beforeSwitch.snapshot.peers, [peerB0]);
+  console.log(
+    "T06 old network joined",
+    JSON.stringify({
+      pid,
+      port,
+      originalA,
+      peerB0,
+      b0Found,
+      sequence: beforeSwitch.snapshot.sequence,
+      page: joinedPage,
+      listenerId,
+    }),
+  );
+  const switchAt = await replaceNetworkState(statePath, `online ${newNetwork.port} 0`);
+  const clearing = await waitForClearingSnapshots(ctx, beforeSwitch);
+  const empty = await rendered(cdp, timeOrigin, []);
+  assertHealthyEmpty(empty, await readSnapshot(cdp));
+  const first = await firstRecoveryAnnouncement(ctx, switchAt);
+  const oldSeen = await peerLastSeen(peer, originalA.instanceId);
+  console.log(
+    "T06 network switch clear",
+    JSON.stringify({ switchAt, firstA: first.receivedAt, oldSeen, clearing, page: empty }),
+  );
+
+  newPeer.send("GO");
+  const firstB = await until(
+    () => announcedAfter(newNetwork.packets, newInstanceId, switchAt),
+    "B1 initial UDP announcement",
+  );
+  const bReadyAt = firstB.receivedAt;
+  ctx.peerB = firstB.device;
+  await confirmRecovery(ctx, {
+    stage: "switch",
+    before: beforeSwitch,
+    clearing,
+    changeAt: switchAt,
+    first,
+    bReadyAt,
+  });
+  const monitorId = await assertRecoveryResources(ctx, "switch", true);
+  const oldExpiry = await waitForPeerExpiry(peer, oldSeen, switchAt);
+  const afterExpiryA = announcedAfter(packets, originalA.instanceId, oldExpiry.observedAt);
+  const oldGoodbyes = goodbyes.filter(({ instanceId }) => instanceId === originalA.instanceId);
+  const oldLastPacket = packets
+    .filter(({ device }) => device.instanceId === originalA.instanceId)
+    .at(-1);
+  assert.equal(afterExpiryA, undefined);
+  assert.deepEqual(oldGoodbyes, []);
+  assert.ok(
+    announcedAfter(packets, instanceId, switchAt),
+    "B0 continued multicast on the old network",
+  );
+  console.log(
+    "T06 old network expiry",
+    JSON.stringify({
+      ...oldExpiry,
+      oldLastPacket,
+      observerMs: oldExpiry.observedAt - oldLastPacket.receivedAt,
+      oldGoodbyes: oldGoodbyes.length,
+      laterAAnnouncements: 0,
+    }),
+  );
+
+  newPeer.send("WATCH");
+  await newPeer.waitFor("WATCHING");
+  const offlineAt = await takeNetworkOffline(ctx, "disconnect", 0, monitorId);
+  const disconnectedSeen = await peerLastSeen(newPeer, originalA.instanceId);
+  const disconnected = await waitForPeerExpiry(newPeer, disconnectedSeen, offlineAt);
+  console.log("T06 disconnected peer expiry", JSON.stringify(disconnected));
+  await recoverOnline(ctx, { stage: "reconnect", wake: 0, bReadyAt });
+  await assertRecoveryResources(ctx, "reconnect", true, monitorId);
+
+  const beforeWake = await readRecoveryBaseline(cdp);
+  const wakeBaseline = await peerLastSeen(newPeer, originalA.instanceId);
+  assert.notEqual(wakeBaseline.lastSeenUs, null);
+  const watchAt = performance.now();
+  const previousAnnouncement = await until(
+    () => announcedAfter(newNetwork.packets, originalA.instanceId, watchAt),
+    "A periodic announcement before wake",
+    5000,
+  );
+  const beforeWakeSeen = await until(
+    async () => {
+      const seen = await peerLastSeen(newPeer, originalA.instanceId);
+      return seen.lastSeenUs > wakeBaseline.lastSeenUs && seen;
+    },
+    "B1 receives the announcement before wake",
+    500,
+  );
+  await recoverOnline(ctx, {
+    stage: "same network wake",
+    wake: 1,
+    bReadyAt,
+    previousSeen: beforeWakeSeen.lastSeenUs,
+    before: beforeWake,
+    previousAnnouncement,
+  });
+  const afterWake = await readProbe(cdp);
+  await sleep(4250);
+  const settledWake = await readProbe(cdp);
+  assertRetryEvents(afterWake, settledWake, []);
+  assert.equal(
+    requestsFor(settledWake, "retry").length,
+    requestsFor(beforeWake.probe, "retry").length,
+  );
+  assert.equal(
+    settledWake.windowDispatches
+      .slice(beforeWake.probe.windowDispatches.length)
+      .filter(({ status }) => status.kind === "starting").length,
+    1,
+  );
+  console.log(
+    "T06 stable wake sample",
+    JSON.stringify({ beforeWakeSeen, starting: 1, retries: 0, listenerId }),
+  );
+  await assertRecoveryResources(ctx, "wake", true, monitorId);
+
+  await assertRecoveryRetry(ctx, bReadyAt, monitorId);
+  for (let round = 1; round <= 3; round += 1) {
+    await takeNetworkOffline(ctx, `resource round ${round} offline`, 1, monitorId);
+    const seen = await peerLastSeen(newPeer, originalA.instanceId);
+    assert.notEqual(seen.lastSeenUs, null);
+    await recoverOnline(ctx, {
+      stage: `resource round ${round} online`,
+      wake: 1,
+      bReadyAt,
+      previousSeen: seen.lastSeenUs,
+    });
+    await assertRecoveryResources(ctx, `resource round ${round} online`, true, monitorId);
+  }
+
+  const stableB = await peerSnapshot(newPeer);
+  assert.deepEqual(stableB.peers, [originalA]);
+  await assertRetryCadence(cdp, timeOrigin, originalA, ctx.peerB, newNetwork.packets, "T06");
+  assert.deepEqual(await peerSnapshot(newPeer), stableB);
+  assert.deepEqual((await readProbe(cdp)).activeIds, [listenerId]);
+  assert.equal(app.child.pid, pid);
+
+  cdp.close();
+  const stoppingAt = performance.now();
+  await stopDesktop(app);
+  const goodbye = await until(
+    () => newNetwork.goodbyes.find(({ instanceId }) => instanceId === originalA.instanceId),
+    "A goodbye on its current network",
+    2000,
+  );
+  assert.ok(goodbye.receivedAt >= stoppingAt);
+  assert.equal(
+    newNetwork.goodbyes.filter(({ instanceId }) => instanceId === originalA.instanceId).length,
+    1,
+  );
+  assert.deepEqual(udpEndpoints(await netstat("udp"), pid, newNetwork.port), []);
+  console.log(
+    "T06 normal exit after recovery",
+    JSON.stringify({ pid, monitorId, stoppingAt, goodbye }),
+  );
+  await assertProductionMonitor(temp);
 }
 
 async function assertDiscoverySync({
@@ -1475,16 +2127,19 @@ async function main() {
   assert.equal(process.platform, "win32", "this acceptance test uses Windows and WebView2");
   const [, , peerExe, mode] = process.argv;
   assert.ok(
-    peerExe && (mode === undefined || mode === "--retry"),
-    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--retry]",
+    peerExe && (mode === undefined || mode === "--retry" || mode === "--recovery"),
+    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--retry|--recovery]",
   );
   await Promise.all([access(executable), access(peerExe)]);
 
   if (mode === "--retry") {
     for (const fault of ["network", "bind", "send"]) {
-      await withDiscoveryFixture(peerExe, (fixture) => assertFaultRetry(fixture, fault), fault);
+      await withDiscoveryFixture(peerExe, (fixture) => assertFaultRetry(fixture, fault), { fault });
     }
     console.log("T05 WebView2 discovery retry passed");
+  } else if (mode === "--recovery") {
+    await withDiscoveryFixture(peerExe, assertNetworkRecovery, { recovery: true });
+    console.log("T06 WebView2 discovery recovery passed");
   } else {
     await withDiscoveryFixture(peerExe, assertDiscoverySync);
     console.log("T04 WebView2 discovery sync passed");

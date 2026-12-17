@@ -28,17 +28,23 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 #[ignore = "started by the Windows UDP loopback tests"]
 fn peer_child() {
     let port = env::var(PORT_ENV).unwrap().parse().unwrap();
+    let started = Instant::now();
     let watching = Arc::new(AtomicBool::new(false));
     let watch_events = Arc::clone(&watching);
     let mut service = DiscoveryService::new(move |snapshot| match &snapshot.status {
         DiscoveryStatus::Running => {
+            let observed = started.elapsed().as_micros();
+            let watching = watch_events.load(Ordering::Acquire);
             let json = serde_json::to_string(&snapshot).unwrap();
             if snapshot.peers.is_empty() {
                 println!("{PREFIX}RUNNING {}", unix_ms());
+                if watching {
+                    println!("{PREFIX}EMPTY_AT {observed}");
+                }
             } else {
                 println!("{PREFIX}FOUND {} {json}", unix_ms());
             }
-            if watch_events.load(Ordering::Acquire) {
+            if watching {
                 println!("{PREFIX}EVENT {json}");
             }
         }
@@ -59,7 +65,21 @@ fn peer_child() {
                 serde_json::to_string(&service.snapshot()).unwrap()
             ),
             "STOP" => break,
-            command => panic!("unexpected child command: {command}"),
+            command => {
+                let id = command
+                    .strip_prefix("LAST_SEEN ")
+                    .unwrap_or_else(|| panic!("unexpected child command: {command}"));
+                let id = Uuid::parse_str(id).unwrap();
+                let seen = service
+                    .shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .peers
+                    .last_seen(id)
+                    .map(|received| received.duration_since(started).as_micros());
+                println!("{PREFIX}SEEN {}", json!({ "lastSeenUs": seen }));
+            }
         }
     }
     service.stop();

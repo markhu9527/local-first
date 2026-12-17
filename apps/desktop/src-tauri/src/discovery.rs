@@ -1,16 +1,36 @@
 use std::ffi::OsStr;
 use std::num::NonZeroU16;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use local_first_core::discovery::{DiscoveryConfig, DiscoveryService, DiscoverySnapshot};
 use tauri::{Config, Manager, RunEvent, State};
+
+#[cfg(windows)]
+mod network_monitor;
+
+#[cfg(windows)]
+use network_monitor::{NetworkMonitor, NetworkSource};
 
 const LOOPBACK_PORT_ENV: &str = "LOCAL_FIRST_DISCOVERY_LOOPBACK_PORT";
 const MAIN_WINDOW: &str = "main";
 
 pub(crate) struct DiscoveryState {
-    config: DiscoveryConfig,
-    service: Mutex<DiscoveryService>,
+    runtime: Arc<Mutex<DiscoveryRuntime>>,
+    #[cfg(windows)]
+    monitor: Mutex<Option<NetworkMonitor>>,
+}
+
+struct DiscoveryRuntime {
+    config: Option<DiscoveryConfig>,
+    service: DiscoveryService,
+}
+
+impl DiscoveryRuntime {
+    #[cfg(windows)]
+    fn apply_network_change(&mut self, config: Option<DiscoveryConfig>) {
+        self.config = config;
+        self.service.recover_network(config);
+    }
 }
 
 fn parse_discovery_config(value: Option<&OsStr>) -> Result<DiscoveryConfig, String> {
@@ -63,43 +83,77 @@ pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Erro
             ));
         }
     });
+    let runtime = Arc::new(Mutex::new(DiscoveryRuntime {
+        config: Some(config),
+        service,
+    }));
     app.manage(DiscoveryState {
-        config,
-        service: Mutex::new(service),
+        runtime: Arc::clone(&runtime),
+        #[cfg(windows)]
+        monitor: Mutex::new(None),
     });
-    let state = app.state::<DiscoveryState>();
+    #[cfg(windows)]
+    if let Some(source) = NetworkSource::for_config(config) {
+        match NetworkMonitor::start(source, config, Arc::clone(&runtime)) {
+            Ok(monitor) => {
+                *app.state::<DiscoveryState>()
+                    .monitor
+                    .lock()
+                    .expect("设备发现网络监视锁已损坏") = Some(monitor);
+                return Ok(());
+            }
+            Err(error) => eprintln!("无法启动设备发现网络监视：{error}"),
+        }
+    }
     // Core 会在快照中报告组播启动失败，页面可照常打开。
-    let _ = state
-        .service
+    let _ = runtime
         .lock()
         .expect("设备发现服务锁已损坏")
-        .start(state.config);
+        .service
+        .start(config);
     Ok(())
 }
 
 #[tauri::command]
 pub(crate) fn discovery_snapshot(state: State<'_, DiscoveryState>) -> DiscoverySnapshot {
     state
-        .service
+        .runtime
         .lock()
         .expect("设备发现服务锁已损坏")
+        .service
         .snapshot()
 }
 
 #[tauri::command]
 pub(crate) fn discovery_retry(state: State<'_, DiscoveryState>) -> DiscoverySnapshot {
-    state
-        .service
-        .lock()
-        .expect("设备发现服务锁已损坏")
-        .retry(state.config)
+    let mut runtime = state.runtime.lock().expect("设备发现服务锁已损坏");
+    match runtime.config {
+        Some(config) => runtime.service.retry(config),
+        None => runtime.service.snapshot(),
+    }
 }
 
 pub(crate) fn on_run_event(app: &tauri::AppHandle, event: RunEvent) {
     if matches!(event, RunEvent::Exit)
         && let Some(state) = app.try_state::<DiscoveryState>()
     {
-        state.service.lock().expect("设备发现服务锁已损坏").stop();
+        #[cfg(windows)]
+        {
+            let monitor = state
+                .monitor
+                .lock()
+                .expect("设备发现网络监视锁已损坏")
+                .take();
+            if let Some(monitor) = monitor {
+                monitor.stop();
+            }
+        }
+        state
+            .runtime
+            .lock()
+            .expect("设备发现服务锁已损坏")
+            .service
+            .stop();
     }
 }
 

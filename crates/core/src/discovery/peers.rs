@@ -70,6 +70,14 @@ impl PeerTable {
         changed
     }
 
+    #[cfg(all(test, windows))]
+    pub(super) fn last_seen(&self, instance_id: Uuid) -> Option<Instant> {
+        self.entries
+            .iter()
+            .find(|entry| entry.device.instance_id == instance_id)
+            .map(|entry| entry.last_seen)
+    }
+
     pub(super) fn devices(&self) -> Vec<DeviceInfo> {
         self.entries
             .iter()

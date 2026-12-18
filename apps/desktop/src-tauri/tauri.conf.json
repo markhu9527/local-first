@@ -13,7 +13,10 @@
       {
         "title": "Local First",
         "width": 800,
-        "height": 540
+        "height": 540,
+        "minWidth": 320,
+        "minHeight": 400,
+        "decorations": false
       }
     ]
   },

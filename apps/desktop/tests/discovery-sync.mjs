@@ -959,6 +959,41 @@ async function assertFullSnapshotsForVisibleChanges(
   return snapshot;
 }
 
+async function assertTitlebar(cdp) {
+  const labels = await cdp.evaluate(`[...document.querySelectorAll(".titlebar button")]
+    .map(button => button.getAttribute("aria-label"))`);
+  assert.deepEqual(labels, ["切换到深色主题", "最小化", "最大化", "关闭"]);
+
+  async function checkMaximized(maximized) {
+    const label = maximized ? "还原" : "最大化";
+    await until(
+      () => cdp.evaluate(`!!document.querySelector('.titlebar button[aria-label="${label}"]')`),
+      `titlebar action ${label}`,
+    );
+    assert.equal(
+      await cdp.evaluate('window.__TAURI_INTERNALS__.invoke("plugin:window|is_maximized")'),
+      maximized,
+    );
+  }
+
+  // 双击嵌套的应用图标也应触发标题栏行为，随后用还原按钮回到普通窗口。
+  const point = await cdp.evaluate(`(() => {
+    const { x, y, width, height } = document.querySelector(".brand img").getBoundingClientRect();
+    return { x: x + width / 2, y: y + height / 2 };
+  })()`);
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await cdp.command("Input.dispatchMouseEvent", {
+      type,
+      ...point,
+      button: "left",
+      clickCount: 2,
+    });
+  }
+  await checkMaximized(true);
+  await cdp.evaluate(`document.querySelector('.titlebar button[aria-label="还原"]').click()`);
+  await checkMaximized(false);
+}
+
 async function assertRadarResize(cdp) {
   async function measure(width, height) {
     await cdp.command("Emulation.setDeviceMetricsOverride", {
@@ -2518,6 +2553,7 @@ async function assertDiscoverySync({
     current,
   );
   await assertStatusSnapshotRenders(cdp, finalSnapshot, current.timeOrigin);
+  await assertTitlebar(cdp);
 }
 
 function logAcceptance(stage, details) {

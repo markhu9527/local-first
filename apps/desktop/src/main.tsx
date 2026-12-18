@@ -1,7 +1,9 @@
+import { isTauri } from "@tauri-apps/api/core";
 import { StrictMode, useState } from "react";
 import { createRoot } from "react-dom/client";
 import logo from "@/assets/logo.svg";
 import { DeviceList } from "@/device-list";
+import { WindowControls } from "@/window-controls";
 import "./index.css";
 
 function App() {
@@ -10,9 +12,9 @@ function App() {
 
   return (
     <main className="app" data-theme={dark ? "dark" : "light"}>
-      <header className="titlebar">
+      <header className="titlebar" data-tauri-drag-region="deep">
         <div className="brand">
-          <img src={logo} alt="" width="27" height="27" />
+          <img src={logo} alt="" width="27" height="27" draggable={false} />
           Local First
         </div>
         <button
@@ -24,6 +26,7 @@ function App() {
           <span className="theme-icon" aria-hidden="true" />
           {nextTheme}
         </button>
+        {isTauri() && <WindowControls />}
       </header>
       <DeviceList />
     </main>

@@ -81,15 +81,21 @@ button:focus-visible {
   align-items: center;
 }
 .titlebar {
-  justify-content: space-between;
-  padding: 0 17px;
+  padding-left: 17px;
   border-bottom: 1px solid var(--line);
   background: var(--surface);
+  user-select: none;
+  /* WebView2 直接处理窗口拖动，其他环境由 Tauri 的拖动区域接管。 */
+  app-region: drag;
+}
+.titlebar > :not(.brand) {
+  app-region: no-drag;
 }
 .brand {
   gap: 10px;
   font-size: 15px;
   font-weight: 650;
+  white-space: nowrap;
 }
 .theme-button,
 .sidebar-toggle,
@@ -101,6 +107,7 @@ button:focus-visible {
 }
 .theme-button {
   gap: 8px;
+  margin: 0 17px 0 auto;
   padding: 5px 10px;
   font-size: 12px;
 }
@@ -126,6 +133,24 @@ button:focus-visible {
 }
 .theme-button:hover .theme-icon::after {
   background: var(--hover);
+}
+.window-controls {
+  display: flex;
+  align-self: stretch;
+}
+.window-button {
+  display: grid;
+  width: 46px;
+  place-items: center;
+  cursor: default;
+  outline-offset: -3px;
+}
+.window-button:hover {
+  background: var(--hover);
+}
+.window-close:hover {
+  background: #c42b1c;
+  color: #fff;
 }
 
 .workbench {
@@ -528,6 +553,15 @@ button:focus-visible {
   }
 }
 @media (max-width: 500px) {
+  .titlebar {
+    padding-left: 12px;
+  }
+  .theme-button {
+    margin-right: 8px;
+  }
+  .window-button {
+    width: 36px;
+  }
   .workbench {
     grid-template-columns: 125px minmax(0, 1fr);
   }

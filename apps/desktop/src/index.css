@@ -3,7 +3,7 @@
 @tailwind utilities;
 
 .app {
-  --title-height: 53px;
+  --title-height: 40px;
   --radar-header-height: 63px;
   --app-height: max(400px, 100vh);
   display: grid;
@@ -82,7 +82,7 @@ button:focus-visible {
 }
 .titlebar {
   padding-left: 17px;
-  border-bottom: 1px solid var(--line);
+  box-shadow: inset 0 -1px var(--line);
   background: var(--surface);
   user-select: none;
   /* WebView2 直接处理窗口拖动，其他环境由 Tauri 的拖动区域接管。 */
@@ -107,8 +107,9 @@ button:focus-visible {
 }
 .theme-button {
   gap: 8px;
+  height: 28px;
   margin: 0 17px 0 auto;
-  padding: 5px 10px;
+  padding: 0 10px;
   font-size: 12px;
 }
 :is(.theme-button, .sidebar-toggle, .retry, .radar-pages button):enabled:hover {
@@ -293,7 +294,7 @@ button:focus-visible {
   /* 保持雷达中心位置，空间不足时给下方提示让出本机标签的高度。 */
   top: min(var(--plot-height) * 0.46, 100% - 76px);
   left: 50%;
-  /* 默认窗口沿用原型直径，大窗口按绘图区高度放大，窄屏和矮窗口保留边距。 */
+  /* 雷达随绘图区高度缩放，空间足够时至少保留原型直径，窄屏和矮窗口优先保留边距。 */
   width: min(76%, max(344px, var(--plot-height) * 0.8), var(--plot-height) - 64px);
   transform: translate(-50%, -50%);
 }

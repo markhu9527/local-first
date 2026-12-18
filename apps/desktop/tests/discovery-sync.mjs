@@ -960,9 +960,20 @@ async function assertFullSnapshotsForVisibleChanges(
 }
 
 async function assertTitlebar(cdp) {
-  const labels = await cdp.evaluate(`[...document.querySelectorAll(".titlebar button")]
-    .map(button => button.getAttribute("aria-label"))`);
-  assert.deepEqual(labels, ["切换到深色主题", "最小化", "最大化", "关闭"]);
+  const bar = await cdp.evaluate(`({
+    height: document.querySelector(".titlebar").offsetHeight,
+    iconHeight: document.querySelector(".brand img").offsetHeight,
+    buttons: [...document.querySelectorAll(".titlebar button")]
+      .map(button => [button.getAttribute("aria-label"), button.offsetHeight])
+  })`);
+  assert.equal(bar.height, 40);
+  assert.equal(bar.iconHeight, 24);
+  assert.deepEqual(bar.buttons, [
+    ["切换到深色主题", 28],
+    ["最小化", 40],
+    ["最大化", 40],
+    ["关闭", 40],
+  ]);
 
   async function checkMaximized(maximized) {
     const label = maximized ? "还原" : "最大化";
@@ -1013,7 +1024,7 @@ async function assertRadarResize(cdp) {
     const initial = await measure(800, 540);
     const large = await measure(1920, 1009);
     const diameter = large[0][0];
-    assert.equal(initial[0][0], 344);
+    assert.equal(initial[0][0], 350);
     assert.ok(diameter > initial[0][0] * 1.5, "radar should grow with the window");
     assert.deepEqual(large, [
       [diameter, diameter],

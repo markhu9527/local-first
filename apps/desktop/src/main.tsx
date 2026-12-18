@@ -14,7 +14,7 @@ function App() {
     <main className="app" data-theme={dark ? "dark" : "light"}>
       <header className="titlebar" data-tauri-drag-region="deep">
         <div className="brand">
-          <img src={logo} alt="" width="27" height="27" draggable={false} />
+          <img src={logo} alt="" width="24" height="24" draggable={false} />
           Local First
         </div>
         <button

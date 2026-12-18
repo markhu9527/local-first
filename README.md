@@ -2,7 +2,7 @@
 
 Local First 是一款面向局域网的点对点文件与文字传输工具。设计目标是让设备在没有外网的情况下也能直接传输，无需注册账号或连接中心服务器。配对记录和收发数据保存在本机。
 
-[初版范围与版本路线图](./docs/init_design.md)
+[文档导航](./docs/README.md) · [初版范围与版本路线图](./docs/init_design.md)
 
 ## Windows 开发
 
@@ -20,7 +20,7 @@ pnpm tauri dev
 
 `pnpm tauri dev` 会自动启动 Vite 并打开桌面窗口。单独调试前端时可以运行 `pnpm dev`，访问 `http://127.0.0.1:1420`。两种方式共用同一端口。
 
-开发版和 Release 的设备发现复跑命令、计时与实机待测范围见[Windows 本机设备发现验收](./docs/device-discovery/plans/windows-acceptance.md)。
+体验[局域网设备发现](./docs/device-discovery/README.md)时，请在同一局域网的两台设备上打开桌面应用。单独运行前端无法启动发现服务。
 
 ### 构建与检查
 

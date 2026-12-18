@@ -1,0 +1,119 @@
+# 局域网设备发现
+
+在同一 IPv4 网段内打开 Local First 桌面应用，设备会通过 UDP 组播自动发现彼此。局域网需允许组播，无需外网、账号或中心服务器。
+
+**“在线”只表示本机最近收到了对方的有效公告。** 两端各自判断，对方可能还没看到本机。设备发现不验证身份，也不确认传输服务是否可达。
+
+## 功能与操作
+
+扫描图中央是本机，周围每页最多显示 8 台其他设备。可折叠的侧栏列出全部在线设备，计数不含本机。设备离线后从两处移除，再次收到公告时自动加入。
+
+- 列表从空变为有设备时，默认选中第一台。点选侧栏中的设备会切到对应页，扫描图与侧栏同步高亮。
+- 再次点选、按 `Esc` 或手动翻页可取消选择。选择、翻页、折叠侧栏和切换明暗主题均在前端完成。
+
+| 页面提示 | 含义与处理 |
+| --- | --- |
+| 正在启动发现服务 | 等待本机建立监听并发出首份公告。 |
+| 发现中 | 服务正常。若一直显示“暂未发现设备”，请确认对方已打开应用，再检查网段、客户端隔离和组播限制。 |
+| 发现失败 | 本机无可用网络，或绑定端口、加入组播组、收发报文失败。页面隐藏设备与计数，显示原因，可在排除故障后重试。 |
+| 读取失败 | 页面尚未取得快照。重试会重新读取，单独运行前端时需改用桌面应用。 |
+
+## 技术架构
+
+每个桌面进程只有一个发现服务，由 Tauri 在应用启动时创建、退出时停止。Rust Core 用一个线程收发报文、调度心跳和检查超时，独立维护在线设备表。React 根据快照显示设备，刷新页面只需重新订阅和读取快照。
+
+```mermaid
+flowchart TB
+    UI["React · 扫描图与侧栏"] <-->|命令与快照| Runtime["Tauri · DiscoveryRuntime"]
+    Monitor["Windows 网络监视器"] -->|网络变化或唤醒| Runtime
+    subgraph Core["Rust Core"]
+        Service["DiscoveryService"]
+        Service <--> IO["UDP 组播与报文编解码"]
+        Service <--> Peers["PeerTable · 在线设备表"]
+    end
+    Runtime -->|启动、重建、停止| Service
+    Service -->|状态回调| Runtime
+    IO <-->|公告与下线通知| LAN["局域网内的其他实例"]
+```
+
+## 发现与离线判定
+
+**同一份公告兼作心跳。** 每个实例加入组播组后立即发送首份公告，成功后进入运行状态，此后每 3 秒发送一次。接收方无需应答，后启动的设备可以从下一轮公告发现先启动的设备。
+
+```mermaid
+sequenceDiagram
+    participant A as 设备 A（已运行）
+    participant B as 设备 B（后启动）
+    B->>A: 首份公告（announce）
+    Note over A: 显示 B
+    A->>B: 下一轮周期公告（announce）
+    Note over B: 显示 A
+    alt 收到下线通知
+        B->>A: 下线通知（goodbye）
+        Note over A: 立即移除 B
+    else 失联或通知丢失
+        Note over A: 超时后移除 B
+    end
+```
+
+正常退出时，服务停止周期公告，尽力发送一次下线通知后释放套接字。接收方用本机单调时钟计时，每秒检查一次。距最后一份有效公告满 **12 秒**时，接收方移除该实例。在此之前收到新公告会重新计时，短暂丢包不会导致设备立即消失。
+
+### 报文与实例标识
+
+默认组播地址为 `239.255.42.99:45678`，TTL 为 `1`。每个 UDP 数据报承载一个 UTF-8 JSON 对象，最多 **256 字节**。两类报文都含 `version`（固定为 `1`）、`type` 和 `instanceId`。超长、无法解析或版本不支持的报文直接丢弃，不刷新在线时间。
+
+| `type` | 附加字段 | 接收方处理 |
+| --- | --- | --- |
+| `announce` | `displayName`、`platform` | 忽略自身公告。新实例追加到列表，已有实例刷新接收时间，名称或平台变化时原位更新。 |
+| `goodbye` | 无 | 仅移除匹配的实例，忽略重复通知和未知实例。 |
+
+每次启动应用时生成随机 UUID v4 作为 `instanceId`，重试和换网保留该 ID。展示名由平台和 ID 的前四位大写十六进制字符组成，如 `Windows · 7A3F`。设备表按完整 ID 去重，同名或同 IP 的不同实例各占一行，同一实例通过多张网卡发送公告也只占一行。
+
+## 页面如何保持同步
+
+`DiscoverySnapshot` 包含递增序号 `sequence`、本机名称 `localName`、服务状态 `status` 和在线列表 `peers`。设备增减、名称或平台变化、服务状态变化都会使序号递增，Tauri 随即推送完整快照。重复心跳只更新内部接收时间，不产生 IPC 事件。
+
+```mermaid
+sequenceDiagram
+    participant UI as React 页面
+    participant App as Tauri 桌面端
+    Note over UI: 先监听 discovery-changed
+    UI->>App: 调用 discovery_snapshot
+    Note over App: 读到快照 7，随后有设备加入
+    App-->>UI: 变更事件先送达，携带快照 8
+    Note over UI: 显示快照 8
+    App-->>UI: 读取命令返回快照 7
+    Note over UI: 忽略旧响应，保留快照 8
+```
+
+Tauri 仅在主窗口的应用页面派发 `discovery-changed` DOM 事件。页面先监听再读取，无需轮询。无论快照来自事件、读取还是重试，页面只接受序号更大的快照。组件卸载时移除监听。
+
+## 网络恢复与重试
+
+Windows 桌面端每 2 秒检查支持组播的 IPv4 网卡、地址、网关和系统唤醒时间。一个 UDP 套接字在多张网卡上加入组播组，逐个接口发送，只要有一个接口发送成功，服务即可继续运行。其他桌面平台使用系统默认组播接口，未接入这套网络监视机制。
+
+```mermaid
+flowchart TB
+    Change["网络变化或系统唤醒"] --> Reset["停止旧线程，清空设备表"]
+    Retry["有网络配置时手动重试"] --> Reset
+    Reset --> Ready{"有可用网卡？"}
+    Ready -->|否| Offline["无可用网络，等待恢复"]
+    Ready -->|是| Start["重新监听并立即发送公告"]
+    Start -->|成功| Running["按新收到的公告重建列表"]
+    Start -->|失败| Failed["显示故障原因，允许重试"]
+```
+
+换网时不发送 `goodbye`，旧网络中的对端按超时规则移除本机。网络恢复后，Windows 会自动重建监听。发现失败时，点击重试会调用 `discovery_retry`，请求完成前禁用按钮。若服务已恢复或仍无网络配置，命令直接返回当前快照。
+
+## 验证范围
+
+Windows 开发版和 Release 版均通过本机双进程回环组播测试，覆盖双向发现、页面刷新、正常退出、异常终止和重新上线。两版共测 6 次，从双方就绪到彼此可见最长约 1.94 秒。对端异常终止时，从最后一份有效公告到页面移除约 12.28 秒。
+
+**尚未实机验证**的场景包括真实局域网双机互通、物理多网卡与换网、断网重连、休眠唤醒，以及 Windows 与 macOS、麒麟 V10 的互通。
+
+## 实现入口
+
+- **Rust Core**　[服务调度](../../crates/core/src/discovery/mod.rs) · [组播收发](../../crates/core/src/discovery/transport.rs) · [报文编解码](../../crates/core/src/discovery/protocol.rs) · [设备表](../../crates/core/src/discovery/peers.rs)
+- **Tauri**　[生命周期与命令](../../apps/desktop/src-tauri/src/discovery.rs) · [Windows 网络监视](../../apps/desktop/src-tauri/src/discovery/network_monitor.rs)
+- **React**　[快照订阅](../../apps/desktop/src/discovery.ts) · [扫描图与侧栏](../../apps/desktop/src/device-list.tsx)
+- **测试**　[Core 回环测试](../../crates/core/src/discovery/loopback_tests.rs) · [Windows 桌面端验收](../../apps/desktop/tests/discovery-sync.mjs)

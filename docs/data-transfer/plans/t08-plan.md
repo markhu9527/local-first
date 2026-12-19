@@ -139,9 +139,9 @@ assert_eq!(counts.snapshot().1, 1);
 - Consumes　`DiscoveryService::new(identity: &DeviceIdentity, on_change: impl Fn(DiscoverySnapshot) + Send + Sync + 'static) -> Self`、`start(&mut self, config: DiscoveryConfig) -> io::Result<()>`、`snapshot(&self) -> DiscoverySnapshot`、T03 `transfer_candidates(&self, device_id: &str) -> Vec<SocketAddrV4>`、`stop(&mut self)`。
 - Produces　测试私有 `fn start_node(rt: &Handle, identity: &DeviceIdentity, udp: u16) -> (TransferService, DiscoveryService, tokio::sync::mpsc::UnboundedReceiver<TransferEvent>)`，父测试 `discovered_roundtrip` 和 `#[ignore]` 子入口 `receiver_child`。
 
-- [ ] **Step 1　建立夹具。** 两端各建当前线程 Tokio 运行时和 `TempDir` 身份。`start_node` 先用 `ListenConfig { interface: Ipv4Addr::LOCALHOST, ..Default::default() }` 启动传输，回调只投递事件。同身份的发现先用 `DiscoveryConfig::loopback(udp)`。父进程用 `observer()` 保留动态 UDP 端口，启动父服务后复绑 `127.0.0.1:45679` 必须报 `AddrInUse`。子服务同样首选 45679，验 `assert_ne!(transfer.port().get(), 45679)`。
-- [ ] **Step 2　启动子入口。** 父进程用 `Command::new(std::env::current_exe().unwrap())` 传 `--exact discovery::loopback_tests::transfer_process::receiver_child --ignored --nocapture`。只传 `PORT_ENV` 的 UDP 端口、`IDENTITY_DIR_ENV` 的子目录路径。父进程持有两个临时目录至回收，绝不读取子身份。关闭标准输入，独立线程读 `Stdio::piped()` 并提取成功标记。守卫持有 `Child`，正常用 `try_wait` 限 5 秒回收，异常或超时在 `Drop` 内 `kill` 后 `wait`。
-- [ ] **Step 3　验证双向公告与选址。** 子进程在 `start_node` 前用 `open_socket(DiscoveryConfig::loopback(udp), &[Ipv4Addr::LOCALHOST]).unwrap().socket` 观察实包。两端在 `block_on` 外用 `receive_packet`、`decode_packet` 收集本机和对端的 `Message::Announce`，从 `SocketAddr::V4(source)` 取来源。验 `assert_eq!(local.transfer_port, Some(transfer.port()))`。收包与等待 `Running`、唯一对端共用 `DISCOVERY_TIMEOUT`，发现失败立即报错。
+- [x] **Step 1　建立夹具。** 两端各建当前线程 Tokio 运行时和 `TempDir` 身份。`start_node` 先用 `ListenConfig { interface: Ipv4Addr::LOCALHOST, ..Default::default() }` 启动传输，回调只投递事件。同身份的发现先用 `DiscoveryConfig::loopback(udp)`。父进程用 `observer()` 保留动态 UDP 端口，启动父服务后复绑 `127.0.0.1:45679` 必须报 `AddrInUse`。子服务同样首选 45679，验 `assert_ne!(transfer.port().get(), 45679)`。
+- [x] **Step 2　启动子入口。** 父进程用 `Command::new(std::env::current_exe().unwrap())` 传 `--exact discovery::loopback_tests::transfer_process::receiver_child --ignored --nocapture`。只传 `PORT_ENV` 的 UDP 端口、`IDENTITY_DIR_ENV` 的子目录路径。父进程持有两个临时目录至回收，绝不读取子身份。关闭标准输入，独立线程读 `Stdio::piped()` 并提取成功标记。守卫持有 `Child`，正常用 `try_wait` 限 5 秒回收，异常或超时在 `Drop` 内 `kill` 后 `wait`。
+- [x] **Step 3　验证双向公告与选址。** 子进程在 `start_node` 前用 `open_socket(DiscoveryConfig::loopback(udp), &[Ipv4Addr::LOCALHOST]).unwrap().socket` 观察实包。两端在 `block_on` 外用 `receive_packet`、`decode_packet` 收集本机和对端的 `Message::Announce`，从 `SocketAddr::V4(source)` 取来源。验 `assert_eq!(local.transfer_port, Some(transfer.port()))`。收包与等待 `Running`、唯一对端共用 `DISCOVERY_TIMEOUT`，发现失败立即报错。
 
 两端只从 `snapshot().peers` 唯一行取 `device_id` 作为 `target`。观察套接字仅供交叉检查。父端在 `block_on` 内发起。
 
@@ -156,12 +156,12 @@ assert_ne!(addrs[0].port(), 45679);
 let id = transfer.send_candidates(&target, addrs, vec![item]).await.unwrap();
 ```
 
-- [ ] **Step 4　验证单笔收发与回执。** 两端独立生成 `65_539` 字节，第 `i` 字节为 `(i % 251) as u8`。父端用 `std::io::Cursor<Vec<u8>>` 送 `样本.bin`。子端验 `assert_eq!(req.peer_id, target)`、`assert_eq!(req.offer.items, [Item { index: 0, size: 65_539, kind: ItemKind::File { name: "样本.bin".into() } }])`，再显式 `accept` 到 `duplex(4096)`，读至 EOF。两端 `block_on` 内各限 20 秒，按 ID 核对 Task 2 `fallback_once` 的完整成功序列。
-- [ ] **Step 5　核对进程结果。** 子端验 `assert_eq!(incoming_count, 1)`、`assert_eq!(received, expected)` 且 `Completed` 后才输出 `T08_OK <transfer_id> 65539`。父端须先凭回执进入 `Completed`，再验 `assert!(status.success())`、`assert_eq!(markers, [format!("T08_OK {id} 65539")])`。先 `discovery.stop()` 再释放传输服务。控制通道不传设备 ID、地址、TCP 端口或内容。
-- [ ] **Step 6　验证红灯。** 在 Windows 运行 `cargo test --locked -p local-first-core --lib discovery::loopback_tests::transfer_process::discovered_roundtrip -- --exact --nocapture`。Expected 为真实公告缺 `transferPort`，`None` 与 `Some(实际端口)` 的比较失败。编译错误、组播失败、超时或 `0 tests` 均不能作为此证据。
-- [ ] **Step 7　接入实际端口。** 在 `start_node` 中给发现传入 `DiscoveryConfig { transfer_port: Some(transfer.port()), ..DiscoveryConfig::loopback(udp) }`。保留原始 UDP 端口，禁止用配置首选值或本机地址补候选。
-- [ ] **Step 8　验证绿灯。** 重跑 Step 6 两次。Expected 为每轮父测试 `1 passed; 0 failed`，子进程成功且唯一标记匹配。只有子入口可被默认测试集忽略，父测试必须执行。
-- [ ] **Step 9　提交点「真实发现驱动双进程传输」。** 在 Windows 逐条运行以下回归。Expected 为逐条退出 0，发现和传输均实际执行、`0 failed`，格式与差异检查无输出，Clippy 无新增警告。对照起始状态核对新增文件，向用户回传实测结果、变更边界和未验证项，供统一审阅与 Grok 评测。Windows 回环不能代替物理多网卡或跨平台实测。
+- [x] **Step 4　验证单笔收发与回执。** 两端独立生成 `65_539` 字节，第 `i` 字节为 `(i % 251) as u8`。父端用 `std::io::Cursor<Vec<u8>>` 送 `样本.bin`。子端验 `assert_eq!(req.peer_id, target)`、`assert_eq!(req.offer.items, [Item { index: 0, size: 65_539, kind: ItemKind::File { name: "样本.bin".into() } }])`，再显式 `accept` 到 `duplex(4096)`，读至 EOF。两端 `block_on` 内各限 20 秒，按 ID 核对 Task 2 `fallback_once` 的完整成功序列。
+- [x] **Step 5　核对进程结果。** 子端验 `assert_eq!(incoming_count, 1)`、`assert_eq!(received, expected)` 且 `Completed` 后才输出 `T08_OK <transfer_id> 65539`。父端须先凭回执进入 `Completed`，再验 `assert!(status.success())`、`assert_eq!(markers, [format!("T08_OK {id} 65539")])`。先 `discovery.stop()` 再释放传输服务。控制通道不传设备 ID、地址、TCP 端口或内容。
+- [x] **Step 6　验证红灯。** 在 Windows 运行 `cargo test --locked -p local-first-core --lib discovery::loopback_tests::transfer_process::discovered_roundtrip -- --exact --nocapture`。Expected 为真实公告缺 `transferPort`，`None` 与 `Some(实际端口)` 的比较失败。编译错误、组播失败、超时或 `0 tests` 均不能作为此证据。
+- [x] **Step 7　接入实际端口。** 在 `start_node` 中给发现传入 `DiscoveryConfig { transfer_port: Some(transfer.port()), ..DiscoveryConfig::loopback(udp) }`。保留原始 UDP 端口，禁止用配置首选值或本机地址补候选。
+- [x] **Step 8　验证绿灯。** 重跑 Step 6 两次。Expected 为每轮父测试 `1 passed; 0 failed`，子进程成功且唯一标记匹配。只有子入口可被默认测试集忽略，父测试必须执行。
+- [x] **Step 9　提交点「真实发现驱动双进程传输」。** 在 Windows 逐条运行以下回归。Expected 为逐条退出 0，发现和传输均实际执行、`0 failed`，格式与差异检查无输出，Clippy 无新增警告。对照起始状态核对新增文件，向用户回传实测结果、变更边界和未验证项，供统一审阅与 Grok 评测。Windows 回环不能代替物理多网卡或跨平台实测。
 
 ```powershell
 cargo test --locked -p local-first-core

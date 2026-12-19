@@ -22,6 +22,8 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tempfile::TempDir;
 use uuid::Uuid;
 
+mod transfer_process;
+
 const PORT_ENV: &str = "LOCAL_FIRST_DISCOVERY_LOOPBACK_PORT";
 const IDENTITY_DIR_ENV: &str = "LOCAL_FIRST_IDENTITY_DIR";
 const CHILD_TEST: &str = "discovery::loopback_tests::peer_child";

@@ -1,7 +1,7 @@
 use super::*;
 use crate::transfer::admission::Admission;
 use crate::transfer::loopback_tests::read_until_closed;
-use crate::transfer::{Endpoint, Incoming, TransferEvent};
+use crate::transfer::{CancelReason, Endpoint, Incoming, TransferEvent, TransferSide};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -12,7 +12,7 @@ struct Trace {
     states: Vec<TransferState>,
     request: Option<Incoming>,
     incoming_count: usize,
-    progress_count: usize,
+    progress: Vec<(u128, u128)>,
 }
 
 fn is_terminal(state: &TransferState) -> bool {
@@ -36,22 +36,32 @@ impl<'a> Traces<'a> {
     }
 
     fn record(&mut self, event: TransferEvent) {
+        let id = match &event {
+            TransferEvent::State { transfer_id, .. }
+            | TransferEvent::Progress { transfer_id, .. } => *transfer_id,
+            TransferEvent::Incoming(req) => req.offer.transfer_id,
+        };
+        let trace = self
+            .by_id
+            .get_mut(&id)
+            .unwrap_or_else(|| panic!("收到未知传输 {id} 的事件"));
+        assert!(
+            !trace.states.last().is_some_and(is_terminal),
+            "传输 {id} 终结后仍有事件"
+        );
         match event {
-            TransferEvent::State { transfer_id, state } => {
-                self.by_id.get_mut(&transfer_id).unwrap().states.push(state);
+            TransferEvent::State { state, .. } => {
+                trace.states.push(state);
             }
             TransferEvent::Progress {
-                transfer_id,
                 transferred_bytes,
                 total_bytes,
+                ..
             } => {
-                let trace = self.by_id.get_mut(&transfer_id).unwrap();
                 assert!(matches!(trace.states.last(), Some(Sending | Receiving)));
-                assert_eq!((transferred_bytes, total_bytes), (3, 3));
-                trace.progress_count += 1;
+                trace.progress.push((transferred_bytes, total_bytes));
             }
             TransferEvent::Incoming(req) => {
-                let trace = self.by_id.get_mut(&req.offer.transfer_id).unwrap();
                 assert!(matches!(trace.states.last(), Some(Waiting)));
                 trace.incoming_count += 1;
                 assert_eq!(trace.incoming_count, 1);
@@ -75,6 +85,22 @@ impl<'a> Traces<'a> {
     async fn terminal(&mut self, id: Uuid) {
         while !self.states(id).last().is_some_and(is_terminal) {
             self.next().await;
+        }
+    }
+
+    async fn first_terminal(&mut self) -> Uuid {
+        loop {
+            let event = self.events.recv().await.unwrap();
+            let id = match &event {
+                TransferEvent::State { transfer_id, state } if is_terminal(state) => {
+                    Some(*transfer_id)
+                }
+                _ => None,
+            };
+            self.record(event);
+            if let Some(id) = id {
+                return id;
+            }
         }
     }
 
@@ -184,8 +210,8 @@ async fn three_way() {
             ));
             assert_eq!(sender.by_id[&id].incoming_count, 0);
             assert_eq!(receiver.by_id[&id].incoming_count, 1);
-            assert_eq!(sender.by_id[&id].progress_count, 1);
-            assert_eq!(receiver.by_id[&id].progress_count, 1);
+            assert_eq!(sender.by_id[&id].progress, [(3, 3)]);
+            assert_eq!(receiver.by_id[&id].progress, [(3, 3)]);
             for trace in [sender.states(id), receiver.states(id)] {
                 let terminal_count = trace.iter().filter(|state| is_terminal(state)).count();
                 assert_eq!(terminal_count, 1);
@@ -193,6 +219,156 @@ async fn three_way() {
         }
     })
     .await;
+}
+
+#[tokio::test]
+async fn cancel_one_of_three() {
+    for by in [TransferSide::Sender, TransferSide::Receiver] {
+        within_limit(cancel_round(by)).await;
+    }
+}
+
+async fn cancel_round(by: TransferSide) {
+    let (_dir_a, a) = identity();
+    let (_dir_b, b) = identity();
+    let (tx_a, mut events_a) = service(&a);
+    let (tx_b, mut events_b) = service(&b);
+    let (mut feed, blocked) = duplex(65_536);
+    feed.write_all(&vec![b'x'; 65_536]).await.unwrap();
+    let blocked = OutgoingItem {
+        kind: ItemKind::Text,
+        size: 65_539,
+        source: Box::new(blocked),
+    };
+    let (two, _) = source(&b"two"[..], 3, None);
+    let (rev, _) = source(&b"rev"[..], 3, None);
+    let (x, y, z) = tokio::join!(
+        tx_a.send(b.device_id(), addr(tx_b.port()), vec![blocked]),
+        tx_a.send(b.device_id(), addr(tx_b.port()), vec![two]),
+        tx_b.send(a.device_id(), addr(tx_a.port()), vec![rev]),
+    );
+    let (x, y, z) = (x.unwrap(), y.unwrap(), z.unwrap());
+    let ids = [x, y, z];
+    assert_eq!(HashSet::from(ids).len(), 3);
+    let mut at_a = Traces::new(&mut events_a, ids);
+    let mut at_b = Traces::new(&mut events_b, ids);
+    let (req_x, req_z) = tokio::join!(at_b.request(x), at_a.request(z));
+    let req_y = at_b.request(y).await;
+    assert_eq!(req_x.peer_id, a.device_id());
+    assert_eq!(req_y.peer_id, a.device_id());
+    assert_eq!(req_z.peer_id, b.device_id());
+
+    let (x_gate, x_reached, _x_release) = gate();
+    let (y_gate, y_reached, y_release) = gate();
+    let (z_gate, z_reached, z_release) = gate();
+    let (x_sink, x_writes) = sink(0, None, [(Stage::Write, x_gate)].into());
+    let (y_sink, y_writes) = sink(0, None, [(Stage::Shutdown, y_gate)].into());
+    let (z_sink, z_writes) = sink(0, None, [(Stage::Shutdown, z_gate)].into());
+    assert!(req_x.accept(vec![x_sink]));
+    assert!(req_y.accept(vec![y_sink]));
+    assert!(req_z.accept(vec![z_sink]));
+    tokio::try_join!(x_reached, y_reached, z_reached).unwrap();
+    while at_a.by_id[&x].progress.is_empty() {
+        at_a.next().await;
+    }
+    at_a.drain();
+    at_b.drain();
+    assert_eq!(at_a.by_id[&x].progress, [(65_536, 65_539)]);
+    for (id, sender, receiver, writes) in [
+        (x, &at_a, &at_b, &x_writes),
+        (y, &at_a, &at_b, &y_writes),
+        (z, &at_b, &at_a, &z_writes),
+    ] {
+        assert!(matches!(sender.states(id), [Connecting, Waiting, Sending]));
+        assert!(matches!(receiver.states(id), [Waiting, Receiving]));
+        assert!(writes.lock().unwrap().published.is_empty());
+    }
+
+    let initiator = match by {
+        TransferSide::Sender => &tx_a,
+        TransferSide::Receiver => &tx_b,
+    };
+    assert!(initiator.cancel(x).await);
+    assert!(!initiator.cancel(x).await);
+    let (first_a, first_b) = tokio::join!(at_a.first_terminal(), at_b.first_terminal());
+    assert_eq!(first_a, x, "{by:?}: A 的首个终态不是 X");
+    assert_eq!(first_b, x, "{by:?}: B 的首个终态不是 X");
+    assert!(matches!(
+        at_a.states(x),
+        [Connecting, Waiting, Sending, Cancelled { by: side, reason: CancelReason::User }]
+            if *side == by
+    ));
+    assert!(matches!(
+        at_b.states(x),
+        [Waiting, Receiving, Cancelled { by: side, reason: CancelReason::User }]
+            if *side == by
+    ));
+    assert!(feed.write_u8(1).await.is_err());
+    {
+        let w = x_writes.lock().unwrap();
+        assert_eq!((w.written, w.discarded, w.published.len()), (2, 1, 0));
+    }
+
+    z_release.send(()).unwrap();
+    tokio::join!(at_b.terminal(z), at_a.terminal(z));
+    at_a.drain();
+    at_b.drain();
+    assert!(matches!(at_a.states(y), [Connecting, Waiting, Sending]));
+    assert!(matches!(at_b.states(y), [Waiting, Receiving]));
+    assert!(y_writes.lock().unwrap().published.is_empty());
+    y_release.send(()).unwrap();
+    tokio::join!(at_a.terminal(y), at_b.terminal(y));
+
+    tokio::join!(
+        wait_connections(&tx_a.limits, 16),
+        wait_connections(&tx_b.limits, 16)
+    );
+    assert_eq!(tx_a.limits.free_decisions(), 8);
+    assert_eq!(tx_b.limits.free_decisions(), 8);
+    let (stopped_a, stopped_b) = tokio::join!(tx_a.shutdown(), tx_b.shutdown());
+    stopped_a.unwrap();
+    stopped_b.unwrap();
+    for traces in [&mut at_a, &mut at_b] {
+        while let Some(event) = traces.events.recv().await {
+            traces.record(event);
+        }
+    }
+    for (id, sender, receiver) in [(x, &at_a, &at_b), (y, &at_a, &at_b), (z, &at_b, &at_a)] {
+        assert_eq!(sender.by_id[&id].incoming_count, 0);
+        assert_eq!(receiver.by_id[&id].incoming_count, 1);
+    }
+    for (id, sender, receiver, writes, input) in [
+        (y, &at_a, &at_b, &y_writes, b"two"),
+        (z, &at_b, &at_a, &z_writes, b"rev"),
+    ] {
+        let w = writes.lock().unwrap();
+        assert_eq!(w.published.as_slice(), input);
+        assert_eq!(w.discarded, 0);
+        assert!(matches!(
+            sender.states(id),
+            [Connecting, Waiting, Sending, Completed]
+        ));
+        assert!(matches!(
+            receiver.states(id),
+            [Waiting, Receiving, Completed]
+        ));
+        println!(
+            "T13 cancel {by:?} id={id} tx={:?} rx={:?} published={}",
+            sender.states(id),
+            receiver.states(id),
+            w.published.len()
+        );
+    }
+    let w = x_writes.lock().unwrap();
+    assert_eq!((w.written, w.discarded, w.published.len()), (2, 1, 0));
+    println!(
+        "T13 cancel {by:?} id={x} tx={:?} rx={:?} written={} discarded={} published={}",
+        at_a.states(x),
+        at_b.states(x),
+        w.written,
+        w.discarded,
+        w.published.len()
+    );
 }
 
 pub(super) async fn wait_connections(limits: &Admission, expected: usize) {

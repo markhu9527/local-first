@@ -1,4 +1,4 @@
-//! 基于设备身份的双向认证连接与逐笔确认的单条目传输。
+//! 基于设备身份的双向认证连接，支持逐笔确认和按条目选择接收。
 
 use crate::identity::DeviceIdentity;
 use std::net::{Ipv4Addr, SocketAddrV4};

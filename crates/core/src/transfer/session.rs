@@ -3,8 +3,8 @@ use super::item::{ItemSink, ItemSource};
 use super::protocol::{Accepted, CancelReason, Control};
 use super::service::{Decision, Emit, Job, select_sources};
 use super::{
-    Connection, Endpoint, Failure, Incoming, OutgoingItem, RejectReason, TransferEvent,
-    TransferState,
+    Connection, Endpoint, Failure, Incoming, IncomingItem, OutgoingItem, RejectReason,
+    TransferEvent, TransferState,
 };
 use std::collections::BTreeMap;
 use std::io;
@@ -82,6 +82,8 @@ pub(super) struct DataSession<R, W> {
     rx: R,
     tx: W,
     receipts: Receipts,
+    next_data: Option<(u32, u64)>,
+    buffered: Option<Vec<u8>>,
     closing: Closing,
 }
 
@@ -98,6 +100,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
             rx,
             tx,
             receipts: Receipts::default(),
+            next_data: None,
+            buffered: None,
             closing: Closing::Graceful,
         }
     }
@@ -257,12 +261,42 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         self.write_response(Control::Accept { items }).await
     }
 
+    pub(super) async fn receive_items(
+        &mut self,
+        items: Vec<(IncomingItem, u64)>,
+    ) -> Result<(), Failure> {
+        let next_data = |rest: &[(IncomingItem, u64)]| {
+            rest.iter()
+                .find(|(_, size)| *size != 0)
+                .map(|(item, size)| (item.index, *size))
+        };
+        // 每段连续空条目只扫描一次。空条目不消费暂存帧。
+        self.next_data = next_data(&items);
+        let mut items = items.into_iter();
+        while let Some((item, size)) = items.next() {
+            let index = item.index;
+            if size != 0 {
+                self.next_data = next_data(items.as_slice());
+            }
+            self.receive_body(ItemSink::new(item, size)).await?;
+            self.send_receipt(index).await?;
+        }
+        Ok(())
+    }
+
+    async fn read_data(&mut self) -> Result<Vec<u8>, Failure> {
+        match self.frames.read(&mut self.rx).await {
+            Ok(body) if body[0] == 1 => Ok(body),
+            Ok(body) => Err(self.unexpected(Control::decode(&body)).await),
+            Err(e) => Err(self.unexpected(Err(e)).await),
+        }
+    }
+
     pub(super) async fn receive_body(&mut self, mut sink: ItemSink) -> Result<(), Failure> {
         while sink.remaining() != 0 {
-            let body = match self.frames.read(&mut self.rx).await {
-                Ok(body) if body[0] == 1 => body,
-                Ok(body) => return Err(self.unexpected(Control::decode(&body)).await),
-                Err(e) => return Err(self.unexpected(Err(e)).await),
+            let body = match self.buffered.take() {
+                Some(body) => body,
+                None => self.read_data().await?,
             };
             // 正常路径先写完当前块。短写挂起时，仍能处理断开和取消，
             // 若帧头已足以确定越界，不必等待挂起的写入或读取违规载荷。
@@ -274,7 +308,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
                 result = &mut write => result,
                 kind = self.frames.read_kind(&mut self.rx) => match kind {
                     Ok(FrameKind::Data { payload_len }) => {
-                        if data_parts(&body).is_ok_and(|(_, current)| (current.len() + payload_len) as u64 <= remaining) {
+                        if data_parts(&body).is_ok_and(|(_, current)| {
+                            let limit = match remaining - current.len() as u64 {
+                                0 => self.next_data.map_or(0, |(_, size)| size),
+                                rest => rest,
+                            };
+                            payload_len as u64 <= limit
+                        }) {
                             write.await
                         } else {
                             Err(Failure::Protocol)
@@ -292,11 +332,39 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
             }
         }
 
-        self.guard_boundary(sink.finish()).await
+        let Some((index, size)) = self.next_data else {
+            return self.guard_boundary(sink.finish()).await;
+        };
+        // 已到达的下一帧必须属于下一个非空条目。半帧由 reader 保留，不妨碍发布和回执。
+        let finish = sink.finish();
+        tokio::pin!(finish);
+        let result = tokio::select! {
+            biased;
+            body = self.read_data(), if self.buffered.is_none() => {
+                let body = body?;
+                if !data_parts(&body).is_ok_and(|(i, data)| i == index && data.len() as u64 <= size) {
+                    return Err(self.fail(Failure::Protocol).await);
+                }
+                self.buffered = Some(body);
+                finish.await
+            }
+            result = &mut finish => result,
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.fail(e).await),
+        }
     }
 
     pub(super) async fn send_receipt(&mut self, index: u32) -> Result<(), Failure> {
-        self.write_response(Control::ItemReceived { index }).await
+        let receipt = Control::ItemReceived { index };
+        if self.next_data.is_some() {
+            write_control(&mut self.tx, receipt)
+                .await
+                .map_err(Failure::Io)
+        } else {
+            self.write_response(receipt).await
+        }
     }
 }
 
@@ -362,16 +430,17 @@ async fn receive(
     peer_id: String,
     emit: &Emit,
 ) -> Option<(Uuid, TransferState)> {
-    let first = read_control(&mut session.frames, &mut session.rx)
-        .await
-        .and_then(|message| {
-            if let Control::Offer(offer) = &message {
-                offer.validate()?;
-            }
-            Ok(message)
-        });
-    let offer = match first {
+    let offer = match read_control(&mut session.frames, &mut session.rx).await {
         Ok(Control::Offer(offer)) => offer,
+        other => {
+            session.unexpected(other).await;
+            return None;
+        }
+    };
+    let transfer_id = offer.transfer_id;
+    let (reply, decision) = oneshot::channel();
+    let request = match Incoming::new(peer_id, offer, reply) {
+        Ok(request) => request,
         Err(WireError::Invalid) => {
             let _ = write_control(
                 &mut session.tx,
@@ -382,24 +451,17 @@ async fn receive(
             .await;
             return None;
         }
-        other => {
-            session.unexpected(other).await;
+        Err(e) => {
+            session.unexpected(Err(e)).await;
             return None;
         }
     };
 
-    let offer = Arc::new(offer);
-    let transfer_id = offer.transfer_id;
-    let (reply, decision) = oneshot::channel();
     emit(TransferEvent::State {
         transfer_id,
         state: TransferState::Waiting,
     });
-    emit(TransferEvent::Incoming(Incoming {
-        peer_id,
-        offer: offer.clone(),
-        reply,
-    }));
+    emit(TransferEvent::Incoming(request));
 
     let decision = tokio::select! {
         biased;
@@ -416,27 +478,21 @@ async fn receive(
                 Err(e) => TransferState::Failed(Failure::Io(e)),
             }
         }
-        Ok(Decision::Accept(mut items)) => {
+        Ok(Decision::Accept(items)) => {
             let result = async {
-                let item = items.pop().ok_or(Failure::DecisionDropped)?;
-                let [entry] = offer.items.as_slice() else {
-                    return Err(Failure::DecisionDropped);
-                };
-                let index = entry.index;
-                if item.index != index {
-                    return Err(Failure::DecisionDropped);
-                }
-                session
-                    .send_accept(vec![Accepted { index, offset: 0 }])
-                    .await?;
+                let accepted = items
+                    .iter()
+                    .map(|(item, _)| Accepted {
+                        index: item.index,
+                        offset: 0,
+                    })
+                    .collect();
+                session.send_accept(accepted).await?;
                 emit(TransferEvent::State {
                     transfer_id,
                     state: TransferState::Receiving,
                 });
-                session
-                    .receive_body(ItemSink::new(item, entry.size))
-                    .await?;
-                session.send_receipt(index).await?;
+                session.receive_items(items).await?;
                 Ok(TransferState::Completed)
             }
             .await;

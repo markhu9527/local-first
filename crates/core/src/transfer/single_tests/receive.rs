@@ -357,7 +357,20 @@ async fn storage_failure_discards_prefix() {
 #[tokio::test]
 async fn invalid_decision_releases_sinks() {
     within_limit(async {
-        for indices in [vec![], vec![8], vec![7, 7]] {
+        let (_rx, mut events, mut peer, req) = pending_offer(3).await;
+        let id = req.offer.transfer_id;
+        assert!(req.accept(vec![]));
+        assert_eq!(
+            read_json(&mut peer).await,
+            json!({"type":"reject","reason":"declined"})
+        );
+        assert_closed(&mut peer).await;
+        assert!(matches!(
+            states(&mut events, id, 1).await.as_slice(),
+            [Rejected(crate::transfer::RejectReason::Declined)]
+        ));
+
+        for indices in [vec![8], vec![7, 7]] {
             let (_rx, mut events, mut peer, req) = pending_offer(3).await;
             let id = req.offer.transfer_id;
             let (items, counts): (Vec<_>, Vec<_>) = indices

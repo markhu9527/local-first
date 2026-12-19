@@ -85,7 +85,7 @@
 - Consumes　T06 `ItemSink::new(item: IncomingItem, size: u64) -> Self`、`remaining(&self) -> u64`、`async fn write_frame(&mut self, body: &[u8]) -> Result<usize, Failure>`、`async fn finish(self) -> Result<(), Failure>`。
 - Produces　`session.rs` 的 `DataSession::receive_items(&mut self, items: Vec<(IncomingItem, u64)>) -> Result<(), Failure>` 为异步方法。复用 `send_accept(&mut self, items: Vec<Accepted>)`、`receive_body(&mut self, sink: ItemSink)`、`send_receipt(&mut self, index: u32)`，三者均异步返回 `Result<(), Failure>`。
 
-- [ ] **Step 1　验证选择与零字节完成条件。** 首例用双服务逐笔核对事件 ID，其余用手写对端。
+- [x] **Step 1　验证选择与零字节完成条件。** 首例用双服务逐笔核对事件 ID，其余用手写对端。
 
 | 测试 | 输入与断言 |
 | --- | --- |
@@ -94,7 +94,7 @@
 | `invalid_indices` | `offer.items` 中两个条目同序号，验 `assert_eq!(reason, "protocol")`、`assert_eq!(incoming_count, 0)`。合法请求本地选 `[0,0]` 或 `[0,99]`，`assert!(!req.accept(sinks))`、`assert!(matches!(last, Failed(Failure::DecisionDropped)))`、`assert_eq!((written, discarded), (0,2))`，线上无 `accept`。 |
 | `zero_only` | 只接受零字节文字和文件，序号 0、1。不发数据，卡住 1 的 `shutdown`，`assert_eq!(acks, [0])`、`assert!(!next_ack_ready)`。放行后 `assert_eq!(acks, [0,1])`，各项 `assert_eq!(ends, ["flush","shutdown"])`、`assert_eq!(writes, 0)`。改为关闭失败，`assert_eq!(reason, "storage")`、`assert_eq!(acks, [0])`、`assert!(matches!(last, Failed(Failure::Storage(_))))`。 |
 
-- [ ] **Step 2　验证跨条目边界。** 使用共用清单的部分选择。按序号比较发布和丢弃记录，每个落地端只计一次。
+- [x] **Step 2　验证跨条目边界。** 使用共用清单的部分选择。按序号比较发布和丢弃记录，每个落地端只计一次。
 
 | 测试 | 输入与断言 |
 | --- | --- |
@@ -103,12 +103,12 @@
 
 每个 `bad_data` 分支都验 `assert_eq!(reply, json!({"type":"cancel","reason":"protocol"}))`、`assert!(tail.is_empty())`、`assert!(matches!(rx.as_slice(), [Waiting, Receiving, Failed(Failure::Protocol)]))`，不回执违规项。
 
-- [ ] **Step 3　验证红灯。** Run `cargo test --locked -p local-first-core --lib transfer::multi_tests::receive::`。Expected 为 T06 只允许单项或将合法后项判为多余数据。
-- [ ] **Step 4　扩展 `Offer::validate` 和 `Incoming::accept`。** 保留原校验。重复序号无法唯一匹配流，本计划约定在派发前返回 `WireError::Protocol` 并尽力发 `cancel(protocol)`。接受空列表转交 `reject()`。非空按 `index` 排序，用清单序号集合校验成员和唯一性，本地错误沿用 T06 的 `false` 和决定丢弃路径。有效时递交排序后的 `Decision::Accept`。
-- [ ] **Step 5　接入 `receive_items`。** `service.rs` 用原序号到声明大小的映射绑定落地端，按序生成 `Accepted { index, offset: 0 }`。保留 `send_accept` 的提前数据检查，刷新成功报一次 `Receiving`。逐项构造 `ItemSink`，只允许当前非零项的连续帧，整帧通过序号和剩余长度校验才写入。零长项直接 `finish`，不等数据或 EOF。每项 `finish` 成功才产生一次回执，全部回执刷新后报 `Completed` 并关闭。
-- [ ] **Step 6　调整 `receive_body` 的末帧检查。** 缓存下一非零项的序号和大小，连续零项只向前扫描一次。余量归零时优先检查就绪的入站帧，同时推进同一 `finish`。仅可暂存下一非零项首个通过 `data_parts` 和大小检查的完整帧，消费前暂停读帧。半帧留在原 reader 中，有后项时不等补齐就推进前项回执。无后项沿用 T06 的越界检查。遇错立即停止交付，释放所有未完成的流，已完成的保留。
-- [ ] **Step 7　验证绿灯。** 重跑 Step 3 和 `cargo test --locked -p local-first-core --lib transfer::single_tests::receive::`。Expected 为六项新测试及单条目接收测试均 `ok`，`0 failed`。
-- [ ] **Step 8　提交点 `支持部分接收和逐项完成落地端`。** Run `git diff --check -- crates/core/src/transfer`。Expected 为退出码 0，无输出。
+- [x] **Step 3　验证红灯。** Run `cargo test --locked -p local-first-core --lib transfer::multi_tests::receive::`。Expected 为 T06 只允许单项或将合法后项判为多余数据。
+- [x] **Step 4　扩展 `Offer::validate` 和 `Incoming::accept`。** 保留原校验。重复序号无法唯一匹配流，本计划约定在派发前返回 `WireError::Protocol` 并尽力发 `cancel(protocol)`。接受空列表转交 `reject()`。非空按 `index` 排序，用清单序号集合校验成员和唯一性，本地错误沿用 T06 的 `false` 和决定丢弃路径。有效时递交排序后的 `Decision::Accept`。
+- [x] **Step 5　接入 `receive_items`。** `service.rs` 用原序号到声明大小的映射绑定落地端，按序生成 `Accepted { index, offset: 0 }`。保留 `send_accept` 的提前数据检查，刷新成功报一次 `Receiving`。逐项构造 `ItemSink`，只允许当前非零项的连续帧，整帧通过序号和剩余长度校验才写入。零长项直接 `finish`，不等数据或 EOF。每项 `finish` 成功才产生一次回执，全部回执刷新后报 `Completed` 并关闭。
+- [x] **Step 6　调整 `receive_body` 的末帧检查。** 缓存下一非零项的序号和大小，连续零项只向前扫描一次。余量归零时优先检查就绪的入站帧，同时推进同一 `finish`。仅可暂存下一非零项首个通过 `data_parts` 和大小检查的完整帧，消费前暂停读帧。半帧留在原 reader 中，有后项时不等补齐就推进前项回执。无后项沿用 T06 的越界检查。遇错立即停止交付，释放所有未完成的流，已完成的保留。
+- [x] **Step 7　验证绿灯。** 重跑 Step 3 和 `cargo test --locked -p local-first-core --lib transfer::single_tests::receive::`。Expected 为六项新测试及单条目接收测试均 `ok`，`0 failed`。
+- [x] **Step 8　提交点 `支持部分接收和逐项完成落地端`。** Run `git diff --check -- crates/core/src/transfer`。Expected 为退出码 0，无输出。
 
 ### Task 3　回执写满仍可接收，验证大清单双向背压
 

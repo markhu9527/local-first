@@ -2,6 +2,7 @@ use super::frame::WireError;
 use crate::identity::Platform;
 use serde::de::{Error, IntoDeserializer};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 use uuid::{Uuid, Variant};
 
 const MAX_TEXT_SIZE: u64 = 1_048_576;
@@ -19,12 +20,20 @@ pub struct Offer {
 
 impl Offer {
     pub(super) fn validate(&self) -> Result<(), WireError> {
+        self.checked_sizes().map(drop)
+    }
+
+    pub(super) fn checked_sizes(&self) -> Result<BTreeMap<u32, u64>, WireError> {
         if self.transfer_id.get_variant() != Variant::RFC4122
             || self.transfer_id.get_version_num() != 4
         {
             return Err(WireError::Protocol);
         }
+        let mut sizes = BTreeMap::new();
         for item in &self.items {
+            if sizes.insert(item.index, item.size).is_some() {
+                return Err(WireError::Protocol);
+            }
             let valid = match &item.kind {
                 ItemKind::Text => item.size <= MAX_TEXT_SIZE,
                 ItemKind::File { name } => {
@@ -38,7 +47,7 @@ impl Offer {
                 return Err(WireError::Invalid);
             }
         }
-        Ok(())
+        Ok(sizes)
     }
 }
 

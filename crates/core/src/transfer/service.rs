@@ -1,4 +1,4 @@
-use super::frame::PendingFrame;
+use super::frame::{PendingFrame, WireError};
 use super::protocol::{Accepted, Control};
 use super::{
     ConnectError, Endpoint, IncomingItem, Item, ItemKind, ListenConfig, Offer, RejectReason,
@@ -28,7 +28,8 @@ pub struct Incoming {
     /// 由 TLS 对端公钥派生的完整设备 ID。
     pub peer_id: String,
     pub offer: Arc<Offer>,
-    pub(super) reply: oneshot::Sender<Decision>,
+    sizes: BTreeMap<u32, u64>,
+    reply: oneshot::Sender<Decision>,
 }
 
 impl std::fmt::Debug for Incoming {
@@ -41,16 +42,35 @@ impl std::fmt::Debug for Incoming {
 }
 
 impl Incoming {
-    /// 接受单条目请求，落地端的序号须与清单一致。
+    pub(super) fn new(
+        peer_id: String,
+        offer: Offer,
+        reply: oneshot::Sender<Decision>,
+    ) -> Result<Self, WireError> {
+        Ok(Self {
+            peer_id,
+            sizes: offer.checked_sizes()?,
+            offer: Arc::new(offer),
+            reply,
+        })
+    }
+
+    /// 按原序号接受全部或部分条目，空选择等同拒绝。
     /// 返回值仅表示决定是否递交，实际结果由终态事件报告。
     /// 参数不匹配会释放落地端，并按未答复处理。
-    pub fn accept(self, items: Vec<IncomingItem>) -> bool {
-        if !matches!((self.offer.items.as_slice(), items.as_slice()),
-            ([entry], [item]) if entry.index == item.index)
-        {
-            return false;
+    pub fn accept(mut self, mut items: Vec<IncomingItem>) -> bool {
+        if items.is_empty() {
+            return self.reject();
         }
-        self.reply.send(Decision::Accept(items)).is_ok()
+        items.sort_unstable_by_key(|item| item.index);
+        let mut selected = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(size) = self.sizes.remove(&item.index) else {
+                return false;
+            };
+            selected.push((item, size));
+        }
+        self.reply.send(Decision::Accept(selected)).is_ok()
     }
 
     /// 返回决定是否已递交给会话。实际结果由终态事件报告。
@@ -60,7 +80,7 @@ impl Incoming {
 }
 
 pub(super) enum Decision {
-    Accept(Vec<IncomingItem>),
+    Accept(Vec<(IncomingItem, u64)>),
     Decline,
 }
 

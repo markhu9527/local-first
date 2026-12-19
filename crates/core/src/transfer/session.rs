@@ -44,6 +44,7 @@ enum Step<I, T> {
 enum Priority {
     Read,
     Work,
+    Wire,
 }
 
 // 一轮处理一帧或一项本地操作，活动时间更新后重新计算期限。
@@ -76,6 +77,13 @@ async fn step<I, T>(
                 () = &mut ping, if writing_since.is_none() => Step::PingDue,
                 result = &mut read => Step::Read(result),
             },
+            Priority::Wire => tokio::select! {
+                biased;
+                result = &mut write, if writing_since.is_some() => Step::Flushed(result),
+                () = &mut ping, if writing_since.is_none() => Step::PingDue,
+                result = &mut read => Step::Read(result),
+                result = &mut work => Step::Work(result),
+            },
         }
     };
     tokio::select! {
@@ -94,30 +102,24 @@ struct Receipts {
 }
 
 impl Receipts {
-    /// 发送期间持续收取有效回执，只有遇到异常或等到指定序号才返回。
-    async fn read_until(
+    async fn read(
         &mut self,
         frames: &mut FrameReader,
         rx: &mut (impl AsyncRead + Unpin),
-        target: Option<u32>,
     ) -> Result<Control, WireError> {
-        loop {
-            // 半帧可能跨过多次短写甚至多个条目，须沿用首字节到达时的上限。
-            if !frames.has_partial() {
-                self.at_frame_start = self.sent_through;
-            }
-            let message = read_control(frames, rx).await?;
-            let Control::ItemReceived { index } = message else {
-                return Ok(message);
-            };
-            let zero = self.pending.remove(&index).ok_or(WireError::Protocol)?;
-            if !zero && self.at_frame_start < Some(index) {
-                return Err(WireError::Protocol);
-            }
-            if target == Some(index) {
-                return Ok(message);
-            }
+        // 半帧可能跨过多次短写甚至多个条目，保留首字节到达时的上限。
+        if !frames.has_partial() {
+            self.at_frame_start = self.sent_through;
         }
+        read_control(frames, rx).await
+    }
+
+    fn record(&mut self, index: u32) -> Result<(), Failure> {
+        let zero = self.pending.remove(&index).ok_or(Failure::Protocol)?;
+        if !zero && self.at_frame_start < Some(index) {
+            return Err(Failure::Protocol);
+        }
+        Ok(())
     }
 }
 
@@ -137,12 +139,10 @@ impl ReceiptQueue {
         self.indices.is_empty()
     }
 
-    async fn write_one(&mut self, tx: &mut FrameWriter<impl AsyncWrite + Unpin>) -> io::Result<()> {
-        if tx.is_ping() {
-            tx.flush_frame().await?;
-        }
-        if tx.is_idle() {
-            let index = self.indices[0];
+    fn begin_next(&self, tx: &mut FrameWriter<impl AsyncWrite + Unpin>) -> io::Result<()> {
+        if tx.is_idle()
+            && let Some(&index) = self.indices.front()
+        {
             let frame = PendingFrame::control(&Control::ItemReceived { index })?;
             if self.last_index == Some(index) {
                 tx.begin_terminal(frame);
@@ -150,27 +150,29 @@ impl ReceiptQueue {
                 tx.begin(frame);
             }
         }
-        tx.flush_frame().await?;
-        self.indices.pop_front();
         Ok(())
     }
+}
 
-    /// 读流或落地端挂起时继续写回执。切换方向不会重启读写操作。
-    async fn drive<T>(
-        &mut self,
-        tx: &mut FrameWriter<impl AsyncWrite + Unpin>,
-        operation: impl Future<Output = T>,
-    ) -> Result<T, Failure> {
-        tokio::pin!(operation);
-        while !self.is_empty() {
-            tokio::select! {
-                biased;
-                result = &mut operation => return Ok(result),
-                result = self.write_one(tx) => result.map_err(Failure::Io)?,
-            }
-        }
-        Ok(operation.await)
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SendUntil {
+    Source,
+    Flush,
+    Receipt(u32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiveUntil {
+    Data,
+    Write,
+    Publish,
+    Receipts,
+}
+
+enum Arrival {
+    Started,
+    Kind(FrameKind),
+    Body(Vec<u8>),
 }
 
 /// 一条连接始终只有一个读游标和一个写者。
@@ -382,19 +384,62 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
 
     async fn write_guarded(&mut self, frame: PendingFrame) -> Result<(), SessionError> {
         if self.tx.is_ping() {
-            self.flush_guarded().await?;
+            self.drive_sender(SendUntil::Flush, pending::<()>()).await?;
         }
         self.tx.begin(frame);
-        self.flush_guarded().await
+        self.drive_sender(SendUntil::Flush, pending::<()>()).await?;
+        Ok(())
     }
 
-    async fn flush_guarded(&mut self) -> Result<(), SessionError> {
-        tokio::select! {
-            biased;
-            message = self.receipts.read_until(&mut self.frames, &mut self.rx, None) => {
-                Err(self.unexpected(message).await)
+    async fn drive_sender<T>(
+        &mut self,
+        until: SendUntil,
+        work: impl Future<Output = T>,
+    ) -> Result<Option<T>, SessionError> {
+        tokio::pin!(work);
+        let mut priority = Priority::Read;
+        loop {
+            match step(
+                &mut self.tx,
+                Phase::Active,
+                self.receipts.read(&mut self.frames, &mut self.rx),
+                &mut work,
+                priority,
+            )
+            .await
+            {
+                Step::Read(Ok(Control::ItemReceived { index })) => {
+                    if let Err(e) = self.receipts.record(index) {
+                        return Err(self.fail(e).await);
+                    }
+                    self.received();
+                    if until == SendUntil::Receipt(index) {
+                        return Ok(None);
+                    }
+                }
+                Step::Read(Ok(Control::Ping)) => self.received_ping(),
+                Step::Read(other) => return Err(self.unexpected(other).await),
+                Step::Work(result) => return Ok(Some(result)),
+                Step::Flushed(result) => {
+                    result.map_err(Failure::Io)?;
+                    if until == SendUntil::Flush {
+                        return Ok(None);
+                    }
+                    priority = Priority::Read;
+                    continue;
+                }
+                Step::PingDue => {
+                    self.tx.begin_ping().map_err(Failure::Io)?;
+                    continue;
+                }
+                Step::Expired(_) => return Err(self.timed_out()),
             }
-            result = self.tx.flush_with_timeout() => Ok(result.map_err(Failure::Io)?),
+            // 发业务帧时先检查已到达的回执，再允许该帧改变已发序号。
+            priority = if until == SendUntil::Flush && !self.tx.is_ping() {
+                Priority::Read
+            } else {
+                Priority::Work
+            };
         }
     }
 
@@ -420,19 +465,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         while let Some((&index, _)) = self.receipts.pending.first_key_value() {
             self.expect_receipt(index).await?;
         }
+        self.tx.finish_started_ping_at_close();
         Ok(())
     }
 
     pub(super) async fn send_body(&mut self, mut source: ItemSource) -> Result<(), SessionError> {
         while source.remaining() != 0 {
-            // 有效回执在读分支内部消化，短读中的 next_frame 始终是同一个 future。
-            let next = tokio::select! {
-                biased;
-                message = self.receipts.read_until(&mut self.frames, &mut self.rx, None) => {
-                    return Err(self.unexpected(message).await);
-                }
-                result = source.next_frame() => result,
-            };
+            let next = self
+                .drive_sender(SendUntil::Source, source.next_frame())
+                .await?
+                .expect("取块操作只有一个结果");
             match next {
                 Ok(Some((frame, _))) => self.write_guarded(frame).await?,
                 Ok(None) => break,
@@ -443,35 +485,23 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
     }
 
     pub(super) async fn expect_receipt(&mut self, index: u32) -> Result<(), SessionError> {
-        match self
-            .receipts
-            .read_until(&mut self.frames, &mut self.rx, Some(index))
-            .await
-        {
-            Ok(Control::ItemReceived { .. }) => Ok(()),
-            other => Err(self.unexpected(other).await),
-        }
+        self.drive_sender(SendUntil::Receipt(index), pending::<()>())
+            .await?;
+        Ok(())
     }
 
-    /// 确认前和落地端发布前，即使只到了一个字节也要先按原阶段处理整帧。
-    async fn guard_boundary(
-        &mut self,
-        operation: impl Future<Output = Result<(), Failure>>,
-    ) -> Result<(), SessionError> {
-        tokio::pin!(operation);
+    /// 确认前，即使只到了一个字节也要先按原阶段处理整帧。
+    async fn guard_boundary(&mut self) -> Result<(), SessionError> {
         loop {
             tokio::select! {
                 biased;
-                started = self.queue.drive(&mut self.tx, self.frames.wait_start(&mut self.rx)) => {
-                    if let Err(e) = started? {
+                started = self.frames.wait_start(&mut self.rx) => {
+                    if let Err(e) = started {
                         return Err(self.unexpected(Err(e)).await);
                     }
                     self.check_partial().await?;
                 }
-                result = &mut operation => return match result {
-                    Ok(()) => Ok(()),
-                    Err(e) => Err(self.fail(e).await),
-                }
+                () = ready(()) => return Ok(()),
             }
         }
     }
@@ -483,7 +513,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
     async fn write_response(&mut self, message: Control) -> Result<(), SessionError> {
         let terminal = matches!(message, Control::Reject { .. });
         let frame = PendingFrame::control(&message).map_err(Failure::Io)?;
-        self.guard_boundary(ready(Ok(()))).await?;
+        self.guard_boundary().await?;
         if self.tx.is_ping() {
             self.flush_response().await?;
         }
@@ -540,116 +570,162 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
             self.receive_body(ItemSink::new(item, size)).await?;
             self.send_receipt(index).await?;
         }
-        while !self.queue.is_empty() {
-            tokio::select! {
-                biased;
-                message = read_control(&mut self.frames, &mut self.rx) => {
-                    return Err(self.unexpected(message).await);
-                }
-                written = self.queue.write_one(&mut self.tx) => written.map_err(Failure::Io)?,
-            }
-        }
-        self.check_partial().await
-    }
-
-    async fn read_data(&mut self) -> Result<Vec<u8>, SessionError> {
-        let read = self.frames.read(&mut self.rx);
-        match self.queue.drive(&mut self.tx, read).await? {
-            Ok(body) if body[0] == 1 => Ok(body),
-            Ok(body) => Err(self.unexpected(Control::decode(&body)).await),
-            Err(e) => Err(self.unexpected(Err(e)).await),
-        }
-    }
-
-    // 落地端挂起时最多暂存一帧，先校验帧头以免等待违规帧的载荷。
-    async fn preview_next(&mut self, next: Option<(u32, u64)>) -> Result<(), SessionError> {
-        if self.buffered.is_some() {
-            return Ok(());
-        }
-        let kind = self
-            .queue
-            .drive(&mut self.tx, self.frames.read_kind(&mut self.rx))
+        self.drive_receiver(ReceiveUntil::Receipts, None, pending())
             .await?;
-        let (index, size) = match kind {
-            Ok(FrameKind::Data { payload_len }) => match next {
-                Some((index, size)) if payload_len as u64 <= size => (index, size),
-                _ => return Err(self.fail(Failure::Protocol).await),
-            },
-            Ok(FrameKind::Control) => {
-                let message = self
-                    .queue
-                    .drive(&mut self.tx, read_control(&mut self.frames, &mut self.rx))
-                    .await?;
-                return Err(self.unexpected(message).await);
-            }
-            Err(e) => return Err(self.unexpected(Err(e)).await),
-        };
-        let body = self.read_data().await?;
-        if !data_parts(&body).is_ok_and(|(i, data)| i == index && data.len() as u64 <= size) {
-            return Err(self.fail(Failure::Protocol).await);
-        }
-        self.buffered = Some(body);
+        self.check_partial().await?;
+        self.tx.finish_started_ping_at_close();
         Ok(())
     }
 
     pub(super) async fn receive_body(&mut self, mut sink: ItemSink) -> Result<(), SessionError> {
         while sink.remaining() != 0 {
-            let body = match self.buffered.take() {
-                Some(body) => body,
-                None => self.read_data().await?,
+            if self.buffered.is_none() {
+                self.drive_receiver(
+                    ReceiveUntil::Data,
+                    Some((sink.index(), sink.remaining())),
+                    pending(),
+                )
+                .await?;
+            }
+            let body = self.buffered.take().expect("读取已交付一帧");
+            let (index, bytes) = data_parts(&body).map_err(|_| Failure::Protocol)?;
+            let after = sink.remaining() - bytes.len() as u64;
+            let next = if after != 0 {
+                Some((index, after))
+            } else {
+                self.next_data
             };
-            // 正常路径先写完当前块。短写挂起时，仍能处理断开和取消，
-            // 若帧头已足以确定越界，不必等待挂起的写入或读取违规载荷。
-            let remaining = sink.remaining();
-            let write = sink.write_frame(&body);
-            tokio::pin!(write);
-            let result = tokio::select! {
-                biased;
-                result = &mut write => result,
-                preview = async {
-                    let next = match data_parts(&body) {
-                        Ok((index, bytes)) if (bytes.len() as u64) < remaining => {
-                            Some((index, remaining - bytes.len() as u64))
-                        }
-                        _ => self.next_data,
-                    };
-                    self.preview_next(next).await
-                } => {
-                    preview?;
-                    self.queue.drive(&mut self.tx, write).await?
+            self.drive_receiver(ReceiveUntil::Write, next, async {
+                sink.write_frame(&body).await.map(drop)
+            })
+            .await?;
+        }
+        self.drive_receiver(ReceiveUntil::Publish, self.next_data, sink.finish())
+            .await
+    }
+
+    async fn drive_receiver(
+        &mut self,
+        until: ReceiveUntil,
+        next: Option<(u32, u64)>,
+        work: impl Future<Output = Result<(), Failure>>,
+    ) -> Result<(), SessionError> {
+        tokio::pin!(work);
+        let mut kind = None;
+        let mut priority = match until {
+            ReceiveUntil::Write => Priority::Work,
+            ReceiveUntil::Data => Priority::Wire,
+            ReceiveUntil::Publish | ReceiveUntil::Receipts => Priority::Read,
+        };
+        loop {
+            if until == ReceiveUntil::Receipts && self.queue.is_empty() {
+                return Ok(());
+            }
+            self.queue.begin_next(&mut self.tx).map_err(Failure::Io)?;
+            let writing_receipt = !self.tx.is_ping();
+            let has_buffer = self.buffered.is_some();
+            let guarded = until == ReceiveUntil::Publish;
+            let has_partial = self.frames.has_partial();
+            let wait_start = guarded && next.is_none() && !has_partial;
+            let wait_control = guarded
+                && (matches!(kind, Some(FrameKind::Control)) || (next.is_none() && has_partial));
+            let read = async {
+                // 一帧预读后停读 TCP，直到当前落地端允许推进。
+                if has_buffer {
+                    pending().await
+                } else if wait_start {
+                    self.frames
+                        .wait_start(&mut self.rx)
+                        .await
+                        .map(|()| Arrival::Started)
+                } else if kind.is_none() {
+                    self.frames.read_kind(&mut self.rx).await.map(Arrival::Kind)
+                } else {
+                    self.frames.read(&mut self.rx).await.map(Arrival::Body)
                 }
             };
-            if let Err(e) = result {
-                return Err(self.fail(e).await);
+            let operation = async {
+                if wait_control {
+                    pending().await
+                } else {
+                    (&mut work).await
+                }
+            };
+            match step(&mut self.tx, Phase::Active, read, operation, priority).await {
+                Step::Read(Ok(Arrival::Started)) => {}
+                Step::Read(Ok(Arrival::Kind(new_kind))) => {
+                    if let FrameKind::Data { payload_len } = new_kind
+                        && !(guarded && next.is_none())
+                        && next.is_none_or(|(_, size)| payload_len as u64 > size)
+                    {
+                        return Err(self.fail(Failure::Protocol).await);
+                    }
+                    kind = Some(new_kind);
+                }
+                Step::Read(Ok(Arrival::Body(body))) => {
+                    kind = None;
+                    if body[0] == 0 {
+                        match Control::decode(&body) {
+                            Ok(Control::Ping) => self.received_ping(),
+                            other => return Err(self.unexpected(other).await),
+                        }
+                    } else {
+                        if !next.is_some_and(|(index, size)| {
+                            data_parts(&body)
+                                .is_ok_and(|(i, data)| i == index && data.len() as u64 <= size)
+                        }) {
+                            return Err(self.fail(Failure::Protocol).await);
+                        }
+                        self.received();
+                        self.buffered = Some(body);
+                        if until == ReceiveUntil::Data {
+                            return Ok(());
+                        }
+                    }
+                    priority = if guarded {
+                        Priority::Wire
+                    } else {
+                        Priority::Work
+                    };
+                }
+                Step::Read(Err(e)) => return Err(self.unexpected(Err(e)).await),
+                Step::Work(Ok(())) => return Ok(()),
+                Step::Work(Err(e)) => return Err(self.fail(e).await),
+                Step::Flushed(result) => {
+                    result.map_err(Failure::Io)?;
+                    if writing_receipt {
+                        self.queue.indices.pop_front();
+                    }
+                    priority = Priority::Read;
+                }
+                Step::PingDue => {
+                    self.tx.begin_ping().map_err(Failure::Io)?;
+                    priority = Priority::Wire;
+                }
+                Step::Expired(_) => return Err(self.timed_out()),
             }
-        }
-
-        if self.next_data.is_none() {
-            return self.guard_boundary(sink.finish()).await;
-        }
-        // 半帧由 reader 保留，不妨碍发布和回执。
-        let finish = sink.finish();
-        tokio::pin!(finish);
-        let result = tokio::select! {
-            biased;
-            preview = self.preview_next(self.next_data) => {
-                preview?;
-                self.queue.drive(&mut self.tx, finish).await?
-            }
-            result = &mut finish => result,
-        };
-        match result {
-            Ok(()) => Ok(()),
-            Err(e) => Err(self.fail(e).await),
         }
     }
 
     pub(super) async fn send_receipt(&mut self, index: u32) -> Result<(), SessionError> {
         self.queue.push(index);
+        self.queue.begin_next(&mut self.tx).map_err(Failure::Io)?;
+        let writing_receipt = !self.tx.is_ping();
+        let (deadline, _) = self
+            .tx
+            .timing
+            .deadline(Phase::Active, self.tx.writing_since());
         tokio::select! {
             biased;
-            result = self.queue.write_one(&mut self.tx) => Ok(result.map_err(Failure::Io)?),
-            _ = std::future::ready(()) => Ok(()),
+            () = wait_until(deadline) => Err(self.timed_out()),
+            result = self.tx.flush_frame() => {
+                result.map_err(Failure::Io)?;
+                if writing_receipt {
+                    self.queue.indices.pop_front();
+                }
+                Ok(())
+            }
+            () = ready(()) => Ok(()),
         }
     }
 }

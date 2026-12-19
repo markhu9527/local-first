@@ -107,6 +107,17 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
         )
     }
 
+    pub(super) fn finish_started_ping_at_close(&mut self) {
+        if let Closing::Writing { frame, purpose, .. } = &mut self.closing
+            && *purpose == Purpose::Ping
+            && frame.started()
+        {
+            *purpose = Purpose::Notice {
+                wait_for_peer: false,
+            };
+        }
+    }
+
     pub(super) fn writing_since(&self) -> Option<Instant> {
         match self.closing {
             Closing::Writing { since, .. } => Some(since),

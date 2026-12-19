@@ -66,6 +66,10 @@ impl ItemSink {
         self.remaining
     }
 
+    pub(super) fn index(&self) -> u32 {
+        self.item.index
+    }
+
     pub(super) async fn write_frame(&mut self, body: &[u8]) -> Result<usize, Failure> {
         let (index, bytes) = data_parts(body).map_err(|_| Failure::Protocol)?;
         if index != self.item.index || bytes.len() as u64 > self.remaining {

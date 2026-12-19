@@ -119,7 +119,7 @@ async fn close_uses_remaining_frame_budget() {
 fn independent_deadlines() {
     use super::timing::{Expiry::*, Phase::*, Timing};
 
-    let t = Instant::now();
+    let t = Instant::now() + s(100);
     let mut clock = Timing::new(t);
     assert_eq!(clock.ping_at(), t + s(5));
     assert_eq!(clock.deadline(First(t), None), (t + s(10), NoOffer));

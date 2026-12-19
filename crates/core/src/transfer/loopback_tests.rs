@@ -10,6 +10,8 @@ use tokio::runtime::{Builder, Handle};
 use tokio::sync::oneshot;
 use tokio::time::{self, Instant, timeout};
 
+mod candidate_order;
+
 fn identity() -> (TempDir, DeviceIdentity) {
     let dir = tempfile::tempdir().unwrap();
     let id = DeviceIdentity::load_or_create(dir.path()).unwrap();

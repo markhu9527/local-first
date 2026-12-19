@@ -124,7 +124,7 @@ pub(super) type Emit = Arc<dyn Fn(TransferEvent) + Send + Sync>;
 
 pub(super) struct Job {
     pub(super) target_id: String,
-    pub(super) addr: SocketAddrV4,
+    pub(super) candidates: Vec<SocketAddrV4>,
     pub(super) offer: Offer,
     pub(super) frame: PendingFrame,
     pub(super) sources: Vec<Box<dyn AsyncRead + Unpin + Send>>,
@@ -193,6 +193,24 @@ impl TransferService {
         addr: SocketAddrV4,
         items: Vec<OutgoingItem>,
     ) -> io::Result<Uuid> {
+        self.send_candidates(target_id, vec![addr], items).await
+    }
+
+    /// 按传入顺序尝试候选地址，可直接传入 [发现结果](crate::discovery::DiscoveryService::transfer_candidates)。
+    /// 只在首个通过身份校验的连接上发送一次请求。全部失败时优先报告身份不符，否则报告最后一次错误。
+    /// 候选为空或清单无效时拒绝入队。入队后返回一笔传输的 ID，结果通过事件报告。
+    pub async fn send_candidates(
+        &self,
+        target_id: &str,
+        candidates: Vec<SocketAddrV4>,
+        items: Vec<OutgoingItem>,
+    ) -> io::Result<Uuid> {
+        if candidates.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "没有可用的传输地址",
+            ));
+        }
         let transfer_id = Uuid::new_v4();
         let mut offer = Offer {
             transfer_id,
@@ -222,7 +240,7 @@ impl TransferService {
         self.jobs
             .send(Job {
                 target_id: target_id.to_owned(),
-                addr,
+                candidates,
                 offer,
                 frame,
                 sources,

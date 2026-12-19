@@ -85,7 +85,10 @@ async fn drop_stops_dialing() {
         let dialing = connect_first(&addresses, |addr| {
             calls.push(addr);
             let rx = receiver.take().expect("首个地址仍在等待，不能继续拨号");
-            async move { Ok(rx.await.unwrap()) }
+            async move {
+                rx.await.unwrap();
+                Ok(addr)
+            }
         });
         tokio::select! {
             biased;

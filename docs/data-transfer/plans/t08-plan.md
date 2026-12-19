@@ -92,7 +92,7 @@ where
 
 **夹具**　`routes.rs` 用 `#[tokio::test]`，沿用父模块的独立身份、`127.0.0.1:0` 和事件通道。每轮限 25 秒，含虚拟时间。`tracked(ItemKind::Text)` 提供 `b"abc"`，`counts.snapshot()` 记录读取和释放次数。逐事件核对 ID，终态后用 `assert_no_events` 检查余项。Step 2、3 在候选末尾追加非阻塞 `std::net::TcpListener` 的地址，终态后验 `assert_eq!(spare.accept().unwrap_err().kind(), ErrorKind::WouldBlock)`。
 
-- [ ] **Step 1　写入队和全失败测试。**
+- [x] **Step 1　写入队和全失败测试。**
 
 | 测试 | 输入与断言 |
 | --- | --- |
@@ -101,7 +101,7 @@ where
 
 静默端用裸 `tokio::net::TcpListener`，`read_u8().await` 成功后保持打开，用 `tokio::time::pause()`、`advance(Duration::from_secs(10)).await`、`resume()` 推进超时。正常握手使用实时时钟。
 
-- [ ] **Step 2　写 `fallback_once`。** 首地址分三轮用拒连端口、静默端口、错误身份的真实 `TransferService`，其次是正确服务。始终传正确服务的完整 ID。确认前验 `assert_eq!(counts.snapshot(), (0,0))`、`assert_eq!(req.peer_id, sender.device_id())`。用 `duplex(16)` 读至 EOF。错误服务在正确方收到请求和终态后均验 `assert_no_events(&mut wrong_events)`。
+- [x] **Step 2　写 `fallback_once`。** 首地址分三轮用拒连端口、静默端口、错误身份的真实 `TransferService`，其次是正确服务。始终传正确服务的完整 ID。确认前验 `assert_eq!(counts.snapshot(), (0,0))`、`assert_eq!(req.peer_id, sender.device_id())`。用 `duplex(16)` 读至 EOF。错误服务在正确方收到请求和终态后均验 `assert_no_events(&mut wrong_events)`。
 
 ```rust
 assert_eq!(id.get_version_num(), 4);
@@ -115,7 +115,7 @@ assert!(matches!(rx.as_slice(), [Waiting, Receiving, Completed]));
 assert_eq!(counts.snapshot().1, 1);
 ```
 
-- [ ] **Step 3　写 `no_replay_after_connect`。** 用正确身份的 T04 `Endpoint` 作首地址，逐轮新建请求。每轮 `assert_eq!(connecting_count, 1)`、`assert_eq!(terminal_count, 1)`。读完整请求时验 `assert_eq!(msg["type"], "offer")`、`assert_eq!(msg["transferId"], id.to_string())`。未确认的轮次在终态后验 `assert_eq!(counts.snapshot(), (0,1))`。
+- [x] **Step 3　写 `no_replay_after_connect`。** 用正确身份的 T04 `Endpoint` 作首地址，逐轮新建请求。每轮 `assert_eq!(connecting_count, 1)`、`assert_eq!(terminal_count, 1)`。读完整请求时验 `assert_eq!(msg["type"], "offer")`、`assert_eq!(msg["transferId"], id.to_string())`。未确认的轮次在终态后验 `assert_eq!(counts.snapshot(), (0,1))`。
 
 | 对端动作 | 同一连接上的断言 |
 | --- | --- |
@@ -123,11 +123,11 @@ assert_eq!(counts.snapshot().1, 1);
 | 回 `reject(declined)` | `assert!(matches!(states.as_slice(), [Connecting, Waiting, Rejected(Declined)]))`，`assert_closed(&mut stream).await` 验证没有第二帧。 |
 | 回 `accept([{index:0, offset:0}])` | 读完整帧，`assert_eq!(body, b"\x01\0\0\0\0abc")`。分别在不给回执时关闭写端、回 `itemReceived(0)`，前者 `assert!(matches!(last, Failed(Failure::Io(_))))`，后者 `assert!(matches!(last, Completed))`。两轮均验 `assert_closed(&mut stream).await`。 |
 
-- [ ] **Step 4　验证红灯。** Run `cargo test --locked -p local-first-core --lib transfer::request_tests::routes::`。Expected 为缺少 `send_candidates` 导致编译失败。
-- [ ] **Step 5　修改 `service.rs`。** 让 `send` 用 `vec![addr]` 转交 `send_candidates`。空候选按本计划约定在生成 UUID 前返回 `InvalidInput`。其余沿用原整单校验、编码和入队，只生成一个 UUID、一个 `PendingFrame` 和一个 `Job`，队列关闭仍返回 `BrokenPipe`。移动候选和源，不复制数据或按候选拆单。
-- [ ] **Step 6　修改 `session.rs`。** 在唯一的 `Connecting` 后用 `candidates::connect_first(&job.candidates, |addr| ep.connect(&job.target_id, addr)).await` 替换原拨号。全部失败只报一次 `Failed(Failure::Connect(e))`。成功后仅在原 `Ok(conn)` 分支消费 `job.frame`，刷新才报 `Waiting`，首帧写失败也不得重拨。保留 T06/T07 的源匹配、会话与清理。T09 可按 `job.offer.transfer_id` 中止整个等待。
-- [ ] **Step 7　验证绿灯。** 重跑 Step 4 和 `cargo test --locked -p local-first-core --lib transfer::`。Expected 为四项新测试、原单地址和单条目测试均 `ok`，已合入的 T07 多条目测试也通过，`0 failed`。
-- [ ] **Step 8　提交点「多地址共用一笔传输和一次请求」。** Run `git diff --check -- crates/core/src/transfer`。Expected 为退出码 0。
+- [x] **Step 4　验证红灯。** Run `cargo test --locked -p local-first-core --lib transfer::request_tests::routes::`。Expected 为缺少 `send_candidates` 导致编译失败。
+- [x] **Step 5　修改 `service.rs`。** 让 `send` 用 `vec![addr]` 转交 `send_candidates`。空候选按本计划约定在生成 UUID 前返回 `InvalidInput`。其余沿用原整单校验、编码和入队，只生成一个 UUID、一个 `PendingFrame` 和一个 `Job`，队列关闭仍返回 `BrokenPipe`。移动候选和源，不复制数据或按候选拆单。
+- [x] **Step 6　修改 `session.rs`。** 在唯一的 `Connecting` 后用 `candidates::connect_first(&job.candidates, |addr| ep.connect(&job.target_id, addr)).await` 替换原拨号。全部失败只报一次 `Failed(Failure::Connect(e))`。成功后仅在原 `Ok(conn)` 分支消费 `job.frame`，刷新才报 `Waiting`，首帧写失败也不得重拨。保留 T06/T07 的源匹配、会话与清理。T09 可按 `job.offer.transfer_id` 中止整个等待。
+- [x] **Step 7　验证绿灯。** 重跑 Step 4 和 `cargo test --locked -p local-first-core --lib transfer::`。Expected 为四项新测试、原单地址和单条目测试均 `ok`，已合入的 T07 多条目测试也通过，`0 failed`。
+- [x] **Step 8　提交点「多地址共用一笔传输和一次请求」。** Run `git diff --check -- crates/core/src/transfer`。Expected 为退出码 0。
 
 ### Task 3　用真实公告完成 Windows 父子进程传输
 

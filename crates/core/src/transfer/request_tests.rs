@@ -21,6 +21,7 @@ use uuid::Uuid;
 mod lifecycle;
 mod receiver;
 mod roundtrip;
+mod routes;
 mod sender;
 
 pub(super) async fn within_limit(test: impl Future<Output = ()>) {

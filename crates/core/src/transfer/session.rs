@@ -1,3 +1,4 @@
+use super::candidates;
 use super::frame::{FrameKind, FrameReader, PendingFrame, WireError, data_parts};
 use super::item::{ItemSink, ItemSource};
 use super::protocol::{Accepted, CancelReason, Control};
@@ -466,7 +467,9 @@ pub(super) async fn outbound(ep: Arc<Endpoint>, job: Job, emit: Emit) {
     let transfer_id = job.offer.transfer_id;
     let report = |state| emit(TransferEvent::State { transfer_id, state });
     report(TransferState::Connecting);
-    let conn = match ep.connect(&job.target_id, job.addr).await {
+    let connection =
+        candidates::connect_first(&job.candidates, |addr| ep.connect(&job.target_id, addr)).await;
+    let conn = match connection {
         Err(e) => {
             drop(job);
             report(TransferState::Failed(Failure::Connect(e)));

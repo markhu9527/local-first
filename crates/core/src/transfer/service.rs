@@ -55,6 +55,8 @@ pub enum TransferEvent {
 pub enum TransferState {
     Connecting,
     Waiting,
+    Sending,
+    Completed,
     Rejected(RejectReason),
     Failed(Failure),
 }

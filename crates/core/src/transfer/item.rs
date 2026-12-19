@@ -32,6 +32,10 @@ impl ItemSource {
         }
     }
 
+    pub(super) fn remaining(&self) -> u64 {
+        self.remaining
+    }
+
     pub(super) async fn next_frame(&mut self) -> io::Result<Option<(PendingFrame, usize)>> {
         if self.remaining == 0 {
             return Ok(None);

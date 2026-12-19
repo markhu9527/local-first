@@ -95,7 +95,7 @@
 
 **回环夹具**　Task 3、4 共用 `single_tests.rs`，每例 `#[tokio::test]`，外层 `tokio::time::timeout` 限 5 秒，仅防挂死。两端各用独立 `TempDir`、`DeviceIdentity::load_or_create`、`ListenConfig { interface: Ipv4Addr::LOCALHOST, port: 0 }`。用 `TransferService::start(&Handle, &DeviceIdentity, ListenConfig, impl Fn(TransferEvent) + Send + Sync + 'static) -> io::Result<Self>` 启动，按 `send` 返回的 ID 记录事件。需要精确控制线上字节时用 T04 `Endpoint::accept` 或 `connect` 替换一端，`Connection::into_parts()` 后独立读写大端帧，不调用被测编解码器。时序断言用有界 `duplex` 和读写探针。以探针通知为界观察已消费的字节，在挂起点以 Task 1 的优先轮询检查首字节是否可读（`data_ready`、`ack_ready`），读到 EOF 也算就绪。
 
-- [ ] **Step 1　在 `single_tests/send.rs` 注册下列测试。** `i` 取自该笔 `offer.items[0].index`，状态切片使用 `matches!`，不要求错误类型实现 `PartialEq`。
+- [x] **Step 1　在 `single_tests/send.rs` 注册下列测试。** `i` 取自该笔 `offer.items[0].index`，状态切片使用 `matches!`，不要求错误类型实现 `PartialEq`。
 
 | 测试 | 断言 |
 | --- | --- |
@@ -106,12 +106,12 @@
 | `source_eof_cancels_transfer` | 确认后读源，声明 5 字节仅给 4 字节，`assert_eq!(reply, json!({"type":"cancel","reason":"storage"}))`、`assert!(matches!(last, Failed(Failure::Storage(e)) if e.kind() == io::ErrorKind::UnexpectedEof))`。 |
 | `wrong_target_with_real_offer` | 真实 `send` 把第三个有效 ID 指向监听方。`assert!(matches!(states.as_slice(), [Connecting, Failed(Failure::Connect(ConnectError::IdentityMismatch))]))`、`assert_eq!(source_polls, 0)`、`assert_eq!(incoming_count, 0)`。另用 `Endpoint` 监听，`assert!(accepted.is_err())`，应用层无可读连接。 |
 
-- [ ] **Step 2　验证红灯。** Run `cargo test --locked -p local-first-core --lib transfer::single_tests::send::`。Expected 为缺少 `DataSession`、`Sending` 或合法 `accept` 仍按协议错误处理。
-- [ ] **Step 3　在 `service.rs` 接入发送路径。** 继续由 T05 生成 ID、连接、发送 `offer`、处理拒绝。保留数据源所有权至合法 `accept`，仅匹配单条清单的原序号和 `offset == 0`。验证失败尽力取消，验证成功立即报 `Sending`，按序调用 `send_body`、`expect_receipt`。匹配回执后立即报 `Completed` 并调用 `close`，错误只报一次 `Failed`。
-- [ ] **Step 4　在 `session.rs` 实现 `DataSession`。** 对认证后的流只拆分一次，沿用 T05 同一 `FrameReader`。先取一帧，完整写出才拉下一帧。取块、写帧各自与反向 `frames.read` 做 `tokio::select!`，用 `biased` 优先读入站。对跨轮次的操作用 `tokio::pin!` 后轮询同一 future，保留当前 `PendingFrame`，避免丢失局部进度。最后一帧写完若 `has_partial()` 为真，先按发送期间的规则读完该帧，提前的回执仍非法。正常等回执时只认 `itemReceived` 的原序号。
-- [ ] **Step 5　统一会话错误出口。** 本地协议错、流读写错分别尽力发 `cancel(protocol)`、`cancel(storage)`，返回 `Failure::Protocol`、`Failure::Storage(err)`。对端取消映射为 `Failure::Protocol` 或 `Failure::PeerStorage`。网络错误沿用 `Failure::Io`。只在帧边界写取消。若正在写的帧 `started()` 为真且无法发完，直接关闭，禁止拼接取消帧。正常结束和取消帧完整发出后，`close` 尽力 `shutdown` 写半端并释放连接。保留原始失败原因，不重复发取消。
-- [ ] **Step 6　验证绿灯。** Run `cargo test --locked -p local-first-core --lib transfer::single_tests::send::`。Expected 为六例 `ok`，`0 failed`。
-- [ ] **Step 7　提交点 `以接收回执判定单条目发送成功`。** Run `git diff --check -- crates/core/src/transfer`。Expected 为无输出，退出码 0。
+- [x] **Step 2　验证红灯。** Run `cargo test --locked -p local-first-core --lib transfer::single_tests::send::`。Expected 为缺少 `DataSession`、`Sending` 或合法 `accept` 仍按协议错误处理。
+- [x] **Step 3　在 `service.rs` 接入发送路径。** 继续由 T05 生成 ID、连接、发送 `offer`、处理拒绝。保留数据源所有权至合法 `accept`，仅匹配单条清单的原序号和 `offset == 0`。验证失败尽力取消，验证成功立即报 `Sending`，按序调用 `send_body`、`expect_receipt`。匹配回执后立即报 `Completed` 并调用 `close`，错误只报一次 `Failed`。
+- [x] **Step 4　在 `session.rs` 实现 `DataSession`。** 对认证后的流只拆分一次，沿用 T05 同一 `FrameReader`。先取一帧，完整写出才拉下一帧。取块、写帧各自与反向 `frames.read` 做 `tokio::select!`，用 `biased` 优先读入站。对跨轮次的操作用 `tokio::pin!` 后轮询同一 future，保留当前 `PendingFrame`，避免丢失局部进度。最后一帧写完若 `has_partial()` 为真，先按发送期间的规则读完该帧，提前的回执仍非法。正常等回执时只认 `itemReceived` 的原序号。
+- [x] **Step 5　统一会话错误出口。** 本地协议错、流读写错分别尽力发 `cancel(protocol)`、`cancel(storage)`，返回 `Failure::Protocol`、`Failure::Storage(err)`。对端取消映射为 `Failure::Protocol` 或 `Failure::PeerStorage`。网络错误沿用 `Failure::Io`。只在帧边界写取消。若正在写的帧 `started()` 为真且无法发完，直接关闭，禁止拼接取消帧。正常结束和取消帧完整发出后，`close` 尽力 `shutdown` 写半端并释放连接。保留原始失败原因，不重复发取消。
+- [x] **Step 6　验证绿灯。** Run `cargo test --locked -p local-first-core --lib transfer::single_tests::send::`。Expected 为六例 `ok`，`0 failed`。
+- [x] **Step 7　提交点 `以接收回执判定单条目发送成功`。** Run `git diff --check -- crates/core/src/transfer`。Expected 为无输出，退出码 0。
 
 ### Task 4　接收方交付落地端，完成后回执
 

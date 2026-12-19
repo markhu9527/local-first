@@ -1,15 +1,83 @@
+use super::frame::FrameReader;
 use super::item::{ItemSink, ItemSource};
-use super::{Failure, IncomingItem, ItemKind, OutgoingItem};
+use super::request_tests::*;
+use super::session::DataSession;
+use super::{
+    Failure, IncomingItem, ItemKind, OutgoingItem, TransferService, TransferState, TransferState::*,
+};
+use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, duplex, split};
 use tokio::sync::oneshot;
+use uuid::Uuid;
 
 mod item;
+mod send;
+
+async fn states(events: &mut Events, id: Uuid, count: usize) -> Vec<TransferState> {
+    let mut result = Vec::new();
+    for _ in 0..count {
+        result.push(state(events, id).await);
+    }
+    assert_no_events(events);
+    result
+}
+
+async fn assert_pending(future: impl Future) {
+    tokio::select! {
+        biased;
+        _ = future => panic!("操作应当挂起"),
+        _ = std::future::ready(()) => {}
+    }
+}
+
+async fn assert_quiet(peer: &mut (impl AsyncRead + Unpin)) {
+    assert_pending(peer.read_u8()).await;
+}
+
+fn accept(index: u32, offset: u64) -> Value {
+    json!({"type":"accept", "items":[{"index":index,"offset":offset}]})
+}
+
+fn receipt(index: u32) -> Value {
+    json!({"type":"itemReceived", "index":index})
+}
+
+fn cancel(reason: &str) -> Value {
+    json!({"type":"cancel","reason":reason})
+}
+
+async fn assert_cancel(peer: &mut (impl AsyncRead + Unpin), reason: &str) {
+    assert_eq!(read_json(peer).await, cancel(reason));
+    assert_closed(peer).await;
+}
+
+fn sample() -> Vec<u8> {
+    (0..65_539u32)
+        .map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8)
+        .collect()
+}
+
+struct ReadProbe<R>(R, Arc<AtomicUsize>);
+
+impl<R: AsyncRead + Unpin> AsyncRead for ReadProbe<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut self.0).poll_read(cx, buf))?;
+        self.1
+            .fetch_add(buf.filled().len() - before, Ordering::SeqCst);
+        Poll::Ready(Ok(()))
+    }
+}
 
 // 测试先等到 I/O 确实挂起，再由对端放行。
 struct Gate {

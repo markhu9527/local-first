@@ -64,6 +64,7 @@ pub enum TransferState {
 pub enum Failure {
     Connect(ConnectError),
     Protocol,
+    PeerStorage,
     Io(io::Error),
     /// 调用方丢弃了尚未答复的入站请求。
     DecisionDropped,

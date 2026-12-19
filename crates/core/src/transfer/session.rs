@@ -35,7 +35,7 @@ async fn read_control(
     Control::decode(&reader.read(stream).await?)
 }
 
-/// 收到对端的协议取消时直接结束，避免双方互发取消。
+/// 收到对端的取消时直接结束，避免双方互发取消。
 async fn unexpected(
     stream: &mut (impl AsyncWrite + Unpin),
     message: Result<Control, WireError>,
@@ -45,6 +45,9 @@ async fn unexpected(
         Ok(Control::Cancel {
             reason: CancelReason::Protocol,
         }) => {}
+        Ok(Control::Cancel {
+            reason: CancelReason::Storage,
+        }) => return TransferState::Failed(Failure::PeerStorage),
         _ => {
             let _ = write_control(
                 stream,

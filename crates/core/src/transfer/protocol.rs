@@ -89,12 +89,26 @@ pub enum RejectReason {
 #[serde(rename_all = "camelCase")]
 pub(super) enum CancelReason {
     Protocol,
+    Storage,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Accepted {
+    pub index: u32,
+    pub offset: u64,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub(super) enum Control {
     Offer(Offer),
+    Accept {
+        #[serde(deserialize_with = "accepted_items")]
+        items: Vec<Accepted>,
+    },
+    ItemReceived {
+        index: u32,
+    },
     Reject {
         #[serde(deserialize_with = "reason_string")]
         reason: RejectReason,
@@ -103,6 +117,19 @@ pub(super) enum Control {
         #[serde(deserialize_with = "reason_string")]
         reason: CancelReason,
     },
+}
+
+// 与 offer 条目一样，只接受有字段名的对象，不能用 [index, offset] 代替。
+fn accepted_items<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Accepted>, D::Error> {
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(flatten)]
+        item: Accepted,
+    }
+    Ok(Vec::<Entry>::deserialize(d)?
+        .into_iter()
+        .map(|e| e.item)
+        .collect())
 }
 
 // 限定为 JSON 字符串，避免把 {"declined":null} 等对象解析成用户决定。
@@ -124,3 +151,60 @@ impl Control {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod data_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn decode(value: Value) -> Result<Control, WireError> {
+        Control::decode(format!("\0{value}").as_bytes())
+    }
+
+    #[test]
+    fn control_shapes() {
+        for (control, mut wire) in [
+            (
+                Control::Accept {
+                    items: vec![Accepted {
+                        index: 7,
+                        offset: 0,
+                    }],
+                },
+                json!({"type":"accept","items":[{"index":7,"offset":0}]}),
+            ),
+            (
+                Control::ItemReceived { index: 7 },
+                json!({"type":"itemReceived","index":7}),
+            ),
+            (
+                Control::Cancel {
+                    reason: CancelReason::Storage,
+                },
+                json!({"type":"cancel","reason":"storage"}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&control).unwrap(), wire);
+            wire["future"] = json!(true);
+            assert_eq!(decode(wire).unwrap(), control);
+        }
+        assert_eq!(
+            decode(json!({"type":"accept","items":[{"index":7,"offset":u64::MAX,"x":0}]})).unwrap(),
+            Control::Accept {
+                items: vec![Accepted {
+                    index: 7,
+                    offset: u64::MAX
+                }]
+            }
+        );
+        for bad in [
+            json!({"type":"accept"}),
+            json!({"type":"accept","items":[{"index":7}]}),
+            json!({"type":"accept","items":[{"offset":0}]}),
+            json!({"type":"accept","items":[[7,0]]}),
+            json!({"type":"itemReceived"}),
+        ] {
+            assert!(matches!(decode(bad), Err(WireError::Protocol)));
+        }
+    }
+}

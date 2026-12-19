@@ -69,7 +69,7 @@
 - Produces　`item.rs` 内的 `ItemSource::new(index: u32, item: OutgoingItem) -> Self`、`async fn next_frame(&mut self) -> io::Result<Option<(PendingFrame, usize)>>`，元组第二项为净载荷字节数。
 - Produces　`ItemSink::new(item: IncomingItem, size: u64) -> Self`、`fn remaining(&self) -> u64`、`async fn write_frame(&mut self, body: &[u8]) -> Result<usize, Failure>`、`async fn finish(self) -> Result<(), Failure>`。
 
-- [ ] **Step 1　在 `single_tests/item.rs` 写测试。** `mod.rs` 注册 `mod item;`、`#[cfg(test)] mod single_tests;`。在 `single_tests.rs` 中用带计数的 `AsyncRead` 和短写 `AsyncWrite`，通过 oneshot 控制挂起和放行。落地端只在 `poll_shutdown` 成功时发布暂存内容，未完成即丢弃。
+- [x] **Step 1　在 `single_tests/item.rs` 写测试。** `mod.rs` 注册 `mod item;`、`#[cfg(test)] mod single_tests;`。在 `single_tests.rs` 中用带计数的 `AsyncRead` 和短写 `AsyncWrite`，通过 oneshot 控制挂起和放行。落地端只在 `poll_shutdown` 成功时发布暂存内容，未完成即丢弃。
 
 | 测试 | 断言 |
 | --- | --- |
@@ -78,11 +78,11 @@
 | `validate_before_write` | 声明 5，已写 3，再分别给同序号 3 字节、错序号 2 字节。`assert!(matches!(result, Err(Failure::Protocol)))`、`assert_eq!(written, 3)`、`assert_eq!(sink.remaining(), 2)`，放弃后 `assert!(published.is_empty())`。 |
 | `finish_requires_all_bytes` | 未满时 `assert!(matches!(sink.finish().await, Err(Failure::Protocol)))`。短写每次 2 字节，合法帧可大于 64 KiB。成功时 `assert_eq!(published, input)`、`assert_eq!(ends, ["flush","shutdown"])`。逐一注入写、刷新、关闭错误，`assert!(matches!(result, Err(Failure::Storage(_))))`、`assert_eq!(discarded, 1)`。 |
 
-- [ ] **Step 2　验证红灯。** Run `cargo test --locked -p local-first-core --lib transfer::single_tests::item::`。Expected 为缺少 `ItemSource`、`ItemSink` 等编译错误。
-- [ ] **Step 3　实现 `ItemSource`。** 每次按 `remaining.min(65_536) as usize` 填满一块，短读继续，读足即停，下一次返回 `None`。用 `u64` 计剩余量。发送侧复用一个 64 KiB 堆缓冲，每块复制一次到当前帧，合计约 128 KiB。接收侧借用当前帧，最多 1 MiB。估算均不含 TLS 和元数据，不建数据队列或按条目大小分配。
-- [ ] **Step 4　实现 `ItemSink` 和公开类型。** 先验证整帧序号和 `payload.len() as u64 <= remaining`，通过后才 `write_all` 并扣减。仅余量为 0 时依次 `flush`、`shutdown`。在 `IncomingItem` 的 rustdoc 约定未完成即 drop，落地端负责丢弃暂存内容。Core 无法撤销裸流已写出的字节。
-- [ ] **Step 5　验证绿灯。** Run `cargo test --locked -p local-first-core --lib transfer::single_tests::item::`。Expected 为四例 `ok`，`0 failed`。
-- [ ] **Step 6　提交点 `按声明长度分块读取和完成落地端`。** Run `git diff --check -- crates/core/src/transfer`。Expected 为无输出，退出码 0。
+- [x] **Step 2　验证红灯。** Run `cargo test --locked -p local-first-core --lib transfer::single_tests::item::`。Expected 为缺少 `ItemSource`、`ItemSink` 等编译错误。
+- [x] **Step 3　实现 `ItemSource`。** 每次按 `remaining.min(65_536) as usize` 填满一块，短读继续，读足即停，下一次返回 `None`。用 `u64` 计剩余量。发送侧复用一个 64 KiB 堆缓冲，每块复制一次到当前帧，合计约 128 KiB。接收侧借用当前帧，最多 1 MiB。估算均不含 TLS 和元数据，不建数据队列或按条目大小分配。
+- [x] **Step 4　实现 `ItemSink` 和公开类型。** 先验证整帧序号和 `payload.len() as u64 <= remaining`，通过后才 `write_all` 并扣减。仅余量为 0 时依次 `flush`、`shutdown`。在 `IncomingItem` 的 rustdoc 约定未完成即 drop，落地端负责丢弃暂存内容。Core 无法撤销裸流已写出的字节。
+- [x] **Step 5　验证绿灯。** Run `cargo test --locked -p local-first-core --lib transfer::single_tests::item::`。Expected 为四例 `ok`，`0 failed`。
+- [x] **Step 6　提交点 `按声明长度分块读取和完成落地端`。** Run `git diff --check -- crates/core/src/transfer`。Expected 为无输出，退出码 0。
 
 ### Task 3　发送方等待合法确认，收齐回执才结束
 

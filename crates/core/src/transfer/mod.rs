@@ -13,11 +13,13 @@ use tokio::time::timeout;
 use tokio_rustls::TlsStream;
 
 mod frame;
+mod item;
 mod protocol;
 mod service;
 mod session;
 mod tls;
 
+pub use item::IncomingItem;
 pub use protocol::{Item, ItemKind, Offer, RejectReason};
 pub use service::{Failure, Incoming, OutgoingItem, TransferEvent, TransferService, TransferState};
 
@@ -25,6 +27,8 @@ pub use service::{Failure, Incoming, OutgoingItem, TransferEvent, TransferServic
 mod loopback_tests;
 #[cfg(test)]
 mod request_tests;
+#[cfg(test)]
+mod single_tests;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 

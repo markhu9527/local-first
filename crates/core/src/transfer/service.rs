@@ -64,6 +64,9 @@ pub enum TransferState {
 pub enum Failure {
     Connect(ConnectError),
     Protocol,
+    /// 本地数据源或落地端读写失败。
+    Storage(io::Error),
+    /// 对端报告数据源或落地端失败。
     PeerStorage,
     Io(io::Error),
     /// 调用方丢弃了尚未答复的入站请求。

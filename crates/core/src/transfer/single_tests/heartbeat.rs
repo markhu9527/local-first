@@ -1,10 +1,11 @@
 use super::*;
-use crate::transfer::CancelReason;
 use crate::transfer::protocol::Accepted;
 use crate::transfer::session::SessionError;
+use crate::transfer::{CancelReason, TransferSide};
 use std::io::ErrorKind;
-use std::time::Duration;
+use std::time::{Duration, Instant as WallClock};
 use tokio::io::{BufWriter, DuplexStream, ReadHalf, WriteHalf};
+use tokio::task::yield_now;
 use tokio::time::{Instant, advance, pause, resume, timeout};
 
 const MS: Duration = Duration::from_millis(1);
@@ -566,4 +567,80 @@ async fn receiver_gone() {
     assert!(matches!(last, Failed(Failure::Io(e)) if e.kind() == ErrorKind::TimedOut));
     assert!(feed.write_u8(1).await.is_err());
     assert_no_events(&mut events);
+}
+
+#[tokio::test]
+async fn sender_cancel_during_heartbeat() {
+    cancel_during_heartbeat(TransferSide::Sender).await;
+}
+
+#[tokio::test]
+async fn receiver_cancel_during_heartbeat() {
+    cancel_during_heartbeat(TransferSide::Receiver).await;
+}
+
+async fn cancel_during_heartbeat(by: TransferSide) {
+    let (_da, a) = identity();
+    let (_db, b) = identity();
+    let (tx, mut sending) = state_service(&a);
+    let (rx, mut receiving) = state_service(&b);
+    let (mut feed, item, _) = stream_source(65_539, 65_536);
+    let (id, req) = timeout(s(5), async {
+        let id = tx
+            .send(b.device_id(), addr(rx.port()), vec![item])
+            .await
+            .unwrap();
+        let req = incoming(&mut receiving, id).await;
+        assert!(matches!(
+            states(&mut sending, id, 2).await.as_slice(),
+            [Connecting, Waiting]
+        ));
+        (id, req)
+    })
+    .await
+    .unwrap();
+
+    let (hold, reached, _release) = gate();
+    let (item, counts) = sink(0, None, VecDeque::from([(Stage::Write, hold)]));
+    pause();
+    let work = async {
+        assert!(req.accept(vec![item]));
+        feed.write_all(&vec![19; 65_536]).await.unwrap();
+        reached.await.unwrap();
+        assert_eq!(counts.lock().unwrap().written, 2);
+        assert!(matches!(state(&mut receiving, id).await, Receiving));
+        assert!(matches!(state(&mut sending, id).await, Sending));
+        advance(s(5) + MS).await;
+        let service = match by {
+            TransferSide::Sender => &tx,
+            TransferSide::Receiver => &rx,
+        };
+        assert!(service.cancel(id).await);
+        for events in [&mut sending, &mut receiving] {
+            let last = state(events, id).await;
+            assert!(
+                matches!(
+                    last,
+                    Cancelled { by: side, reason: CancelReason::User } if side == by
+                ),
+                "发起方 {by:?}，收到 {last:?}"
+            );
+            assert_no_events(events);
+        }
+        assert!(feed.write_u8(1).await.is_err());
+        let counts = counts.lock().unwrap();
+        assert_eq!((counts.written, counts.discarded), (2, 1));
+        assert!(counts.published.is_empty() && counts.ends.is_empty());
+    };
+    let start = WallClock::now();
+    tokio::pin!(work);
+    // 停钟期间保留可运行任务，等待实际的 TCP 就绪通知。
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut work => break,
+            () = yield_now() => assert!(start.elapsed() < s(5), "取消回环超时，发起方 {by:?}"),
+        }
+    }
+    resume();
 }

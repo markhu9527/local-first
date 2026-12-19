@@ -1,8 +1,8 @@
-use super::FrameWriter;
+use super::{CancelReason, DataSession, FrameReader, FrameWriter};
 use crate::transfer::frame::{PendingFrame, WireError};
 use crate::transfer::protocol::Control;
-use crate::transfer::request_tests::packet;
-use crate::transfer::single_tests::assert_pending;
+use crate::transfer::request_tests::{assert_closed, packet, read_json, write_bytes};
+use crate::transfer::single_tests::{ReadProbe, assert_pending};
 use serde_json::json;
 use std::io::{self, ErrorKind};
 use std::pin::Pin;
@@ -113,6 +113,38 @@ async fn close_uses_remaining_frame_budget() {
     let mut wire = Vec::new();
     peer.read_to_end(&mut wire).await.unwrap();
     assert_eq!(wire, b"\0");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_drain_uses_remaining_close_budget() {
+    let (mut feed, rx) = duplex(128);
+    let (tx, mut peer) = duplex(2);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let session = DataSession::new(FrameReader::default(), ReadProbe(rx, reads.clone()), tx);
+    let ping = packet(&json!({"type":"ping"}));
+    write_bytes(&mut feed, &ping).await;
+
+    let start = Instant::now();
+    let close = session.end(Some(CancelReason::User));
+    tokio::pin!(close);
+    assert_pending(&mut close).await;
+    advance(Duration::from_millis(900)).await;
+    tokio::select! {
+        biased;
+        () = &mut close => panic!("取消后读半端仍应在剩余期限内排空输入"),
+        () = async {
+            assert_eq!(read_json(&mut peer).await, json!({"type":"cancel","reason":"user"}));
+            assert_closed(&mut peer).await;
+        } => {}
+    }
+    assert_pending(&mut close).await;
+    assert_eq!(reads.load(Ordering::SeqCst), ping.len());
+    advance(Duration::from_millis(99)).await;
+    assert_pending(&mut close).await;
+    advance(Duration::from_millis(1)).await;
+    close.await;
+    assert_eq!(start.elapsed(), s(1));
+    assert!(feed.write_u8(1).await.is_err());
 }
 
 #[test]

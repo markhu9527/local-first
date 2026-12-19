@@ -9,7 +9,7 @@ use crate::transfer::single_tests::{
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, BufWriter, duplex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter, duplex};
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -89,12 +89,14 @@ async fn frame_boundary() {
             write_bytes(&mut peer, &packet(&receipt(0))[..cut]).await;
             assert_pending(session.send_items(vec![(0, item)])).await;
             assert_eq!(consumed.load(Ordering::SeqCst), cut);
-            session.end(Some(CancelReason::User)).await;
-            assert_eq!(
-                read_json(&mut peer).await,
-                json!({"type":"cancel","reason":"user"})
-            );
-            assert_closed(&mut peer).await;
+            tokio::join!(session.end(Some(CancelReason::User)), async {
+                assert_eq!(
+                    read_json(&mut peer).await,
+                    json!({"type":"cancel","reason":"user"})
+                );
+                assert_closed(&mut peer).await;
+                peer.shutdown().await.unwrap();
+            });
         }
 
         for cut in [2, 10] {
@@ -164,6 +166,7 @@ async fn frame_boundary() {
                     json!({"type":"cancel","reason":"user"})
                 );
                 assert_closed(&mut peer).await;
+                peer.shutdown().await.unwrap();
             });
 
             for capacity in [0, 128] {

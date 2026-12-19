@@ -218,8 +218,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
     }
 
     async fn end(mut self, notice: Option<CancelReason>) {
-        if self.tx.waits_for_peer() {
-            // 丢弃拒绝后仍在途的心跳，避免 TCP 复位冲掉已刷新的拒绝帧。
+        if notice.is_some() || self.tx.waits_for_peer() {
+            // 丢弃在途输入，避免 TCP 复位冲掉已刷新的终态控制帧。
             self.tx
                 .end_with(notice, async move {
                     let mut bytes = [0; 4096];

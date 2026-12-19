@@ -9,15 +9,18 @@ use super::{
     TransferEvent, TransferSide, TransferState,
 };
 use std::collections::{BTreeMap, VecDeque};
+use std::future::{pending, ready};
 use std::io;
 use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncWrite, split};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, split};
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 mod ending;
 mod timing;
 use ending::FrameWriter;
 pub(super) use ending::SessionError;
+use timing::{Expiry, Phase, wait_until};
 
 type Outcome = Result<TransferState, SessionError>;
 type Sources = Vec<Box<dyn AsyncRead + Unpin + Send>>;
@@ -27,6 +30,59 @@ async fn read_control(
     stream: &mut (impl AsyncRead + Unpin),
 ) -> Result<Control, WireError> {
     Control::decode(&reader.read(stream).await?)
+}
+
+enum Step<I, T> {
+    Read(I),
+    Work(T),
+    Flushed(io::Result<()>),
+    PingDue,
+    Expired(Expiry),
+}
+
+#[derive(Clone, Copy)]
+enum Priority {
+    Read,
+    Work,
+}
+
+// 一轮处理一帧或一项本地操作，活动时间更新后重新计算期限。
+async fn step<I, T>(
+    tx: &mut FrameWriter<impl AsyncWrite + Unpin>,
+    phase: Phase,
+    read: impl Future<Output = I>,
+    work: impl Future<Output = T>,
+    priority: Priority,
+) -> Step<I, T> {
+    let writing_since = tx.writing_since();
+    let (deadline, expiry) = tx.timing.deadline(phase, writing_since);
+    let ping_at = tx.timing.ping_at();
+    let io = async {
+        let write = tx.flush_frame();
+        let ping = wait_until(ping_at);
+        tokio::pin!(read, work, write, ping);
+        match priority {
+            Priority::Read => tokio::select! {
+                biased;
+                result = &mut read => Step::Read(result),
+                result = &mut work => Step::Work(result),
+                result = &mut write, if writing_since.is_some() => Step::Flushed(result),
+                () = &mut ping, if writing_since.is_none() => Step::PingDue,
+            },
+            Priority::Work => tokio::select! {
+                biased;
+                result = &mut work => Step::Work(result),
+                result = &mut write, if writing_since.is_some() => Step::Flushed(result),
+                () = &mut ping, if writing_since.is_none() => Step::PingDue,
+                result = &mut read => Step::Read(result),
+            },
+        }
+    };
+    tokio::select! {
+        biased;
+        () = wait_until(deadline) => Step::Expired(expiry),
+        result = io => result,
+    }
 }
 
 #[derive(Default)]
@@ -82,6 +138,9 @@ impl ReceiptQueue {
     }
 
     async fn write_one(&mut self, tx: &mut FrameWriter<impl AsyncWrite + Unpin>) -> io::Result<()> {
+        if tx.is_ping() {
+            tx.flush_frame().await?;
+        }
         if tx.is_idle() {
             let index = self.indices[0];
             let frame = PendingFrame::control(&Control::ItemReceived { index })?;
@@ -126,11 +185,20 @@ pub(super) struct DataSession<R, W> {
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
+    #[cfg(test)]
     pub(super) fn new(frames: FrameReader, rx: R, tx: W) -> Self {
+        Self::with_writer(frames, rx, FrameWriter::new(tx))
+    }
+
+    fn at(frames: FrameReader, rx: R, tx: W, established: Instant) -> Self {
+        Self::with_writer(frames, rx, FrameWriter::at(tx, established))
+    }
+
+    fn with_writer(frames: FrameReader, rx: R, tx: FrameWriter<W>) -> Self {
         Self {
             frames,
             rx,
-            tx: FrameWriter::new(tx),
+            tx,
             receipts: Receipts::default(),
             queue: ReceiptQueue::default(),
             next_data: None,
@@ -142,9 +210,19 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         self.end(None).await;
     }
 
-    async fn end(self, notice: Option<CancelReason>) {
-        drop(self.rx);
-        self.tx.end(notice).await;
+    async fn end(mut self, notice: Option<CancelReason>) {
+        if self.tx.waits_for_peer() {
+            // 丢弃拒绝后仍在途的心跳，避免 TCP 复位冲掉已刷新的拒绝帧。
+            self.tx
+                .end_with(notice, async move {
+                    let mut bytes = [0; 4096];
+                    while matches!(self.rx.read(&mut bytes).await, Ok(n) if n != 0) {}
+                })
+                .await;
+        } else {
+            drop(self.rx);
+            self.tx.end(notice).await;
+        }
     }
 
     async fn write_offer(
@@ -161,15 +239,125 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         result
     }
 
-    fn begin_reject(&mut self, reason: RejectReason) -> Result<(), Failure> {
-        let frame = PendingFrame::control(&Control::Reject { reason }).map_err(Failure::Io)?;
-        self.tx.begin_terminal(frame);
+    fn defer_reject(&mut self, reason: RejectReason) -> Result<(), Failure> {
+        self.tx.defer_notice(
+            PendingFrame::control(&Control::Reject { reason }).map_err(Failure::Io)?,
+            reason == RejectReason::Timeout,
+        );
         Ok(())
     }
 
-    async fn reject_invalid(&mut self) {
-        if self.begin_reject(RejectReason::Invalid).is_ok() {
-            let _ = self.tx.flush_with_timeout().await;
+    fn received(&mut self) {
+        self.tx.timing.rx = Instant::now();
+    }
+
+    fn received_ping(&mut self) {
+        self.received();
+        #[cfg(test)]
+        wait_tests::decoded_ping();
+    }
+
+    fn timed_out(&mut self) -> SessionError {
+        self.tx.abort();
+        Failure::Io(io::ErrorKind::TimedOut.into()).into()
+    }
+
+    async fn read_first(&mut self) -> Option<Offer> {
+        let established = self.tx.timing.rx;
+        let (deadline, _) = self.tx.timing.deadline(Phase::First(established), None);
+        tokio::select! {
+            biased;
+            () = wait_until(deadline) => {
+                self.tx.abort();
+                None
+            }
+            message = read_control(&mut self.frames, &mut self.rx) => match message {
+                Ok(Control::Offer(offer)) => {
+                    self.received();
+                    Some(offer)
+                }
+                other => {
+                    self.unexpected(other).await;
+                    None
+                }
+            },
+        }
+    }
+
+    async fn wait_local(
+        &mut self,
+        since: Instant,
+        mut decision: oneshot::Receiver<Decision>,
+    ) -> Result<Option<Decision>, SessionError> {
+        let mut priority = Priority::Read;
+        loop {
+            match step(
+                &mut self.tx,
+                Phase::Local(since),
+                read_control(&mut self.frames, &mut self.rx),
+                &mut decision,
+                priority,
+            )
+            .await
+            {
+                Step::Read(Ok(Control::Ping)) => {
+                    self.received_ping();
+                    priority = Priority::Work;
+                }
+                Step::Read(other) => return Err(self.unexpected(other).await),
+                Step::Work(result) => {
+                    return result
+                        .map(Some)
+                        .map_err(|_| Failure::DecisionDropped.into());
+                }
+                Step::Flushed(result) => result.map_err(Failure::Io)?,
+                Step::PingDue => self.tx.begin_ping().map_err(Failure::Io)?,
+                Step::Expired(Expiry::Reject) => return Ok(None),
+                Step::Expired(_) => return Err(self.timed_out()),
+            }
+        }
+    }
+
+    async fn wait_remote(&mut self, since: Instant) -> Result<Control, SessionError> {
+        self.read_response(Phase::Remote(since)).await
+    }
+
+    async fn read_response(&mut self, phase: Phase) -> Result<Control, SessionError> {
+        let mut priority = Priority::Read;
+        loop {
+            match step(
+                &mut self.tx,
+                phase,
+                read_control(&mut self.frames, &mut self.rx),
+                pending::<()>(),
+                priority,
+            )
+            .await
+            {
+                Step::Read(Ok(Control::Ping)) => {
+                    self.received_ping();
+                    priority = Priority::Work;
+                    if matches!(phase, Phase::Active) {
+                        // 进入新阶段时只消化原阶段已经读到的半帧。
+                        return Ok(Control::Ping);
+                    }
+                }
+                Step::Read(Ok(message @ (Control::Accept { .. } | Control::Reject { .. })))
+                    if matches!(phase, Phase::Remote(_)) =>
+                {
+                    self.received();
+                    return Ok(message);
+                }
+                Step::Read(other) => return Err(self.unexpected(other).await),
+                Step::Flushed(result) => result.map_err(Failure::Io)?,
+                Step::PingDue => self.tx.begin_ping().map_err(Failure::Io)?,
+                Step::Expired(Expiry::GiveUp) => {
+                    self.tx.abort();
+                    return Err(Failure::DecisionTimeout.into());
+                }
+                Step::Expired(_) => return Err(self.timed_out()),
+                Step::Work(()) => unreachable!(),
+            }
         }
     }
 
@@ -186,16 +374,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
     /// 远端取消和网络错误直接返回，本地发现违规才发取消帧。
     async fn unexpected(&mut self, message: Result<Control, WireError>) -> SessionError {
         match message {
-            Err(WireError::Io(e)) => {
-                self.tx.abort();
-                Failure::Io(e).into()
-            }
+            Err(WireError::Io(e)) => Failure::Io(e).into(),
             Ok(Control::Cancel { reason }) => SessionError::Peer(reason),
             _ => self.fail(Failure::Protocol).await,
         }
     }
 
     async fn write_guarded(&mut self, frame: PendingFrame) -> Result<(), SessionError> {
+        if self.tx.is_ping() {
+            self.flush_guarded().await?;
+        }
         self.tx.begin(frame);
         self.flush_guarded().await
     }
@@ -213,8 +401,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
     // 已在前一阶段开头的消息不能被下一阶段当作合法输入。
     async fn check_partial(&mut self) -> Result<(), SessionError> {
         if self.frames.has_partial() {
-            let message = read_control(&mut self.frames, &mut self.rx).await;
-            return Err(self.unexpected(message).await);
+            self.read_response(Phase::Active).await?;
         }
         Ok(())
     }
@@ -271,26 +458,65 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         &mut self,
         operation: impl Future<Output = Result<(), Failure>>,
     ) -> Result<(), SessionError> {
-        tokio::select! {
-            biased;
-            started = self.queue.drive(&mut self.tx, self.frames.wait_start(&mut self.rx)) => {
-                if let Err(e) = started? {
-                    return Err(self.unexpected(Err(e)).await);
+        tokio::pin!(operation);
+        loop {
+            tokio::select! {
+                biased;
+                started = self.queue.drive(&mut self.tx, self.frames.wait_start(&mut self.rx)) => {
+                    if let Err(e) = started? {
+                        return Err(self.unexpected(Err(e)).await);
+                    }
+                    self.check_partial().await?;
                 }
-                self.check_partial().await
-            }
-            result = operation => match result {
-                Ok(()) => Ok(()),
-                Err(e) => Err(self.fail(e).await),
+                result = &mut operation => return match result {
+                    Ok(()) => Ok(()),
+                    Err(e) => Err(self.fail(e).await),
+                }
             }
         }
     }
 
     pub(super) async fn send_accept(&mut self, items: Vec<Accepted>) -> Result<(), SessionError> {
-        let frame = PendingFrame::control(&Control::Accept { items }).map_err(Failure::Io)?;
-        self.guard_boundary(std::future::ready(Ok(()))).await?;
-        self.write_guarded(frame).await?;
-        self.check_partial().await
+        self.write_response(Control::Accept { items }).await
+    }
+
+    async fn write_response(&mut self, message: Control) -> Result<(), SessionError> {
+        let terminal = matches!(message, Control::Reject { .. });
+        let frame = PendingFrame::control(&message).map_err(Failure::Io)?;
+        self.guard_boundary(ready(Ok(()))).await?;
+        if self.tx.is_ping() {
+            self.flush_response().await?;
+        }
+        if terminal {
+            self.tx.begin_terminal(frame);
+        } else {
+            self.tx.begin(frame);
+        }
+        self.flush_response().await?;
+        if !terminal {
+            self.check_partial().await?;
+        }
+        Ok(())
+    }
+
+    async fn flush_response(&mut self) -> Result<(), SessionError> {
+        loop {
+            match step(
+                &mut self.tx,
+                Phase::Active,
+                read_control(&mut self.frames, &mut self.rx),
+                pending::<()>(),
+                Priority::Read,
+            )
+            .await
+            {
+                Step::Read(Ok(Control::Ping)) => self.received_ping(),
+                Step::Read(other) => return Err(self.unexpected(other).await),
+                Step::Flushed(result) => return Ok(result.map_err(Failure::Io)?),
+                Step::Expired(_) => return Err(self.timed_out()),
+                Step::PingDue | Step::Work(()) => unreachable!(),
+            }
+        }
     }
 
     pub(super) async fn receive_items(
@@ -452,8 +678,9 @@ pub(super) async fn outbound(ep: Arc<Endpoint>, job: Job, emit: Emit) {
             Ok(conn) => conn,
             Err(e) => return Ok(Err(Failure::Connect(e).into())),
         };
+        let established = Instant::now();
         let (rx, tx) = split(conn.into_parts().1);
-        let session = session.insert(DataSession::new(FrameReader::default(), rx, tx));
+        let session = session.insert(DataSession::at(FrameReader::default(), rx, tx, established));
         if let Err(e) = session.write_offer(&mut lease, frame).await? {
             return Ok(Err(Failure::Io(e).into()));
         }
@@ -482,11 +709,12 @@ async fn send_after_offer(
     sources: Sources,
     report: impl Fn(TransferState),
 ) -> Outcome {
+    let since = session.tx.timing.tx;
     report(TransferState::Waiting);
-    let items = match read_control(&mut session.frames, &mut session.rx).await {
-        Ok(Control::Reject { reason }) => return Ok(TransferState::Rejected(reason)),
-        Ok(Control::Accept { items }) => items,
-        other => return Err(session.unexpected(other).await),
+    let items = match session.wait_remote(since).await? {
+        Control::Reject { reason } => return Ok(TransferState::Rejected(reason)),
+        Control::Accept { items } => items,
+        _ => unreachable!("只返回接收方的决定"),
     };
     if items.is_empty() {
         return Ok(TransferState::Rejected(RejectReason::Declined));
@@ -500,10 +728,10 @@ async fn send_after_offer(
     Ok(TransferState::Completed)
 }
 
-pub(super) async fn inbound(conn: Connection, emit: Emit, active: Active) {
+pub(super) async fn inbound(conn: Connection, emit: Emit, active: Active, established: Instant) {
     let (peer_id, stream) = conn.into_parts();
     let (rx, tx) = split(stream);
-    let mut session = DataSession::new(FrameReader::default(), rx, tx);
+    let mut session = DataSession::at(FrameReader::default(), rx, tx, established);
     let (mut lease, request, decision) = tokio::select! {
         biased;
         () = active.stopped() => return,
@@ -523,9 +751,10 @@ pub(super) async fn inbound(conn: Connection, emit: Emit, active: Active) {
     let report = |state| emit(TransferEvent::State { transfer_id, state });
     let result = lease
         .race(async {
+            let since = Instant::now();
             report(TransferState::Waiting);
             emit(TransferEvent::Incoming(request));
-            receive(&mut session, decision, &report).await
+            receive(&mut session, since, decision, &report).await
         })
         .await;
     finish(
@@ -545,19 +774,13 @@ async fn register_offer(
     peer_id: String,
     active: &Active,
 ) -> Option<(Lease, Incoming, oneshot::Receiver<Decision>)> {
-    let offer = match read_control(&mut session.frames, &mut session.rx).await {
-        Ok(Control::Offer(offer)) => offer,
-        other => {
-            session.unexpected(other).await;
-            return None;
-        }
-    };
+    let offer = session.read_first().await?;
     let (reply, decision) = oneshot::channel();
     let request = match Incoming::new(peer_id, offer, reply) {
         Ok(request) => request,
         Err(WireError::Invalid) => {
             if !active.is_stopped() {
-                session.reject_invalid().await;
+                let _ = session.defer_reject(RejectReason::Invalid);
             }
             return None;
         }
@@ -572,31 +795,24 @@ async fn register_offer(
     }
     drop((request, decision));
     if !active.is_stopped() {
-        session.reject_invalid().await;
+        let _ = session.defer_reject(RejectReason::Invalid);
     }
     None
 }
 
 async fn receive(
     session: &mut DataSession<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
+    since: Instant,
     decision: oneshot::Receiver<Decision>,
     report: impl Fn(TransferState),
 ) -> Outcome {
-    let decision = tokio::select! {
-        biased;
-        message = read_control(&mut session.frames, &mut session.rx) => {
-            return Err(session.unexpected(message).await);
-        }
-        result = decision => result,
-    };
-    match decision {
-        Ok(Decision::Decline) => {
+    match session.wait_local(since, decision).await? {
+        Some(Decision::Decline) => {
             let reason = RejectReason::Declined;
-            session.begin_reject(reason)?;
-            session.flush_guarded().await?;
+            session.write_response(Control::Reject { reason }).await?;
             Ok(TransferState::Rejected(reason))
         }
-        Ok(Decision::Accept(items)) => {
+        Some(Decision::Accept(items)) => {
             let accepted = items
                 .iter()
                 .map(|(item, _)| Accepted {
@@ -609,7 +825,11 @@ async fn receive(
             session.receive_items(items).await?;
             Ok(TransferState::Completed)
         }
-        Err(_) => Err(Failure::DecisionDropped.into()),
+        None => {
+            let reason = RejectReason::Timeout;
+            session.defer_reject(reason)?;
+            Ok(TransferState::Rejected(reason))
+        }
     }
 }
 
@@ -652,3 +872,6 @@ mod tests;
 
 #[cfg(test)]
 mod cancel_local;
+
+#[cfg(test)]
+mod wait_tests;

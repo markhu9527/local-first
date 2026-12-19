@@ -1,7 +1,7 @@
 use super::super::frame::PendingFrame;
 use super::super::protocol::Control;
 use super::super::{CancelReason, Failure, TransferSide, TransferState};
-use super::timing::{IO_TIMEOUT, Timing, wait_until};
+use super::timing::{Phase, Timing, wait_until};
 use std::io;
 use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -38,7 +38,8 @@ impl SessionError {
 enum Purpose {
     Ordinary,
     Terminal,
-    Notice,
+    Notice { wait_for_peer: bool },
+    Ping,
 }
 
 enum Closing {
@@ -58,11 +59,16 @@ pub(super) struct FrameWriter<W> {
 }
 
 impl<W: AsyncWrite + Unpin> FrameWriter<W> {
+    #[cfg(test)]
     pub(super) fn new(tx: W) -> Self {
+        Self::at(tx, Instant::now())
+    }
+
+    pub(super) fn at(tx: W, established: Instant) -> Self {
         Self {
             tx,
             closing: Closing::Idle,
-            timing: Timing::new(Instant::now()),
+            timing: Timing::new(established),
         }
     }
 
@@ -77,11 +83,28 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
     }
 
     fn begin_frame(&mut self, frame: PendingFrame, purpose: Purpose) {
+        let since = self.writing_since().unwrap_or_else(Instant::now);
         self.closing = Closing::Writing {
             frame,
-            since: Instant::now(),
+            since,
             purpose,
         };
+    }
+
+    pub(super) fn begin_ping(&mut self) -> io::Result<()> {
+        debug_assert!(self.is_idle());
+        self.begin_frame(PendingFrame::control(&Control::Ping)?, Purpose::Ping);
+        Ok(())
+    }
+
+    pub(super) fn is_ping(&self) -> bool {
+        matches!(
+            self.closing,
+            Closing::Writing {
+                purpose: Purpose::Ping,
+                ..
+            }
+        )
     }
 
     pub(super) fn writing_since(&self) -> Option<Instant> {
@@ -115,7 +138,7 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
     }
 
     pub(super) async fn flush_with_timeout(&mut self) -> io::Result<()> {
-        let deadline = self.writing_since().expect("没有可写入的帧") + IO_TIMEOUT;
+        let (deadline, _) = self.timing.deadline(Phase::Offering, self.writing_since());
         tokio::select! {
             biased;
             () = wait_until(deadline) => {
@@ -126,11 +149,11 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
         }
     }
 
-    pub(super) async fn try_notice(&mut self, reason: CancelReason) {
+    pub(super) fn defer_notice(&mut self, frame: PendingFrame, wait_for_peer: bool) {
         match &self.closing {
             Closing::Abort
             | Closing::Writing {
-                purpose: Purpose::Notice,
+                purpose: Purpose::Notice { .. },
                 ..
             } => return,
             Closing::Writing { frame, .. } if frame.started() => {
@@ -139,8 +162,32 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
             }
             _ => {}
         }
+        self.begin_frame(frame, Purpose::Notice { wait_for_peer });
+    }
+
+    pub(super) fn waits_for_peer(&self) -> bool {
+        matches!(
+            self.closing,
+            Closing::Writing {
+                purpose: Purpose::Notice {
+                    wait_for_peer: true
+                },
+                ..
+            }
+        )
+    }
+
+    pub(super) async fn try_notice(&mut self, reason: CancelReason) {
         if let Ok(frame) = PendingFrame::control(&Control::Cancel { reason }) {
-            self.begin_frame(frame, Purpose::Notice);
+            self.defer_notice(frame, false);
+        }
+        if matches!(
+            self.closing,
+            Closing::Writing {
+                purpose: Purpose::Notice { .. },
+                ..
+            }
+        ) {
             // 只尝试立即可写的部分，使原始错误和资源释放无需等对端。
             tokio::select! {
                 biased;
@@ -150,12 +197,18 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
         }
     }
 
-    pub(super) async fn end(mut self, mut notice: Option<CancelReason>) {
+    pub(super) async fn end(self, notice: Option<CancelReason>) {
+        self.end_with(notice, std::future::ready(())).await;
+    }
+
+    pub(super) async fn end_with(
+        mut self,
+        mut notice: Option<CancelReason>,
+        after_shutdown: impl Future<Output = ()>,
+    ) {
         let start = Instant::now();
-        let limit = start + CLOSE_TIMEOUT;
-        let deadline = self
-            .writing_since()
-            .map_or(limit, |since| limit.min(since + IO_TIMEOUT));
+        let (io_at, _) = self.timing.deadline(Phase::Active, self.writing_since());
+        let deadline = (start + CLOSE_TIMEOUT).min(io_at);
         if deadline <= start {
             return;
         }
@@ -163,7 +216,7 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
             match &self.closing {
                 Closing::Abort => return Ok(()),
                 Closing::Writing {
-                    purpose: Purpose::Notice,
+                    purpose: Purpose::Notice { .. },
                     ..
                 } => {
                     self.flush_frame().await?;
@@ -180,10 +233,17 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
             }
             if let Some(reason) = notice {
                 let frame = PendingFrame::control(&Control::Cancel { reason })?;
-                self.begin_frame(frame, Purpose::Notice);
+                self.begin_frame(
+                    frame,
+                    Purpose::Notice {
+                        wait_for_peer: false,
+                    },
+                );
                 self.flush_frame().await?;
             }
-            self.tx.shutdown().await
+            self.tx.shutdown().await?;
+            after_shutdown.await;
+            Ok::<(), io::Error>(())
         })
         .await;
     }

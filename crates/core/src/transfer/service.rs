@@ -15,6 +15,7 @@ use tokio::io::AsyncRead;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 /// 数据源随请求移交给服务，等待确认期间不读取。
@@ -129,6 +130,8 @@ pub enum Failure {
     Io(io::Error),
     /// 调用方丢弃了尚未答复的入站请求。
     DecisionDropped,
+    /// 发送方等到 65 秒仍未收到接收方决定。
+    DecisionTimeout,
 }
 
 pub(super) type Emit = Arc<dyn Fn(TransferEvent) + Send + Sync>;
@@ -316,7 +319,10 @@ async fn run(
                     tokio::select! {
                         result = &mut accept => {
                             if let Ok(conn) = result {
-                                sessions.spawn(session::inbound(conn, emit.clone(), active.clone()));
+                                let established = Instant::now();
+                                sessions.spawn(session::inbound(
+                                    conn, emit.clone(), active.clone(), established,
+                                ));
                             }
                             accept.set(ep.accept());
                         }

@@ -1,3 +1,4 @@
+use super::admission::Inbound;
 use super::cancel::{Active, Lease, Stop};
 use super::candidates;
 use super::frame::{FrameKind, FrameReader, PendingFrame, WireError, data_parts};
@@ -804,7 +805,13 @@ async fn send_after_offer(
     Ok(TransferState::Completed)
 }
 
-pub(super) async fn inbound(conn: Connection, emit: Emit, active: Active, established: Instant) {
+pub(super) async fn inbound(
+    conn: Connection,
+    emit: Emit,
+    active: Active,
+    established: Instant,
+    slot: Inbound,
+) {
     let (peer_id, stream) = conn.into_parts();
     let (rx, tx) = split(stream);
     let mut session = DataSession::at(FrameReader::default(), rx, tx, established);
@@ -840,6 +847,7 @@ pub(super) async fn inbound(conn: Connection, emit: Emit, active: Active, establ
         report,
         async move |notice| {
             session.end(notice).await;
+            drop(slot);
         },
     )
     .await;

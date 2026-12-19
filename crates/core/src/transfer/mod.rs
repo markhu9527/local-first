@@ -3,15 +3,17 @@
 use crate::identity::DeviceIdentity;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::num::NonZeroU16;
+use std::sync::Arc;
 use std::time::Duration;
 use std::{fmt, io};
 use tls::Tls;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use tokio_rustls::TlsStream;
 
+mod admission;
 mod cancel;
 mod candidates;
 mod frame;
@@ -58,7 +60,7 @@ impl Default for ListenConfig {
 pub struct Endpoint {
     listener: TcpListener,
     port: NonZeroU16,
-    tls: Tls,
+    tls: Arc<Tls>,
 }
 
 impl Endpoint {
@@ -69,7 +71,7 @@ impl Endpoint {
         identity: &DeviceIdentity,
         config: ListenConfig,
     ) -> io::Result<Self> {
-        let tls = Tls::new(identity)?;
+        let tls = Arc::new(Tls::new(identity)?);
         let ListenConfig { interface, port } = config;
         let socket = match std::net::TcpListener::bind((interface, port)) {
             Err(err) if port != 0 && err.kind() == io::ErrorKind::AddrInUse => {
@@ -127,13 +129,20 @@ impl Endpoint {
         self.accept_tcp(tcp).await
     }
 
-    async fn accept_tcp(&self, tcp: TcpStream) -> Result<Connection, ConnectError> {
-        timeout(CONNECT_TIMEOUT, async {
-            tcp.set_nodelay(true).map_err(ConnectError::Io)?;
-            self.tls.accept(tcp).await
-        })
-        .await
-        .map_err(|_| ConnectError::Timeout)?
+    fn accept_tcp(
+        &self,
+        tcp: TcpStream,
+    ) -> impl Future<Output = Result<Connection, ConnectError>> + Send + 'static + use<> {
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let tls = self.tls.clone();
+        async move {
+            timeout_at(deadline, async {
+                tcp.set_nodelay(true).map_err(ConnectError::Io)?;
+                tls.accept(tcp).await
+            })
+            .await
+            .map_err(|_| ConnectError::Timeout)?
+        }
     }
 
     /// 释放监听。已交付的连接由各会话独立持有。

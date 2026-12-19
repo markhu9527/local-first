@@ -116,7 +116,7 @@ async fn tcp_pair(ep: &Endpoint) -> (TcpStream, TcpStream) {
     .unwrap()
 }
 
-async fn read_until_closed(mut peer: TcpStream) -> Vec<u8> {
+pub(super) async fn read_until_closed(mut peer: TcpStream) -> Vec<u8> {
     let mut wire = Vec::new();
     let eof = timeout(Duration::from_secs(2), peer.read_to_end(&mut wire))
         .await
@@ -159,12 +159,30 @@ async fn one_deadline_for_tcp_and_tls() {
 }
 
 #[tokio::test]
+async fn handshake_budget() {
+    let (_dir, identity) = identity();
+    let ep = Endpoint::start(&Handle::current(), &identity, loopback(0)).unwrap();
+    let (client, tcp) = tcp_pair(&ep).await;
+    time::pause();
+    let start = Instant::now();
+    let handshake = ep.accept_tcp(tcp);
+    time::advance(Duration::from_secs(6)).await;
+    let result = timeout(Duration::from_secs(5), handshake)
+        .await
+        .expect("握手应使用接入时开始的十秒预算");
+    assert!(matches!(result, Err(ConnectError::Timeout)));
+    assert!((10..11).contains(&start.elapsed().as_secs()));
+    time::resume();
+    assert!(read_until_closed(client).await.is_empty());
+}
+
+#[tokio::test]
 async fn silent_inbound_is_closed() {
     let (_dir_a, a) = identity();
     let (_dir_b, b) = identity();
     let ep = Endpoint::start(&Handle::current(), &b, loopback(0)).unwrap();
     let (client, tcp) = tcp_pair(&ep).await;
-    assert_timeout(ep.accept_tcp(tcp)).await;
+    assert_timeout(async { ep.accept_tcp(tcp).await }).await;
     read_until_closed(client).await;
 
     let a_ep = Endpoint::start(&Handle::current(), &a, loopback(0)).unwrap();

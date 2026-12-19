@@ -1,3 +1,4 @@
+use super::admission::Admission;
 use super::cancel::{Active, Lease};
 use super::frame::{PendingFrame, WireError};
 use super::protocol::{Accepted, CancelReason, Control};
@@ -178,6 +179,8 @@ pub struct TransferService {
     jobs: mpsc::Sender<Job>,
     active: Active,
     driver: JoinHandle<io::Result<()>>,
+    #[cfg(test)]
+    pub(super) limits: Admission,
 }
 
 impl TransferService {
@@ -191,12 +194,21 @@ impl TransferService {
         let ep = Arc::new(Endpoint::start(runtime, identity, config)?);
         let (jobs, receiver) = mpsc::channel(1);
         let active = Active::new();
+        let limits = Admission::new();
         Ok(Self {
             port: ep.port(),
             name: identity.display_name(),
             platform: identity.platform(),
             jobs,
-            driver: runtime.spawn(run(ep, receiver, Arc::new(on_event), active.clone())),
+            #[cfg(test)]
+            limits: limits.clone(),
+            driver: runtime.spawn(run(
+                ep,
+                receiver,
+                Arc::new(on_event),
+                active.clone(),
+                limits,
+            )),
             active,
         })
     }
@@ -303,28 +315,38 @@ async fn run(
     mut jobs: mpsc::Receiver<Job>,
     emit: Emit,
     active: Active,
+    limits: Admission,
 ) -> io::Result<()> {
     let mut sessions = JoinSet::new();
     let mut error = None;
     {
-        // accept 还包含 TLS 握手。只有退出可以放弃正在处理的握手。
-        let accept = ep.accept();
         let stopped = active.stopped();
-        tokio::pin!(accept, stopped);
+        tokio::pin!(stopped);
         loop {
             tokio::select! {
                 biased;
                 () = &mut stopped => break,
                 () = async {
                     tokio::select! {
-                        result = &mut accept => {
-                            if let Ok(conn) = result {
-                                let established = Instant::now();
-                                sessions.spawn(session::inbound(
-                                    conn, emit.clone(), active.clone(), established,
-                                ));
+                        result = ep.listener.accept() => {
+                            if let Ok((tcp, _)) = result
+                                && let Some(slot) = limits.try_connection()
+                            {
+                                let handshake = ep.accept_tcp(tcp);
+                                let active = active.clone();
+                                let emit = emit.clone();
+                                sessions.spawn(async move {
+                                    let conn = tokio::select! {
+                                        biased;
+                                        () = active.stopped() => return,
+                                        result = handshake => result,
+                                    };
+                                    if let Ok(conn) = conn {
+                                        let established = Instant::now();
+                                        session::inbound(conn, emit, active, established, slot).await;
+                                    }
+                                });
                             }
-                            accept.set(ep.accept());
                         }
                         job = jobs.recv() => {
                             if let Some(job) = job {

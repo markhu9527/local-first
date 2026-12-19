@@ -12,6 +12,7 @@ use tokio::runtime::Handle;
 use tokio::time::timeout;
 use tokio_rustls::TlsStream;
 
+mod frame;
 mod tls;
 
 #[cfg(test)]

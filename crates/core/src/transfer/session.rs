@@ -3,6 +3,7 @@ use super::cancel::{Active, Lease, Stop};
 use super::candidates;
 use super::frame::{FrameKind, FrameReader, PendingFrame, WireError, data_parts};
 use super::item::{ItemSink, ItemSource};
+use super::progress::Progress;
 use super::protocol::{Accepted, CancelReason, Control};
 use super::service::{Decision, Emit, Job, select_sources};
 use super::{
@@ -16,6 +17,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, split};
 use tokio::sync::{SemaphorePermit, oneshot};
 use tokio::time::Instant;
+use uuid::Uuid;
 
 mod ending;
 mod timing;
@@ -185,6 +187,7 @@ pub(super) struct DataSession<R, W> {
     queue: ReceiptQueue,
     next_data: Option<(u32, u64)>,
     buffered: Option<Vec<u8>>,
+    progress: Option<Progress>,
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
@@ -206,6 +209,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
             queue: ReceiptQueue::default(),
             next_data: None,
             buffered: None,
+            progress: None,
         }
     }
 
@@ -482,7 +486,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
                 .await?
                 .expect("取块操作只有一个结果");
             match next {
-                Ok(Some((frame, _))) => self.write_guarded(frame).await?,
+                Ok(Some((frame, n))) => {
+                    self.write_guarded(frame).await?;
+                    if let Some(progress) = &mut self.progress {
+                        progress.record(n);
+                    }
+                }
                 Ok(None) => break,
                 Err(e) => return Err(self.fail(Failure::Storage(e)).await),
             }
@@ -576,8 +585,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
             self.receive_body(ItemSink::new(item, size)).await?;
             self.send_receipt(index).await?;
         }
-        self.drive_receiver(ReceiveUntil::Receipts, None, pending())
-            .await?;
+        self.drive_receiver(
+            ReceiveUntil::Receipts,
+            None,
+            pending::<Result<(), Failure>>(),
+        )
+        .await?;
         self.check_partial().await?;
         self.tx.finish_started_ping_at_close();
         Ok(())
@@ -589,7 +602,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
                 self.drive_receiver(
                     ReceiveUntil::Data,
                     Some((sink.index(), sink.remaining())),
-                    pending(),
+                    pending::<Result<(), Failure>>(),
                 )
                 .await?;
             }
@@ -601,21 +614,25 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
             } else {
                 self.next_data
             };
-            self.drive_receiver(ReceiveUntil::Write, next, async {
-                sink.write_frame(&body).await.map(drop)
-            })
-            .await?;
+            let n = self
+                .drive_receiver(ReceiveUntil::Write, next, sink.write_frame(&body))
+                .await?
+                .expect("写入操作只有一个结果");
+            if let Some(progress) = &mut self.progress {
+                progress.record(n);
+            }
         }
         self.drive_receiver(ReceiveUntil::Publish, self.next_data, sink.finish())
-            .await
+            .await?;
+        Ok(())
     }
 
-    async fn drive_receiver(
+    async fn drive_receiver<T>(
         &mut self,
         until: ReceiveUntil,
         next: Option<(u32, u64)>,
-        work: impl Future<Output = Result<(), Failure>>,
-    ) -> Result<(), SessionError> {
+        work: impl Future<Output = Result<T, Failure>>,
+    ) -> Result<Option<T>, SessionError> {
         tokio::pin!(work);
         let mut kind = None;
         let mut priority = match until {
@@ -625,7 +642,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         };
         loop {
             if until == ReceiveUntil::Receipts && self.queue.is_empty() {
-                return Ok(());
+                return Ok(None);
             }
             self.queue.begin_next(&mut self.tx).map_err(Failure::Io)?;
             let writing_receipt = !self.tx.is_ping();
@@ -685,7 +702,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
                         self.received();
                         self.buffered = Some(body);
                         if until == ReceiveUntil::Data {
-                            return Ok(());
+                            return Ok(None);
                         }
                     }
                     priority = if guarded {
@@ -695,7 +712,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
                     };
                 }
                 Step::Read(Err(e)) => return Err(self.unexpected(Err(e)).await),
-                Step::Work(Ok(())) => return Ok(()),
+                Step::Work(Ok(result)) => return Ok(Some(result)),
                 Step::Work(Err(e)) => return Err(self.fail(e).await),
                 Step::Flushed(result) => {
                     result.map_err(Failure::Io)?;
@@ -767,7 +784,7 @@ pub(super) async fn outbound(ep: Arc<Endpoint>, job: Job, emit: Emit) {
             return Ok(Err(Failure::Io(e).into()));
         }
         lease
-            .race(send_after_offer(session, offer, sources, &report))
+            .race(send_after_offer(session, offer, sources, &report, &emit))
             .await
     }
     .await;
@@ -790,7 +807,9 @@ async fn send_after_offer(
     offer: Offer,
     sources: Sources,
     report: impl Fn(TransferState),
+    emit: &Emit,
 ) -> Outcome {
+    let transfer_id = offer.transfer_id;
     let since = session.tx.timing.tx;
     report(TransferState::Waiting);
     let items = match session.wait_remote(since).await? {
@@ -806,6 +825,11 @@ async fn send_after_offer(
         Err(e) => return Err(session.fail(e).await),
     };
     report(TransferState::Sending);
+    session.progress = Some(Progress::new(
+        transfer_id,
+        selected.iter().map(|(_, item)| item.size),
+        emit.clone(),
+    ));
     session.send_items(selected).await?;
     Ok(TransferState::Completed)
 }
@@ -852,7 +876,16 @@ async fn receive(
             let since = Instant::now();
             report(TransferState::Waiting);
             emit(TransferEvent::Incoming(request));
-            receive_after_offer(&mut session, since, decision, &report, deciding).await
+            receive_after_offer(
+                &mut session,
+                since,
+                decision,
+                &report,
+                deciding,
+                transfer_id,
+                emit,
+            )
+            .await
         })
         .await;
     finish(
@@ -915,6 +948,8 @@ async fn receive_after_offer(
     decision: oneshot::Receiver<Decision>,
     report: impl Fn(TransferState),
     deciding: SemaphorePermit<'_>,
+    transfer_id: Uuid,
+    emit: &Emit,
 ) -> Outcome {
     match session.wait_local(since, decision, deciding).await? {
         Some(Decision::Decline) => {
@@ -932,6 +967,11 @@ async fn receive_after_offer(
                 .collect();
             session.send_accept(accepted).await?;
             report(TransferState::Receiving);
+            session.progress = Some(Progress::new(
+                transfer_id,
+                items.iter().map(|(_, size)| *size),
+                emit.clone(),
+            ));
             session.receive_items(items).await?;
             Ok(TransferState::Completed)
         }
@@ -982,6 +1022,9 @@ mod tests;
 
 #[cfg(test)]
 mod cancel_local;
+
+#[cfg(test)]
+mod progress_tests;
 
 #[cfg(test)]
 mod wait_tests;

@@ -182,8 +182,8 @@ async fn decision_reuse() {
     within_limit(async {
         let (_dir_a, a) = identity();
         let (_dir_b, b) = identity();
-        let (tx, mut sending) = service(&a);
-        let (rx, mut receiving) = service(&b);
+        let (tx, mut sending) = state_service(&a);
+        let (rx, mut receiving) = state_service(&b);
         let (first, req) = service_offer(&tx, &rx, &b, &mut sending, &mut receiving, b"one").await;
         let mut waiting = Vec::new();
         for _ in 1..8 {
@@ -253,7 +253,7 @@ async fn abandoned() {
             let (_dir_a, a) = identity();
             let (_dir_b, b) = identity();
             let ep = endpoint(&a);
-            let (rx, mut receiving) = service(&b);
+            let (rx, mut receiving) = state_service(&b);
             let mut peer = connect(&ep, &b, &rx).await;
             let req = offer_text(&mut peer, &mut receiving, 0).await;
             let id = req.offer.transfer_id;
@@ -328,7 +328,7 @@ async fn abandoned() {
             assert_eq!(available(&rx.limits), (16, 8));
             assert_no_events(&mut receiving);
 
-            let (tx, mut sending) = service(&a);
+            let (tx, mut sending) = state_service(&a);
             let (next, req) =
                 service_offer(&tx, &rx, &b, &mut sending, &mut receiving, b"new").await;
             assert_ne!(next, id);

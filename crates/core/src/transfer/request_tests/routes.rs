@@ -137,7 +137,7 @@ async fn fallback_once() {
     let (_a, sender) = identity();
     let (_b, target) = identity();
     let (_c, other) = identity();
-    let (out, mut sending) = service(&sender);
+    let (out, mut sending) = state_service(&sender);
     let (correct, mut receiving) = service(&target);
     let (wrong, mut wrong_events) = service(&other);
     let (_bound, refused) = refused_port();
@@ -172,6 +172,10 @@ async fn fallback_once() {
                         if done {
                             break;
                         }
+                    }
+                    TransferEvent::Progress { transfer_id, .. } => {
+                        assert_eq!(transfer_id, id);
+                        assert!(matches!(rx.as_slice(), [Waiting, Receiving]));
                     }
                     TransferEvent::Incoming(req) => {
                         assert!(matches!(rx.as_slice(), [Waiting]));
@@ -218,7 +222,7 @@ async fn no_replay_after_connect() {
 
     let (_a, sender) = identity();
     let (_b, target) = identity();
-    let (out, mut events) = service(&sender);
+    let (out, mut events) = state_service(&sender);
     let correct = endpoint(&target);
     let (spare, last) = spare_listener();
     for reply in [DropAfterByte, Reject, NoReceipt, Receipt] {

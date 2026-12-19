@@ -18,6 +18,7 @@ mod cancel;
 mod candidates;
 mod frame;
 mod item;
+mod progress;
 mod protocol;
 mod service;
 mod session;
@@ -29,6 +30,8 @@ pub use service::{
     Failure, Incoming, OutgoingItem, TransferEvent, TransferService, TransferSide, TransferState,
 };
 
+#[cfg(test)]
+mod load_tests;
 #[cfg(test)]
 mod loopback_tests;
 #[cfg(test)]

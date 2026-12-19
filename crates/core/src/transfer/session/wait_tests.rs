@@ -45,7 +45,7 @@ async fn receive_offer(
     limits: &Admission,
 ) {
     let slot = limits.try_connection().unwrap();
-    let emit: Emit = Arc::new(move |event| events.send(event).unwrap());
+    let emit: Emit = Arc::new(state_notifier(events));
     receive(session, "peer".into(), &emit, Active::new(), slot).await;
 }
 
@@ -60,18 +60,19 @@ async fn send_offer(
     let Control::Offer(offer) = message else {
         unreachable!();
     };
+    let emit: Emit = Arc::new(state_notifier(events));
     let report = |state| {
-        events
-            .send(TransferEvent::State {
-                transfer_id: id,
-                state,
-            })
-            .unwrap()
+        emit(TransferEvent::State {
+            transfer_id: id,
+            state,
+        })
     };
     let mut lease = Active::new().register(id).unwrap();
     report(Connecting);
     let result = match session.write_offer(&mut lease, frame).await {
-        Ok(Ok(())) => Ok(send_after_offer(&mut session, offer, vec![item.source], &report).await),
+        Ok(Ok(())) => {
+            Ok(send_after_offer(&mut session, offer, vec![item.source], &report, &emit).await)
+        }
         Ok(Err(e)) => Ok(Err(Failure::Io(e).into())),
         Err(stop) => Err(stop),
     };

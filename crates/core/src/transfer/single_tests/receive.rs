@@ -29,7 +29,7 @@ async fn pending_offer(
 ) {
     let (_da, a) = identity();
     let (_db, b) = identity();
-    let (rx, mut events) = service(&b);
+    let (rx, mut events) = state_service(&b);
     let ep = endpoint(&a);
     let mut peer = connect(&ep, &b, &rx).await;
     let id = Uuid::new_v4();
@@ -68,8 +68,8 @@ async fn text_and_named_file() {
     within_limit(async {
         let (_da, a) = identity();
         let (_db, b) = identity();
-        let (tx, mut sending) = service(&a);
-        let (rx, mut receiving) = service(&b);
+        let (tx, mut sending) = state_service(&a);
+        let (rx, mut receiving) = state_service(&b);
         for (kind, input) in [
             (ItemKind::Text, "你好，Local First".as_bytes().to_vec()),
             (
@@ -323,8 +323,8 @@ async fn storage_failure_discards_prefix() {
     within_limit(async {
         let (_da, a) = identity();
         let (_db, b) = identity();
-        let (tx, mut sending) = service(&a);
-        let (rx, mut receiving) = service(&b);
+        let (tx, mut sending) = state_service(&a);
+        let (rx, mut receiving) = state_service(&b);
         for stage in [Stage::Write, Stage::Flush, Stage::Shutdown] {
             let written = if stage == Stage::Write { 2 } else { 3 };
             let (item, counts) = sink(7, Some(stage), VecDeque::new());

@@ -14,7 +14,7 @@ pub(super) async fn offered(
 ) {
     let (_da, a) = identity();
     let (_db, b) = identity();
-    let (tx, events) = service(&a);
+    let (tx, events) = state_service(&a);
     let ep = endpoint(&b);
     let id = tx
         .send(b.device_id(), addr(ep.port()), vec![item])

@@ -96,6 +96,13 @@ pub enum TransferEvent {
         transfer_id: Uuid,
         state: TransferState,
     },
+    /// 已刷新到连接或已写入落地端的累计净字节，总量只包含获准条目。
+    /// 进度限频，成功与否以终态为准。
+    Progress {
+        transfer_id: Uuid,
+        transferred_bytes: u128,
+        total_bytes: u128,
+    },
 }
 
 #[derive(Debug)]

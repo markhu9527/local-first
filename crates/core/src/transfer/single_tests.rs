@@ -22,6 +22,7 @@ mod connections;
 mod decisions;
 mod heartbeat;
 mod item;
+mod progress;
 mod receive;
 mod send;
 mod shutdown;

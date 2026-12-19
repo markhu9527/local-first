@@ -4,11 +4,12 @@ use super::{
     TransferService, TransferState,
 };
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::num::NonZeroU16;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -55,6 +56,37 @@ pub(super) fn service(identity: &DeviceIdentity) -> (TransferService, Events) {
         tx.send(event).unwrap();
     })
     .unwrap();
+    (service, rx)
+}
+
+// 只适配检查状态的旧夹具，意外的进度仍交给原断言。
+pub(super) fn state_notifier(
+    events: mpsc::UnboundedSender<TransferEvent>,
+) -> impl Fn(TransferEvent) + Send + Sync {
+    let active = Mutex::new(HashSet::new());
+    move |event| {
+        let mut active = active.lock().unwrap();
+        match &event {
+            TransferEvent::State {
+                transfer_id,
+                state: TransferState::Sending | TransferState::Receiving,
+            } => {
+                active.insert(*transfer_id);
+            }
+            TransferEvent::State { transfer_id, .. } => {
+                active.remove(transfer_id);
+            }
+            TransferEvent::Progress { transfer_id, .. } if active.contains(transfer_id) => return,
+            _ => {}
+        }
+        events.send(event).unwrap();
+    }
+}
+
+pub(super) fn state_service(identity: &DeviceIdentity) -> (TransferService, Events) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let service =
+        TransferService::start(&Handle::current(), identity, LOOPBACK, state_notifier(tx)).unwrap();
     (service, rx)
 }
 

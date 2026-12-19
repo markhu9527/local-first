@@ -20,8 +20,8 @@ async fn isolated_ids() {
     within_limit(async {
         let (_da, a) = identity();
         let (_db, b) = identity();
-        let (tx, mut sending) = service(&a);
-        let (rx, mut receiving) = service(&b);
+        let (tx, mut sending) = state_service(&a);
+        let (rx, mut receiving) = state_service(&b);
         let (item, counts) = tracked(ItemKind::Text);
         let first = tx
             .send(b.device_id(), addr(rx.port()), vec![item])
@@ -206,8 +206,8 @@ async fn cancel_in_flight() {
     within_limit(async {
         let (_da, a) = identity();
         let (_db, b) = identity();
-        let (tx, mut sending) = service(&a);
-        let (rx, mut receiving) = service(&b);
+        let (tx, mut sending) = state_service(&a);
+        let (rx, mut receiving) = state_service(&b);
 
         for (initiator, stage) in [
             (Sender, Stage::Write),

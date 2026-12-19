@@ -10,7 +10,7 @@ async fn offered(
 ) {
     let (_da, a) = identity();
     let (_db, b) = identity();
-    let (rx, events) = service(&b);
+    let (rx, events) = state_service(&b);
     let mut peer = connect(&endpoint(&a), &b, &rx).await;
     let id = Uuid::new_v4();
     let offer = json!({
@@ -25,8 +25,8 @@ async fn mixed_roundtrip() {
     within_limit(async {
         let (_da, a) = identity();
         let (_db, b) = identity();
-        let (tx, mut sending) = service(&a);
-        let (rx, mut receiving) = service(&b);
+        let (tx, mut sending) = state_service(&a);
+        let (rx, mut receiving) = state_service(&b);
         for indices in [&[4, 3, 2, 1, 0][..], &[4, 3, 2, 0], &[3], &[]] {
             let (items, reads) = sources(None);
             let id = tx

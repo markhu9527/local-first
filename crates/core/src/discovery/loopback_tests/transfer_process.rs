@@ -181,6 +181,10 @@ fn receiver_child() {
                         break;
                     }
                 }
+                TransferEvent::Progress { transfer_id, .. } => {
+                    assert_eq!(Some(transfer_id), id);
+                    assert!(matches!(states.as_slice(), [Waiting, Receiving]));
+                }
                 TransferEvent::Incoming(req) => {
                     incoming_count += 1;
                     assert!(matches!(states.as_slice(), [Waiting]));
@@ -248,14 +252,20 @@ fn discovered_roundtrip() {
         assert_eq!(id.get_version_num(), 4);
         let mut states = Vec::new();
         loop {
-            let TransferEvent::State { transfer_id, state } = events.recv().await.unwrap() else {
-                panic!("发送端不应收到入站请求");
-            };
-            assert_eq!(transfer_id, id);
-            let done = matches!(state, Completed | Rejected(_) | Failed(_));
-            states.push(state);
-            if done {
-                break;
+            match events.recv().await.unwrap() {
+                TransferEvent::State { transfer_id, state } => {
+                    assert_eq!(transfer_id, id);
+                    let done = matches!(state, Completed | Rejected(_) | Failed(_));
+                    states.push(state);
+                    if done {
+                        break;
+                    }
+                }
+                TransferEvent::Progress { transfer_id, .. } => {
+                    assert_eq!(transfer_id, id);
+                    assert!(matches!(states.as_slice(), [Connecting, Waiting, Sending]));
+                }
+                TransferEvent::Incoming(_) => panic!("发送端不应收到入站请求"),
             }
         }
         assert!(matches!(

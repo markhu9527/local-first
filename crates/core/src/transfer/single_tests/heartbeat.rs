@@ -482,8 +482,8 @@ async fn receiver_gone() {
     for cancel_locally in [false, true] {
         let (_da, a) = identity();
         let (_db, b) = identity();
-        let (tx, mut sending) = service(&a);
-        let (rx, mut receiving) = service(&b);
+        let (tx, mut sending) = state_service(&a);
+        let (rx, mut receiving) = state_service(&b);
         let (mut feed, item, _) = stream_source(65_539, 65_536);
         let (id, discarded, prefix) = timeout(s(5), async {
             feed.write_all(&vec![42; 65_536]).await.unwrap();

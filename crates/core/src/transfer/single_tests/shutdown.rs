@@ -11,8 +11,8 @@ async fn shutdown_active() {
     within_limit(async {
         let (_da, a) = identity();
         let (_db, b) = identity();
-        let (svc, mut local) = service(&a);
-        let (peer, mut remote) = service(&b);
+        let (svc, mut local) = state_service(&a);
+        let (peer, mut remote) = state_service(&b);
         let (item, source) = tracked(ItemKind::Text);
         let outgoing = svc
             .send(b.device_id(), addr(peer.port()), vec![item])

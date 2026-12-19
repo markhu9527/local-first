@@ -12,6 +12,7 @@ struct Trace {
     states: Vec<TransferState>,
     request: Option<Incoming>,
     incoming_count: usize,
+    progress_count: usize,
 }
 
 fn is_terminal(state: &TransferState) -> bool {
@@ -38,6 +39,16 @@ impl<'a> Traces<'a> {
         match event {
             TransferEvent::State { transfer_id, state } => {
                 self.by_id.get_mut(&transfer_id).unwrap().states.push(state);
+            }
+            TransferEvent::Progress {
+                transfer_id,
+                transferred_bytes,
+                total_bytes,
+            } => {
+                let trace = self.by_id.get_mut(&transfer_id).unwrap();
+                assert!(matches!(trace.states.last(), Some(Sending | Receiving)));
+                assert_eq!((transferred_bytes, total_bytes), (3, 3));
+                trace.progress_count += 1;
             }
             TransferEvent::Incoming(req) => {
                 let trace = self.by_id.get_mut(&req.offer.transfer_id).unwrap();
@@ -173,6 +184,8 @@ async fn three_way() {
             ));
             assert_eq!(sender.by_id[&id].incoming_count, 0);
             assert_eq!(receiver.by_id[&id].incoming_count, 1);
+            assert_eq!(sender.by_id[&id].progress_count, 1);
+            assert_eq!(receiver.by_id[&id].progress_count, 1);
             for trace in [sender.states(id), receiver.states(id)] {
                 let terminal_count = trace.iter().filter(|state| is_terminal(state)).count();
                 assert_eq!(terminal_count, 1);
@@ -261,6 +274,11 @@ pub(super) async fn finish_text(
     assert_eq!(read_json(peer).await, receipt(index));
     assert_closed(peer).await;
     assert_eq!(writes.lock().unwrap().published, input);
+    assert!(matches!(
+        events.recv().await,
+        Some(TransferEvent::Progress { transfer_id, transferred_bytes: 3, total_bytes: 3 })
+            if transfer_id == id
+    ));
     assert!(matches!(state(events, id).await, Completed));
 }
 

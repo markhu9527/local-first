@@ -235,8 +235,10 @@ fn discovered_roundtrip() {
         ErrorKind::AddrInUse
     );
     let (child, output) = spawn_receiver(udp, &receiver_dir);
+    let child_pid = child.0.id();
     let (target, addrs) = discover_peer(&identity, &transfer, &discovery, &observer);
-    assert_ne!(addrs[0].port(), 45679);
+    let remote = addrs[0];
+    assert_ne!(remote.port(), 45679);
     let id = run_transfer(&rt, async {
         let item = OutgoingItem {
             kind: ItemKind::File {
@@ -280,6 +282,12 @@ fn discovered_roundtrip() {
     let markers = output.join().unwrap();
     assert!(status.success());
     assert_eq!(markers, [format!("T08_OK {id} 65539")]);
+    println!(
+        "\n{}\nT13 T08 parent={} child={child_pid} udp={udp} sender_tcp={} receiver={remote}",
+        markers[0],
+        std::process::id(),
+        transfer.port()
+    );
     discovery.stop();
     drop(transfer);
 }

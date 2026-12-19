@@ -1,6 +1,9 @@
 use super::frame::PendingFrame;
 use super::protocol::Control;
-use super::{ConnectError, Endpoint, Item, ItemKind, ListenConfig, Offer, RejectReason, session};
+use super::{
+    ConnectError, Endpoint, IncomingItem, Item, ItemKind, ListenConfig, Offer, RejectReason,
+    session,
+};
 use crate::identity::{DeviceIdentity, Platform};
 use std::io;
 use std::net::SocketAddrV4;
@@ -20,7 +23,6 @@ pub struct OutgoingItem {
 }
 
 /// 一次性答复句柄，只能回应本次握手对应的请求。
-#[derive(Debug)]
 pub struct Incoming {
     /// 由 TLS 对端公钥派生的完整设备 ID。
     pub peer_id: String,
@@ -28,15 +30,36 @@ pub struct Incoming {
     pub(super) reply: oneshot::Sender<Decision>,
 }
 
+impl std::fmt::Debug for Incoming {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Incoming")
+            .field("peer_id", &self.peer_id)
+            .field("offer", &self.offer)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Incoming {
+    /// 接受单条目请求，落地端的序号须与清单一致。
+    /// 返回值仅表示决定是否递交，实际结果由终态事件报告。
+    /// 参数不匹配会释放落地端，并按未答复处理。
+    pub fn accept(self, items: Vec<IncomingItem>) -> bool {
+        if !matches!((self.offer.items.as_slice(), items.as_slice()),
+            ([entry], [item]) if entry.index == item.index)
+        {
+            return false;
+        }
+        self.reply.send(Decision::Accept(items)).is_ok()
+    }
+
     /// 返回决定是否已递交给会话。实际结果由终态事件报告。
     pub fn reject(self) -> bool {
         self.reply.send(Decision::Decline).is_ok()
     }
 }
 
-#[derive(Debug)]
 pub(super) enum Decision {
+    Accept(Vec<IncomingItem>),
     Decline,
 }
 
@@ -56,6 +79,7 @@ pub enum TransferState {
     Connecting,
     Waiting,
     Sending,
+    Receiving,
     Completed,
     Rejected(RejectReason),
     Failed(Failure),

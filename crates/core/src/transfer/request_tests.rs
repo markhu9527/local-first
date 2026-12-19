@@ -142,7 +142,7 @@ pub(super) async fn connect(
     ep: &Endpoint,
     peer: &DeviceIdentity,
     service: &TransferService,
-) -> impl AsyncRead + AsyncWrite + Unpin {
+) -> impl AsyncRead + AsyncWrite + Unpin + use<> {
     ep.connect(peer.device_id(), addr(service.port()))
         .await
         .unwrap()

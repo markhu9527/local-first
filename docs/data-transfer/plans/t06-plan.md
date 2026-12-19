@@ -123,7 +123,7 @@
 - Produces　`service.rs` 增加 `Incoming` 的 `pub fn accept(self, items: Vec<IncomingItem>) -> bool`、`Decision::Accept(Vec<IncomingItem>)`、`TransferState::Receiving`。与 `reject` 一样，布尔值只表示决定是否递交，最终结果看事件。
 - Produces　`session.rs` 扩展 `DataSession` 的 `async fn send_accept(&mut self, items: Vec<Accepted>) -> Result<(), Failure>`、`async fn receive_body(&mut self, sink: ItemSink) -> Result<(), Failure>`、`async fn send_receipt(&mut self, index: u32) -> Result<(), Failure>`。
 
-- [ ] **Step 1　在 `single_tests/receive.rs` 注册下列测试。** 协议错误和存储错误均检查终结帧后 EOF、无回执、无成功事件。
+- [x] **Step 1　在 `single_tests/receive.rs` 注册下列测试。** 协议错误和存储错误均检查终结帧后 EOF、无回执、无成功事件。
 
 | 测试 | 断言 |
 | --- | --- |
@@ -134,12 +134,12 @@
 | `receipt_follows_finish` | 手写发送方断言 `assert_eq!(accept, json!({"type":"accept","items":[{"index":i,"offset":0}]}))`。依次卡住最后一次写、刷新、关闭。每处 `assert!(!ack_ready)`、`assert!(matches!(last, Receiving))`。放行后 `assert_eq!(published, input)`、`assert_eq!(acks, [json!({"type":"itemReceived","index":i})])`。对端保持连接至收到回执。 |
 | `storage_failure_discards_prefix` | 分别在已短写一部分、刷新、关闭时注入错误。手写对端 `assert_eq!(reply, json!({"type":"cancel","reason":"storage"}))`。双服务复测 `assert!(matches!(rx_last, Failed(Failure::Storage(_))))`、`assert!(matches!(tx_last, Failed(Failure::PeerStorage)))`、`assert_eq!(discarded, 1)`、`assert!(published.is_empty())`。 |
 
-- [ ] **Step 2　验证红灯。** Run `cargo test --locked -p local-first-core --lib transfer::single_tests::receive::`。Expected 为缺少 `Incoming::accept`、`Receiving`，或未写完就观察到回执。
-- [ ] **Step 3　在 `service.rs` 实现决定入口。** T06 仅递交与单条 `offer` 唯一序号匹配的一个落地端，`offset` 由 Core 固定填 `0`。本地参数不符返回 `false` 并释放落地端，未递交沿用 T05 的决定丢弃路径。保留 `Decline` 和原有拒绝测试，不缩窄 `Offer::validate`。
-- [ ] **Step 4　守住确认边界。** `service.rs` 等决定时优先轮询入站，将同一 `FrameReader` 交给 `DataSession`。`send_accept` 写前和刷新结束时如有半帧，按等待确认阶段读完并分类。写确认期间同样优先检查入站。提前数据走协议错误，对端取消按原因结束。成功后立即报 `Receiving`。
-- [ ] **Step 5　实现 `receive_body` 和 `send_receipt`。** 每次只读一帧，数据交 `ItemSink::write_frame`，写完才读下一帧。余量归零后，用 `select!` 优先读入站，另一分支推进同一个 `finish`，无需等待 EOF。额外数据按协议错误终止，控制帧只允许取消。`finish` 成功后如有半帧，先读完并分类。仅正常完成时发送一次回执。刷新成功立即报 `Completed` 并 `close`。异常时放弃未完成的落地端，复用 Task 3 的错误出口。
-- [ ] **Step 6　验证绿灯。** Run `cargo test --locked -p local-first-core --lib transfer::single_tests::receive::`。Expected 为六例 `ok`，`0 failed`。
-- [ ] **Step 7　提交点 `确认并完成单条目接收后回执`。** 执行下列回归。Expected 为各命令退出码 0，T04 握手、T05 拒绝和 T06 收发测试均实际运行、`0 failed`，格式与空白检查无输出，Clippy 无新增警告。对比起始状态，核对本次新增与修改文件。
+- [x] **Step 2　验证红灯。** Run `cargo test --locked -p local-first-core --lib transfer::single_tests::receive::`。Expected 为缺少 `Incoming::accept`、`Receiving`，或未写完就观察到回执。
+- [x] **Step 3　在 `service.rs` 实现决定入口。** T06 仅递交与单条 `offer` 唯一序号匹配的一个落地端，`offset` 由 Core 固定填 `0`。本地参数不符返回 `false` 并释放落地端，未递交沿用 T05 的决定丢弃路径。保留 `Decline` 和原有拒绝测试，不缩窄 `Offer::validate`。
+- [x] **Step 4　守住确认边界。** `service.rs` 等决定时优先轮询入站，将同一 `FrameReader` 交给 `DataSession`。`send_accept` 写前和刷新结束时如有半帧，按等待确认阶段读完并分类。写确认期间同样优先检查入站。提前数据走协议错误，对端取消按原因结束。成功后立即报 `Receiving`。
+- [x] **Step 5　实现 `receive_body` 和 `send_receipt`。** 每次只读一帧，数据交 `ItemSink::write_frame`，写完才读下一帧。余量归零后，用 `select!` 优先读入站，另一分支推进同一个 `finish`，无需等待 EOF。额外数据按协议错误终止，控制帧只允许取消。`finish` 成功后如有半帧，先读完并分类。仅正常完成时发送一次回执。刷新成功立即报 `Completed` 并 `close`。异常时放弃未完成的落地端，复用 Task 3 的错误出口。
+- [x] **Step 6　验证绿灯。** Run `cargo test --locked -p local-first-core --lib transfer::single_tests::receive::`。Expected 为六例 `ok`，`0 failed`。
+- [x] **Step 7　提交点 `确认并完成单条目接收后回执`。** 执行下列回归。Expected 为各命令退出码 0，T04 握手、T05 拒绝和 T06 收发测试均实际运行、`0 failed`，格式与空白检查无输出，Clippy 无新增警告。对比起始状态，核对本次新增与修改文件。
 
 ```powershell
 cargo test --locked -p local-first-core --lib transfer::

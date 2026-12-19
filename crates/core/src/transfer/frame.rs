@@ -13,38 +13,74 @@ pub(super) enum WireError {
     Io(io::Error),
 }
 
+pub(super) enum FrameKind {
+    Control,
+    Data { payload_len: usize },
+}
+
 /// 进度随连接保存。每次只等一次 read，取消等待不会丢失已读字节。
 #[derive(Default)]
 pub(super) struct FrameReader {
     header: [u8; HEADER_LEN],
     body: Vec<u8>,
+    // 包括长度字段在内，整帧共用同一个游标。
     offset: usize,
 }
 
 impl FrameReader {
     pub(super) fn has_partial(&self) -> bool {
-        self.offset != 0 || !self.body.is_empty()
+        self.offset != 0
+    }
+
+    /// 一旦有入站字节就阻止落地端发布，即使暂时还无法判断消息类型。
+    pub(super) async fn wait_start(
+        &mut self,
+        r: &mut (impl AsyncRead + Unpin),
+    ) -> Result<(), WireError> {
+        if !self.has_partial() {
+            self.offset = read_part(r, &mut self.header[..1], false).await?;
+        }
+        Ok(())
+    }
+
+    async fn read_len(&mut self, r: &mut (impl AsyncRead + Unpin)) -> Result<usize, WireError> {
+        while self.offset < HEADER_LEN {
+            self.offset += read_part(r, &mut self.header[self.offset..], self.offset != 0).await?;
+        }
+        let len = u32::from_be_bytes(self.header) as usize;
+        if !(1..=MAX_BODY).contains(&len) {
+            return Err(WireError::Protocol);
+        }
+        Ok(len)
+    }
+
+    /// 写落地端挂起时只探测长度和类型，不预读下一块数据。
+    pub(super) async fn read_kind(
+        &mut self,
+        r: &mut (impl AsyncRead + Unpin),
+    ) -> Result<FrameKind, WireError> {
+        let len = self.read_len(r).await?;
+        if self.offset == HEADER_LEN {
+            self.body.resize(1, 0);
+            self.offset += read_part(r, &mut self.body, true).await?;
+        }
+        match self.body[0] {
+            0 => Ok(FrameKind::Control),
+            1 if len > DATA_PREFIX => Ok(FrameKind::Data {
+                payload_len: len - DATA_PREFIX,
+            }),
+            _ => Err(WireError::Protocol),
+        }
     }
 
     pub(super) async fn read(
         &mut self,
         r: &mut (impl AsyncRead + Unpin),
     ) -> Result<Vec<u8>, WireError> {
-        if self.body.is_empty() {
-            while self.offset < HEADER_LEN {
-                self.offset +=
-                    read_part(r, &mut self.header[self.offset..], self.offset != 0).await?;
-            }
-            let len = u32::from_be_bytes(self.header) as usize;
-            if !(1..=MAX_BODY).contains(&len) {
-                return Err(WireError::Protocol);
-            }
-            self.body.resize(len, 0);
-            self.offset = 0;
-        }
-
-        while self.offset < self.body.len() {
-            self.offset += read_part(r, &mut self.body[self.offset..], true).await?;
+        let len = self.read_len(r).await?;
+        self.body.resize(len, 0);
+        while self.offset < HEADER_LEN + len {
+            self.offset += read_part(r, &mut self.body[self.offset - HEADER_LEN..], true).await?;
             if !matches!(self.body[0], 0 | 1) {
                 return Err(WireError::Protocol);
             }

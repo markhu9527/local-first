@@ -1,5 +1,5 @@
-use super::frame::{FrameReader, PendingFrame, WireError};
-use super::item::ItemSource;
+use super::frame::{FrameKind, FrameReader, PendingFrame, WireError, data_parts};
+use super::item::{ItemSink, ItemSource};
 use super::protocol::{Accepted, CancelReason, Control};
 use super::service::{Decision, Emit, Job};
 use super::{
@@ -165,6 +165,79 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
             other => Err(self.unexpected(other).await),
         }
     }
+
+    /// 确认前和落地端发布前，即使只到了一个字节也要先按原阶段处理整帧。
+    async fn guard_boundary(
+        &mut self,
+        operation: impl Future<Output = Result<(), Failure>>,
+    ) -> Result<(), Failure> {
+        tokio::select! {
+            biased;
+            started = self.frames.wait_start(&mut self.rx) => {
+                if let Err(e) = started {
+                    return Err(self.unexpected(Err(e)).await);
+                }
+                self.check_partial().await
+            }
+            result = operation => match result {
+                Ok(()) => Ok(()),
+                Err(e) => Err(self.fail(e).await),
+            }
+        }
+    }
+
+    async fn write_response(&mut self, message: Control) -> Result<(), Failure> {
+        let frame = PendingFrame::control(&message).map_err(Failure::Io)?;
+        self.guard_boundary(std::future::ready(Ok(()))).await?;
+        self.write_guarded(frame).await?;
+        self.check_partial().await
+    }
+
+    pub(super) async fn send_accept(&mut self, items: Vec<Accepted>) -> Result<(), Failure> {
+        self.write_response(Control::Accept { items }).await
+    }
+
+    pub(super) async fn receive_body(&mut self, mut sink: ItemSink) -> Result<(), Failure> {
+        while sink.remaining() != 0 {
+            let body = match self.frames.read(&mut self.rx).await {
+                Ok(body) if body[0] == 1 => body,
+                Ok(body) => return Err(self.unexpected(Control::decode(&body)).await),
+                Err(e) => return Err(self.unexpected(Err(e)).await),
+            };
+            // 正常路径先写完当前块。短写挂起时，仍能处理断开和取消，
+            // 若帧头已足以确定越界，不必等待挂起的写入或读取违规载荷。
+            let remaining = sink.remaining();
+            let write = sink.write_frame(&body);
+            tokio::pin!(write);
+            let result = tokio::select! {
+                biased;
+                result = &mut write => result,
+                kind = self.frames.read_kind(&mut self.rx) => match kind {
+                    Ok(FrameKind::Data { payload_len }) => {
+                        if data_parts(&body).is_ok_and(|(_, current)| (current.len() + payload_len) as u64 <= remaining) {
+                            write.await
+                        } else {
+                            Err(Failure::Protocol)
+                        }
+                    }
+                    Ok(FrameKind::Control) => {
+                        let message = read_control(&mut self.frames, &mut self.rx).await;
+                        return Err(self.unexpected(message).await);
+                    }
+                    Err(e) => return Err(self.unexpected(Err(e)).await),
+                }
+            };
+            if let Err(e) = result {
+                return Err(self.fail(e).await);
+            }
+        }
+
+        self.guard_boundary(sink.finish()).await
+    }
+
+    pub(super) async fn send_receipt(&mut self, index: u32) -> Result<(), Failure> {
+        self.write_response(Control::ItemReceived { index }).await
+    }
 }
 
 pub(super) async fn outbound(ep: Arc<Endpoint>, job: Job, emit: Emit) {
@@ -261,6 +334,7 @@ async fn receive(
         }
     };
 
+    let offer = Arc::new(offer);
     let transfer_id = offer.transfer_id;
     let (reply, decision) = oneshot::channel();
     emit(TransferEvent::State {
@@ -269,23 +343,52 @@ async fn receive(
     });
     emit(TransferEvent::Incoming(Incoming {
         peer_id,
-        offer: Arc::new(offer),
+        offer: offer.clone(),
         reply,
     }));
 
-    let end = tokio::select! {
+    let decision = tokio::select! {
         biased;
-        message = read_control(&mut session.frames, &mut session.rx) => TransferState::Failed(session.unexpected(message).await),
-        result = decision => match result {
-            Ok(Decision::Decline) => {
-                let reason = RejectReason::Declined;
-                match write_control(&mut session.tx, Control::Reject { reason }).await {
-                    Ok(()) => TransferState::Rejected(reason),
-                    Err(e) => TransferState::Failed(Failure::Io(e)),
-                }
-            }
-            Err(_) => TransferState::Failed(Failure::DecisionDropped),
+        message = read_control(&mut session.frames, &mut session.rx) => {
+            return Some((transfer_id, TransferState::Failed(session.unexpected(message).await)));
         }
+        result = decision => result,
+    };
+    let end = match decision {
+        Ok(Decision::Decline) => {
+            let reason = RejectReason::Declined;
+            match write_control(&mut session.tx, Control::Reject { reason }).await {
+                Ok(()) => TransferState::Rejected(reason),
+                Err(e) => TransferState::Failed(Failure::Io(e)),
+            }
+        }
+        Ok(Decision::Accept(mut items)) => {
+            let result = async {
+                let item = items.pop().ok_or(Failure::DecisionDropped)?;
+                let [entry] = offer.items.as_slice() else {
+                    return Err(Failure::DecisionDropped);
+                };
+                let index = entry.index;
+                if item.index != index {
+                    return Err(Failure::DecisionDropped);
+                }
+                session
+                    .send_accept(vec![Accepted { index, offset: 0 }])
+                    .await?;
+                emit(TransferEvent::State {
+                    transfer_id,
+                    state: TransferState::Receiving,
+                });
+                session
+                    .receive_body(ItemSink::new(item, entry.size))
+                    .await?;
+                session.send_receipt(index).await?;
+                Ok(TransferState::Completed)
+            }
+            .await;
+            result.unwrap_or_else(TransferState::Failed)
+        }
+        Err(_) => TransferState::Failed(Failure::DecisionDropped),
     };
     Some((transfer_id, end))
 }

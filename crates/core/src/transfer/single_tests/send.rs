@@ -152,6 +152,38 @@ async fn receipt_must_match_and_follow_data() {
 }
 
 #[tokio::test]
+async fn partial_receipt_during_last_short_write() {
+    within_limit(async {
+        let (sock, mut peer) = duplex(16);
+        let (rx, tx) = split(sock);
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let mut session =
+            DataSession::new(FrameReader::default(), ReadProbe(rx, consumed.clone()), tx);
+        let (item, _) = source(io::repeat(42), 32, None);
+        let ack = packet(&receipt(7));
+        let result = {
+            let transfer = async {
+                session.send_body(ItemSource::new(7, item)).await?;
+                session.expect_receipt(7).await
+            };
+            tokio::pin!(transfer);
+            assert_pending(&mut transfer).await;
+            write_bytes(&mut peer, &ack[..8]).await;
+            assert_pending(&mut transfer).await;
+            assert_eq!(consumed.load(Ordering::SeqCst), 8);
+            let (result, ()) = tokio::join!(transfer, async {
+                assert_eq!(read_data(&mut peer, 7, 32).await, vec![42; 32]);
+                write_bytes(&mut peer, &ack[8..]).await;
+            });
+            result
+        };
+        assert!(matches!(result, Err(Failure::Protocol)));
+        tokio::join!(session.close(), assert_cancel(&mut peer, "protocol"));
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn backpressure_and_reverse_cancel() {
     within_limit(async {
         let (sock, mut peer) = duplex(256);

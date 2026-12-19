@@ -462,7 +462,6 @@ button:focus-visible {
   font-size: 11px;
 }
 .device-icon {
-  position: relative;
   display: block;
   flex: 0 0 auto;
   width: 20px;
@@ -471,22 +470,6 @@ button:focus-visible {
 }
 .pin-marker .device-icon {
   color: inherit;
-}
-.device-icon::before {
-  position: absolute;
-  inset: 1px 1px 5px;
-  border: 1.5px solid currentColor;
-  border-radius: 2px;
-  content: "";
-}
-.device-icon::after {
-  position: absolute;
-  inset: auto 5px 1px;
-  height: 5px;
-  border-radius: 1px;
-  background: linear-gradient(currentColor, currentColor) center top / 1.5px 4px no-repeat;
-  border-bottom: 1.5px solid currentColor;
-  content: "";
 }
 .radar-pages {
   grid-row: 2;

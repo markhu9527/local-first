@@ -107,7 +107,7 @@
 - 消费 Task 1 快照。`discovery.ts` 导出 `type Platform = "windows" | "macos" | "linux" | "android" | "ios" | "unknown"`、`type DeviceInfo = { deviceId: string; displayName: string; platform: Platform }`，给 `DiscoverySnapshot` 增加 `localPlatform: Platform`。保留 `discovery_snapshot`、`discovery_retry`、`discovery-changed` 及旧序号过滤。
 - `device-list.tsx` 的 `updateView(current: DeviceView, snapshot: DiscoverySnapshot): DeviceView` 沿用 `selectedId?: string` 保存完整 ID。`DeviceIcon`、`PinMarker` 均接收 `{ platform: Platform }` 并返回 `React.JSX.Element`。
 
-- [ ] **Step 1** 迁移脚本的 v2 断言。`recordAnnouncements` 校验来源、512 字节、版本 2、双 ID，保留原始 `wire`。在夹具验证阶段对每个桌面实包断言 `assert.equal(Object.hasOwn(JSON.parse(wire), "transferPort"), false)`。UUID 继续跟踪进程和心跳，`peerLastSeen(peer, deviceId)` 改传完整设备 ID。`send`、重试补包和下线消息均用 v2。以 `rowOf({deviceId, displayName, platform})` 提取三字段作为预期行，显式快照补 `localPlatform`。实际 IPC 负载完整比较。
+- [x] **Step 1** 迁移脚本的 v2 断言。`recordAnnouncements` 校验来源、512 字节、版本 2、双 ID，保留原始 `wire`。在夹具验证阶段对每个桌面实包断言 `assert.equal(Object.hasOwn(JSON.parse(wire), "transferPort"), false)`。UUID 继续跟踪进程和心跳，`peerLastSeen(peer, deviceId)` 改传完整设备 ID。`send`、重试补包和下线消息均用 v2。以 `rowOf({deviceId, displayName, platform})` 提取三字段作为预期行，显式快照补 `localPlatform`。实际 IPC 负载完整比较。
 
   ```js
   // assertDiscoverySync 在 B 启动前检查本机图标
@@ -119,14 +119,14 @@
   assert.equal(new Set(ids).size, 4); // 进程 UUID
   ```
 
-- [ ] **Step 2** 默认同步通过后另跑 `withDiscoveryFixture(peerExe, assertSameIdentityFiltered, { sameIdentity: true })`。仅该轮把 B 的 `LOCAL_FIRST_IDENTITY_DIR` 和密钥路径检查指向 A 的临时目录，沿用 T01 清理。向 B 发 `GO` 并等待 `RUNNING`，用 `until` 等两个 UUID 各发两包。`assert.equal(a.deviceId, b.deviceId)`、`assert.notEqual(a.instanceId, b.instanceId)`，A 页面计数 0，两端 `assert.deepEqual(snapshot.peers, [])`。用 sender 发独立 C 的公告，等待双方均 `assert.deepEqual(snapshot.peers, [rowOf(c)])`。
+- [x] **Step 2** 默认同步通过后另跑 `withDiscoveryFixture(peerExe, assertSameIdentityFiltered, { sameIdentity: true })`。仅该轮把 B 的 `LOCAL_FIRST_IDENTITY_DIR` 和密钥路径检查指向 A 的临时目录，沿用 T01 清理。向 B 发 `GO` 并等待 `RUNNING`，用 `until` 等两个 UUID 各发两包。`assert.equal(a.deviceId, b.deviceId)`、`assert.notEqual(a.instanceId, b.instanceId)`，A 页面计数 0，两端 `assert.deepEqual(snapshot.peers, [])`。用 sender 发独立 C 的公告，等待双方均 `assert.deepEqual(snapshot.peers, [rowOf(c)])`。
 
-- [ ] **Step 3** 在脚本中增加页面断言。`inspectUi` 与 `uiRows` 同步检查两处按钮的名称、平台显示名加“，在线”和 SVG 的 `data-platform`。期望值独立使用 Task 1 平台表。
+- [x] **Step 3** 在脚本中增加页面断言。`inspectUi` 与 `uiRows` 同步检查两处按钮的名称、平台显示名加“，在线”和 SVG 的 `data-platform`。期望值独立使用 Task 1 平台表。
 
   - `assertFullSnapshotsForVisibleChanges` 经 UDP 加入 P 并选中，记录快照 `prior` 和探针 `before`。发同 ID 新 UUID 的 P，再重放旧下线两次。随后用新 UUID 把平台改成 `"future-os"`，等页面更新。`assert.equal(after.appCallbacks.length - before.appCallbacks.length, 1)`、`assert.equal(snapshot.sequence, prior.sequence + 1)`、`assert.equal(snapshot.peers[1].platform, "unknown")`。仍只有 B、P，P 两处均 `aria-pressed="true"`，名称保留，图标和描述回退。匹配新 P 的下线才移除。
   - `assertDeviceControls` 生成 10 行，ID 用 `"A".repeat(50) + "ABCDEFGHIJ"[i] + "A"`，前两行同名，前六行覆盖平台表。两处前六个图标均可见且路径非空，`assert.equal(new Set(paths).size, 6)`。初选 `await checkSelection(0)`，点击同名第二台后 `await checkSelection(1)`。点末行后 `await checkSelection(9, 1)`，移除前两行后 `await checkSelection(7)`，在页面内核对末行按钮与图钉仍是原 DOM 节点。保留取消、翻页、折叠、主题和 `assert.deepEqual(after.requests, before.requests)`。
 
-- [ ] **Step 4** 在 Windows 为本轮构建夹具。缺依赖先执行 `pnpm install --frozen-lockfile`。确认 1420 空闲，专用终端运行 `pnpm dev`，另一个终端执行以下命令。
+- [x] **Step 4** 在 Windows 为本轮构建夹具。缺依赖先执行 `pnpm install --frozen-lockfile`。确认 1420 空闲，专用终端运行 `pnpm dev`，另一个终端执行以下命令。
 
   ```powershell
   $scriptPath = 'apps/desktop/tests/discovery-sync.mjs'
@@ -142,16 +142,16 @@
 
   **Expected** 构建与语法检查通过。旧页面中央图标缺少 `data-platform`，默认同步入口在 Step 1 的 `"windows"` 断言失败。
 
-- [ ] **Step 5** 实现 `discovery.ts`、`device-list.tsx` 的上述类型和选择逻辑。初选、查找、翻页定位、两处 React key、`revealRow`、点击和高亮全用 `deviceId`。保留每页 8 台、空表转非空时默认选首台、已选行消失时清选和手动取消语义。
+- [x] **Step 5** 实现 `discovery.ts`、`device-list.tsx` 的上述类型和选择逻辑。初选、查找、翻页定位、两处 React key、`revealRow`、点击和高亮全用 `deviceId`。保留每页 8 台、空表转非空时默认选首台、已选行消失时清选和手动取消语义。
 
-- [ ] **Step 6** 在 `device-list.tsx` 用 `Record<Platform, { label: string; path: string }>` 映射六种显示名与独立 SVG 路径。中央取 `snapshot?.localPlatform ?? "unknown"`，对端按 `peer.platform` 选图标和 `aria-description`，正文与标题直接用 `displayName`。`DeviceIcon` 渲染带 `data-platform`、`aria-hidden="true"` 的 `svg.device-icon`。在 `index.css` 移除显示器伪元素，沿用图标尺寸和 `currentColor`。
+- [x] **Step 6** 在 `device-list.tsx` 用 `Record<Platform, { label: string; path: string }>` 映射六种显示名与独立 SVG 路径。中央取 `snapshot?.localPlatform ?? "unknown"`，对端按 `peer.platform` 选图标和 `aria-description`，正文与标题直接用 `displayName`。`DeviceIcon` 渲染带 `data-platform`、`aria-hidden="true"` 的 `svg.device-icon`。在 `index.css` 移除显示器伪元素，沿用图标尺寸和 `currentColor`。
 
-- [ ] **Step 7** 保持专用 Vite 运行，依次执行 `node $scriptPath $peer[0]`、`node $scriptPath $peer[0] --retry`、`node $scriptPath $peer[0] --recovery`、`node $scriptPath $peer[0] --acceptance debug-exe`。**Expected** 全部退出 0，分别打印 `discovery sync passed`、`discovery retry passed`、`discovery recovery passed`、`offline lifecycle passed (debug-exe)`。旧响应不回滚页面，稳定心跳无额外 IPC，换网清表后重新发现。
+- [x] **Step 7** 保持专用 Vite 运行，依次执行 `node $scriptPath $peer[0]`、`node $scriptPath $peer[0] --retry`、`node $scriptPath $peer[0] --recovery`、`node $scriptPath $peer[0] --acceptance debug-exe`。**Expected** 全部退出 0，分别打印 `discovery sync passed`、`discovery retry passed`、`discovery recovery passed`、`offline lifecycle passed (debug-exe)`。旧响应不回滚页面，稳定心跳无额外 IPC，换网清表后重新发现。
 
-- [ ] **Step 8** 停止本轮专用 Vite，确认 1420 空闲。执行 `node $scriptPath $peer[0] --acceptance dev`，退出后执行 `pnpm tauri build --no-bundle` 和 `node $scriptPath $peer[0] --acceptance release`。**Expected** 两次均打印 `T07 Windows offline lifecycle passed` 及对应构建名。5 秒内双方可见，正常下线 1 秒内移除，异常退出距末次有效包 12–13 秒移除，夹具清理成功。
+- [x] **Step 8** 停止本轮专用 Vite，确认 1420 空闲。执行 `node $scriptPath $peer[0] --acceptance dev`，退出后执行 `pnpm tauri build --no-bundle` 和 `node $scriptPath $peer[0] --acceptance release`。**Expected** 两次均打印 `T07 Windows offline lifecycle passed` 及对应构建名。5 秒内双方可见，正常下线 1 秒内移除，异常退出距末次有效包 12–13 秒移除，夹具清理成功。
 
-- [ ] **Step 9** 更新 `docs/device-discovery/README.md` 的操作、报文与标识、在线判定、快照及验证范围。写明 v2 与 v1 互不可见、512 字节、双 ID、可选端口及桌面省略、六平台与回退、同目录过滤、原位替换和下线匹配、按设备选择与事件条件。保留 T01 的名称和目录用法。仅记录本轮实测结论，旧验证数字不沿用，未测实机项保留。
+- [x] **Step 9** 更新 `docs/device-discovery/README.md` 的操作、报文与标识、在线判定、快照及验证范围。写明 v2 与 v1 互不可见、512 字节、双 ID、可选端口及桌面省略、六平台与回退、同目录过滤、原位替换和下线匹配、按设备选择与事件条件。保留 T01 的名称和目录用法。仅记录本轮实测结论，旧验证数字不沿用，未测实机项保留。
 
-- [ ] **Step 10** 运行 `pnpm build`、`pnpm format:check`、`pnpm lint`、`cargo fmt --all --check`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked`、`git diff --check`。**Expected** 逐条退出 0，类型、构建、测试、格式和静态检查通过。
+- [x] **Step 10** 运行 `pnpm build`、`pnpm format:check`、`pnpm lint`、`cargo fmt --all --check`、`cargo test --workspace --locked`、`cargo clippy --workspace --all-targets --locked`、`git diff --check`。**Expected** 逐条退出 0，类型、构建、测试、格式和静态检查通过。
 
-- [ ] **Step 11** 核对第 2 组差异，按调度要求交付实现提交 `feat: 按设备 ID 同步扫描图与侧栏并验收发现 v2`。向协调者返回实测结果、失败或未验证项及 T03 所需的公告和设备表接口。
+- [x] **Step 11** 核对第 2 组差异，按调度要求交付实现提交 `feat: 按设备 ID 同步扫描图与侧栏并验收发现 v2`。向协调者返回实测结果、失败或未验证项及 T03 所需的公告和设备表接口。

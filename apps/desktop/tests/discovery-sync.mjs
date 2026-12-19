@@ -22,6 +22,15 @@ const devUrl = `http://${loopback}:1420`;
 const releaseOrigin = "http://tauri.localhost";
 const pollIntervalMs = 35;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
+const deviceIdPattern = /^[A-Z2-7]{51}[AQ]$/u;
+const platformLabels = {
+  windows: "Windows",
+  macos: "macOS",
+  linux: "Linux",
+  android: "Android",
+  ios: "iOS",
+  unknown: "未知设备",
+};
 const exec = promisify(execFile);
 const windowsOptions = { windowsHide: true, timeout: 5000 };
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -256,18 +265,35 @@ async function bind(socket, address) {
   return socket.address().port;
 }
 
+function rowOf({ deviceId, displayName, platform }) {
+  return { deviceId, displayName, platform };
+}
+
+function testAnnouncement(displayName) {
+  return {
+    deviceId: "A".repeat(52),
+    instanceId: crypto.randomUUID(),
+    displayName,
+    platform: "windows",
+  };
+}
+
+function goodbyeOf({ deviceId, instanceId }) {
+  return { type: "goodbye", deviceId, instanceId };
+}
+
 function recordAnnouncements(observer, port, goodbyes) {
   const packets = [];
   observer.on("message", (bytes, source) => {
     const receivedAt = performance.now();
-    if (source.address !== loopback || source.port !== port || bytes.length > 256) return;
+    if (source.address !== loopback || source.port !== port || bytes.length > 512) return;
     try {
       const wire = decoder.decode(bytes);
-      const { version, type, instanceId, displayName, platform } = JSON.parse(wire);
-      if (version !== 1 || !uuid.test(instanceId)) return;
-      if (type === "goodbye") goodbyes?.push({ receivedAt, instanceId, wire });
+      const { version, type, deviceId, instanceId, displayName, platform } = JSON.parse(wire);
+      if (version !== 2 || !deviceIdPattern.test(deviceId) || !uuid.test(instanceId)) return;
+      if (type === "goodbye") goodbyes.push({ receivedAt, deviceId, instanceId, wire });
       if (type === "announce" && typeof displayName === "string" && typeof platform === "string") {
-        packets.push({ receivedAt, wire, device: { instanceId, displayName, platform } });
+        packets.push({ receivedAt, wire, device: { deviceId, instanceId, displayName, platform } });
       }
     } catch {
       // The receiver also ignores invalid datagrams.
@@ -462,6 +488,9 @@ function inspectUi() {
     [...document.querySelectorAll(selector)].map((button) => ({
       visible: visible(button),
       name: button.textContent.trim(),
+      title: button.title,
+      iconVisible: visible(button.querySelector("svg.device-icon")),
+      platform: button.querySelector("svg.device-icon")?.dataset.platform,
       description: button.getAttribute("aria-description"),
     }));
   const retry = [...document.querySelectorAll("button")].find(
@@ -494,7 +523,10 @@ const uiRows = (peers) =>
   peers.map(({ displayName, platform }) => ({
     visible: true,
     name: displayName,
-    description: `${platform}，在线`,
+    title: displayName,
+    iconVisible: true,
+    platform,
+    description: `${platformLabels[platform]}，在线`,
   }));
 const readSnapshot = (cdp) =>
   cdp.evaluate("window.__TAURI_INTERNALS__.invoke('discovery_snapshot')");
@@ -677,6 +709,7 @@ async function assertSubscriptionOrderAndLateSnapshot(cdp, initialPage, peer, in
   assert.ok(listenerReadyAt <= oldRead.requestedAt);
   assert.equal(old.status.kind, "running");
   assert.equal(old.localName, initialPage.name);
+  assert.equal(old.localPlatform, "windows");
   assert.deepEqual(old.peers, []);
 
   peer.send("GO");
@@ -685,10 +718,10 @@ async function assertSubscriptionOrderAndLateSnapshot(cdp, initialPage, peer, in
     () => packets.find(({ device }) => device.instanceId === instanceId),
     "B first UDP announcement",
   );
-  assert.equal(peerB.platform, "Windows");
+  assert.equal(peerB.platform, "windows");
   const pageBeforeOldRead = await rendered(cdp, timeOrigin, [peerB]);
   const beforeOldRead = await readProbe(cdp);
-  const joined = { ...old, sequence: old.sequence + 1, peers: [peerB] };
+  const joined = { ...old, sequence: old.sequence + 1, peers: [rowOf(peerB)] };
   assert.deepEqual(
     beforeOldRead.appCallbacks.map(({ id, payload }) => ({ id, payload })),
     [{ id: listenerId, payload: joined }],
@@ -811,7 +844,7 @@ async function assertQuietHeartbeats(cdp, peer, peerA, peerB, joined, packets) {
   const peerSnapshot = JSON.parse(await peer.waitFor("SNAPSHOT"));
   assert.equal(peerSnapshot.localName, peerB.displayName);
   assert.equal(peerSnapshot.status.kind, "running");
-  assert.deepEqual(peerSnapshot.peers, [peerA]);
+  assert.deepEqual(peerSnapshot.peers, [rowOf(peerA)]);
   console.log("B snapshot", JSON.stringify(peerSnapshot));
 
   const beforeSnapshot = await readSnapshot(cdp);
@@ -882,7 +915,7 @@ async function send(sender, port, message) {
   await new Promise((resolve, reject) => {
     const signal = AbortSignal.timeout(3000);
     signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-    sender.send(JSON.stringify({ version: 1, ...message }), port, group, (error) => {
+    sender.send(JSON.stringify({ version: 2, ...message }), port, group, (error) => {
       if (error) reject(error);
       else resolve();
     });
@@ -897,38 +930,22 @@ async function assertFullSnapshotsForVisibleChanges(
   { timeOrigin, currentListenId },
 ) {
   const peerB = baseline.peers[0];
-  const added = {
-    instanceId: "550e8400-e29b-41d4-a716-446655440002",
-    displayName: "T04 Peer",
-    platform: "Windows",
-  };
+  const added = testAnnouncement("T04 Peer");
   const renamed = { ...added, displayName: "T04 Renamed" };
-  const changedPlatform = { ...renamed, platform: "macOS" };
-  const stages = [
-    { label: "join", message: { type: "announce", ...added }, peers: [peerB, added] },
-    { label: "rename", message: { type: "announce", ...renamed }, peers: [peerB, renamed] },
-    {
-      label: "platform",
-      message: { type: "announce", ...changedPlatform },
-      peers: [peerB, changedPlatform],
-    },
-    {
-      label: "goodbye",
-      message: { type: "goodbye", instanceId: added.instanceId },
-      peers: [peerB],
-    },
-  ];
-  let snapshot;
-  for (const [index, { label, message, peers }] of stages.entries()) {
+  const restarted = { ...renamed, instanceId: crypto.randomUUID() };
+  const future = { ...restarted, platform: "future-os" };
+  const change = async (prior, label, peers, ...messages) => {
     await cdp.evaluate("window.__discoverySyncProbe.clearDispatchIds()");
     const before = await readProbe(cdp);
-    await send(sender, port, message);
+    for (const message of messages) await send(sender, port, message);
     await rendered(cdp, timeOrigin, peers);
     await twoFrames(cdp);
     const page = await readUi(cdp);
     const after = await readProbe(cdp);
     const appCallbacks = after.appCallbacks.slice(before.appCallbacks.length);
-    snapshot = appCallbacks[0]?.payload;
+    assert.equal(after.appCallbacks.length - before.appCallbacks.length, 1);
+    const snapshot = appCallbacks[0].payload;
+    assert.equal(snapshot.sequence, prior.sequence + 1);
     console.log(
       "visible change",
       JSON.stringify({
@@ -947,8 +964,9 @@ async function assertFullSnapshotsForVisibleChanges(
       [currentListenId],
     );
     assert.deepEqual(snapshot, {
-      sequence: baseline.sequence + index + 1,
+      sequence: prior.sequence + 1,
       localName: baseline.localName,
+      localPlatform: baseline.localPlatform,
       status: { kind: "running" },
       peers,
     });
@@ -956,8 +974,35 @@ async function assertFullSnapshotsForVisibleChanges(
     assert.equal(page.timeOrigin, timeOrigin);
     assert.equal(page.count, peers.length);
     assert.deepEqual(page.rows, uiRows(peers));
-  }
-  return snapshot;
+    assert.deepEqual(page.pins, uiRows(peers));
+    return snapshot;
+  };
+  const joined = await change(baseline, "join", [peerB, rowOf(added)], {
+    type: "announce",
+    ...added,
+  });
+  await cdp.evaluate('document.querySelector(".device-list li:nth-child(2) button").click()');
+  await twoFrames(cdp);
+  await assertSelection(cdp, 1);
+  const prior = await change(joined, "rename", [peerB, rowOf(renamed)], {
+    type: "announce",
+    ...renamed,
+  });
+  await assertSelection(cdp, 1);
+  const snapshot = await change(
+    prior,
+    "restart, stale goodbyes and unknown platform",
+    [peerB, { ...rowOf(renamed), platform: "unknown" }],
+    { type: "announce", ...restarted },
+    goodbyeOf(added),
+    goodbyeOf(added),
+    { type: "announce", ...future },
+  );
+  assert.equal(snapshot.peers[1].platform, "unknown");
+  await assertSelection(cdp, 1);
+  const removed = await change(snapshot, "goodbye", [peerB], goodbyeOf(restarted));
+  await assertSelection(cdp);
+  return removed;
 }
 
 async function assertTitlebar(cdp) {
@@ -1037,12 +1082,20 @@ async function assertRadarResize(cdp) {
   }
 }
 
+async function assertSelection(cdp, row, pin = row) {
+  const selected = await cdp.evaluate(`['.device-row', '.peers button'].map(selector =>
+    [...document.querySelectorAll(selector)].flatMap((button, i) =>
+      button.getAttribute("aria-pressed") === "true" ? [i] : []))`);
+  assert.deepEqual(selected, row === undefined ? [[], []] : [[row], [pin]]);
+}
+
 async function assertDeviceControls(cdp, snapshot) {
   const before = await readProbe(cdp);
+  const platforms = Object.keys(platformLabels);
   const peers = Array.from({ length: 10 }, (_, i) => ({
-    instanceId: crypto.randomUUID(),
-    displayName: i < 2 ? "同名设备" : `Windows · ${1000 + i}`,
-    platform: "Windows",
+    deviceId: `${"A".repeat(50)}${"ABCDEFGHIJ"[i]}A`,
+    displayName: i < 2 ? "同名设备" : `测试设备 ${i + 1}`,
+    platform: platforms[i] ?? "windows",
   }));
   let sequence = snapshot.sequence;
   const publish = async (devices) => {
@@ -1056,12 +1109,7 @@ async function assertDeviceControls(cdp, snapshot) {
     await cdp.evaluate(`document.querySelector('${selector}').click()`);
     await twoFrames(cdp);
   };
-  const checkSelection = async (row, pin = row) => {
-    const selected = await cdp.evaluate(`['.device-row', '.peers button'].map(selector =>
-      [...document.querySelectorAll(selector)].flatMap((button, i) =>
-        button.getAttribute("aria-pressed") === "true" ? [i] : []))`);
-    assert.deepEqual(selected, row === undefined ? [[], []] : [[row], [pin]]);
-  };
+  const checkSelection = (row, pin) => assertSelection(cdp, row, pin);
 
   await publish(peers);
   await assertRadarResize(cdp);
@@ -1069,6 +1117,17 @@ async function assertDeviceControls(cdp, snapshot) {
   assert.equal(page.count, peers.length);
   assert.deepEqual(page.rows, uiRows(peers));
   assert.deepEqual(page.pins, uiRows(peers.slice(0, 8)));
+  const icons = await cdp.evaluate(`[".device-row", ".peers button"].map(selector =>
+    [...document.querySelectorAll(selector)].slice(0, 6).map(button => {
+      const icon = button.querySelector("svg.device-icon[aria-hidden=true]");
+      const path = icon?.querySelector("path");
+      return path?.getTotalLength() > 0 && path.getAttribute("d");
+    }))`);
+  for (const paths of icons) {
+    assert.ok(paths.every(Boolean));
+    assert.equal(new Set(paths).size, 6);
+  }
+  assert.deepEqual(icons[0], icons[1]);
   await checkSelection(0);
   await click(".peers button:nth-child(2)");
   await checkSelection(1);
@@ -1087,12 +1146,28 @@ async function assertDeviceControls(cdp, snapshot) {
   assert.equal(await cdp.evaluate('document.querySelector("main").dataset.theme'), "light");
   assert.equal((await readUi(cdp)).countVisible, true);
   await click('[aria-label="上一页"]');
+  await checkSelection();
   assert.deepEqual((await readUi(cdp)).pins, page.pins);
   await click('[aria-label="下一页"]');
   await click(".peers button:last-child");
   await checkSelection(9, 1);
+  await cdp.evaluate(`void (window.__selectedNodes = [
+    document.querySelector(".device-row[aria-pressed=true]"),
+    document.querySelector(".peers button[aria-pressed=true]")
+  ])`);
   await publish(peers.slice(2));
   await checkSelection(7);
+  assert.deepEqual((await readUi(cdp)).pins, uiRows(peers.slice(2)));
+  assert.equal(
+    await cdp.evaluate(`(() => {
+    const [row, pin] = window.__selectedNodes;
+    delete window.__selectedNodes;
+    return row === document.querySelector(".device-list li:last-child button")
+      && pin === document.querySelector(".peers button:last-child");
+  })()`),
+    true,
+    "the selected device keeps both DOM nodes across pages",
+  );
   await cdp.command("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape" });
   await twoFrames(cdp);
   await checkSelection();
@@ -1293,16 +1368,16 @@ async function assertFaultRetry(fixture, fault) {
     () => packets.find(({ device }) => device.instanceId === instanceId),
     "B first UDP announcement",
   );
-  assert.equal(peerB.platform, "Windows");
+  assert.equal(peerB.platform, "windows");
 
   let firstFound;
-  const failedPeers = sending ? [peerB] : [];
+  const failedPeers = sending ? [rowOf(peerB)] : [];
   if (sending) {
     const [joinedPage, found] = await Promise.all([
       rendered(cdp, timeOrigin, [peerB]),
       peerFound(peer),
     ]);
-    assert.deepEqual(found.snapshot.peers, [originalA]);
+    assert.deepEqual(found.snapshot.peers, [rowOf(originalA)]);
     assert.equal(joinedPage.name, originalA.displayName);
     firstFound = found.snapshot;
     await writeFile(marker, "", { flag: "wx" });
@@ -1362,13 +1437,13 @@ async function assertFaultRecovery(fixture, fault, { failed, timeOrigin, peerB, 
   ]);
   const peerA = ready.device;
   assert.notEqual(peerA.instanceId, peerB.instanceId);
-  assert.equal(peerA.platform, "Windows");
+  assert.equal(peerA.platform, "windows");
   if (originalA) assert.deepEqual(peerA, originalA);
 
   const [aSnapshot, bSnapshot] = await Promise.all([readSnapshot(cdp), peerSnapshot(peer)]);
   const starting = nextStarting(failed);
   const running = { ...starting, sequence: starting.sequence + 1, status: { kind: "running" } };
-  const joined = { ...running, sequence: running.sequence + 1, peers: [peerB] };
+  const joined = { ...running, sequence: running.sequence + 1, peers: [rowOf(peerB)] };
   const recovery = await readProbe(cdp);
   assertRetryEvents(before, recovery, [starting, running, joined]);
   assert.ok([starting, running, joined].some((event) => isDeepStrictEqual(event, held.result)));
@@ -1384,7 +1459,7 @@ async function assertFaultRecovery(fixture, fault, { failed, timeOrigin, peerB, 
   assert.deepEqual(a.page.rows, uiRows([peerB]));
   assert.equal(bSnapshot.localName, peerB.displayName);
   assert.deepEqual(bSnapshot.status, { kind: "running" });
-  assert.deepEqual(bSnapshot.peers, [peerA]);
+  assert.deepEqual(bSnapshot.peers, [rowOf(peerA)]);
   assert.deepEqual(b.snapshot, bSnapshot);
   requireRunning(app, "A");
   requireRunning(peer, "B");
@@ -1452,16 +1527,12 @@ async function assertLateRetryResponse(
   bSnapshot,
 ) {
   const [peerB] = joined.peers;
-  const peerP = {
-    instanceId: "550e8400-e29b-41d4-a716-446655440002",
-    displayName: "T05 Peer",
-    platform: "Windows",
-  };
+  const peerP = testAnnouncement("T05 Peer");
   const before = await readProbe(cdp);
   await send(sender, port, { type: "announce", ...peerP });
-  const peers = [peerB, peerP];
+  const peers = [peerB, rowOf(peerP)];
   const [withP, bWithP] = await Promise.all([rendered(cdp, timeOrigin, peers), peerFound(peer)]);
-  assert.deepEqual(bWithP.snapshot.peers, [...bSnapshot.peers, peerP]);
+  assert.deepEqual(bWithP.snapshot.peers, [...bSnapshot.peers, rowOf(peerP)]);
   const added = { ...joined, sequence: joined.sequence + 1, peers };
   const whileHeld = await readProbe(cdp);
   assertRetryEvents(before, whileHeld, [added]);
@@ -1471,7 +1542,7 @@ async function assertLateRetryResponse(
   const delivered = await releaseRetry(cdp, held);
   const after = await readUi(cdp);
   assert.deepEqual(after, withP, "late discovery_retry response keeps the newer two-row UI");
-  await send(sender, port, { type: "goodbye", instanceId: peerP.instanceId });
+  await send(sender, port, goodbyeOf(peerP));
   const withoutP = await rendered(cdp, timeOrigin, [peerB]);
   const bWithoutP = await until(async () => {
     const snapshot = await peerSnapshot(peer);
@@ -1777,7 +1848,11 @@ async function replaceNetworkState(path, sample) {
   return changeAt;
 }
 
-async function withDiscoveryFixture(peerExe, verify, { fault, recovery = false, acceptance } = {}) {
+async function withDiscoveryFixture(
+  peerExe,
+  verify,
+  { fault, recovery = false, acceptance, sameIdentity = false } = {},
+) {
   if (acceptance) {
     const vite = await tcpListeners(1420);
     console.log("T07 TCP 1420 before launch", JSON.stringify(vite));
@@ -1796,8 +1871,10 @@ async function withDiscoveryFixture(peerExe, verify, { fault, recovery = false, 
   let cdp;
   let failure;
   const cleanupErrors = [];
+  const peerDir = (peerPort) =>
+    join(profile, sameIdentity ? "identity-a" : `identity-b-${peerPort}`);
   function launchFixturePeer(peerPort) {
-    const peer = launchPeer(resolve(peerExe), peerPort, join(profile, `identity-b-${peerPort}`));
+    const peer = launchPeer(resolve(peerExe), peerPort, peerDir(peerPort));
     peers.add(peer);
     return peer;
   }
@@ -1919,7 +1996,12 @@ async function withDiscoveryFixture(peerExe, verify, { fault, recovery = false, 
       waiting,
     });
     await access(join(profile, "identity-a", "ed25519.pk8"));
-    await access(join(profile, `identity-b-${port}`, "ed25519.pk8"));
+    for (const { port, packets, goodbyes } of newNetwork ? [network, newNetwork] : [network]) {
+      await access(join(peerDir(port), "ed25519.pk8"));
+      for (const { wire } of [...packets, ...goodbyes]) {
+        assert.equal(Object.hasOwn(JSON.parse(wire), "transferPort"), false);
+      }
+    }
   } catch (error) {
     failure = error;
   } finally {
@@ -2026,9 +2108,9 @@ async function assertProductionMonitor(temp) {
   }
 }
 
-async function peerLastSeen(peer, instanceId) {
+async function peerLastSeen(peer, deviceId) {
   const requestedAt = performance.now();
-  peer.send(`LAST_SEEN ${instanceId}`);
+  peer.send(`LAST_SEEN ${deviceId}`);
   const { observedAt, payload } = await peer.waitForMessage("SEEN");
   const { lastSeenUs } = JSON.parse(payload);
   assert.ok(lastSeenUs === null || Number.isSafeInteger(lastSeenUs));
@@ -2132,7 +2214,7 @@ async function confirmRecovery(
       ? peerFound(newPeer, changeAt)
       : until(
           async () => {
-            const current = await peerLastSeen(newPeer, originalA.instanceId);
+            const current = await peerLastSeen(newPeer, originalA.deviceId);
             return current.lastSeenUs !== null && current.lastSeenUs > previousSeen && current;
           },
           "B sees the new A announcement",
@@ -2140,9 +2222,9 @@ async function confirmRecovery(
         ),
   ]);
   const [starting, running] = clearing;
-  const joined = { ...running, sequence: running.sequence + 1, peers: [peerB] };
+  const joined = { ...running, sequence: running.sequence + 1, peers: [rowOf(peerB)] };
   const proof = await assertRecoveryEvents(ctx, before, [starting, running, joined], retries);
-  assert.deepEqual(proof.snapshot.peers, [peerB]);
+  assert.deepEqual(proof.snapshot.peers, [rowOf(peerB)]);
   assert.deepEqual(a.page.rows, uiRows([peerB]));
   assert.equal(a.page.count, 1);
   assert.equal(a.page.alertVisible, false);
@@ -2150,7 +2232,7 @@ async function confirmRecovery(
   const bSnapshot = await peerSnapshot(newPeer);
   assert.deepEqual(b.snapshot ?? bSnapshot, bSnapshot);
   assert.deepEqual(bSnapshot.status, { kind: "running" });
-  assert.deepEqual(bSnapshot.peers, [originalA]);
+  assert.deepEqual(bSnapshot.peers, [rowOf(originalA)]);
   const readyAt = Math.max(first.receivedAt, bReadyAt);
   const aMs = Math.max(0, a.observedAt - readyAt);
   const bMs = Math.max(0, b.observedAt - readyAt);
@@ -2241,7 +2323,7 @@ async function recoverOnline(
 async function assertRecoveryRetry(ctx, bReadyAt, monitorId) {
   const { cdp, timeOrigin, statePath, newNetwork, newPeer, bindMarker, originalA } = ctx;
   const changeOfflineAt = await takeNetworkOffline(ctx, "before bind failure", 1, monitorId);
-  const seen = await peerLastSeen(newPeer, originalA.instanceId);
+  const seen = await peerLastSeen(newPeer, originalA.deviceId);
   await writeFile(bindMarker, "", { flag: "wx" });
   const before = await readRecoveryBaseline(cdp);
   const changeAt = await replaceNetworkState(statePath, `online ${newNetwork.port} 1`);
@@ -2344,13 +2426,13 @@ async function assertNetworkRecovery(fixture) {
     rendered(cdp, timeOrigin, [peerB0]),
     peerFound(peer),
   ]);
-  assert.deepEqual(b0Found.snapshot.peers, [originalA]);
+  assert.deepEqual(b0Found.snapshot.peers, [rowOf(originalA)]);
   peer.send("WATCH");
   await peer.waitFor("WATCHING");
 
   const ctx = { ...fixture, ...recoveryFixture, timeOrigin, listenerId, originalA };
   const beforeSwitch = await readRecoveryBaseline(cdp);
-  assert.deepEqual(beforeSwitch.snapshot.peers, [peerB0]);
+  assert.deepEqual(beforeSwitch.snapshot.peers, [rowOf(peerB0)]);
   console.log(
     "T06 old network joined",
     JSON.stringify({
@@ -2369,7 +2451,7 @@ async function assertNetworkRecovery(fixture) {
   const empty = await rendered(cdp, timeOrigin, []);
   assertHealthyEmpty(empty, await readSnapshot(cdp));
   const first = await firstRecoveryAnnouncement(ctx, switchAt);
-  const oldSeen = await peerLastSeen(peer, originalA.instanceId);
+  const oldSeen = await peerLastSeen(peer, originalA.deviceId);
   console.log(
     "T06 network switch clear",
     JSON.stringify({ switchAt, firstA: first.receivedAt, oldSeen, clearing, page: empty }),
@@ -2417,14 +2499,14 @@ async function assertNetworkRecovery(fixture) {
   newPeer.send("WATCH");
   await newPeer.waitFor("WATCHING");
   const offlineAt = await takeNetworkOffline(ctx, "disconnect", 0, monitorId);
-  const disconnectedSeen = await peerLastSeen(newPeer, originalA.instanceId);
+  const disconnectedSeen = await peerLastSeen(newPeer, originalA.deviceId);
   const disconnected = await waitForPeerExpiry(newPeer, disconnectedSeen, offlineAt);
   console.log("T06 disconnected peer expiry", JSON.stringify(disconnected));
   await recoverOnline(ctx, { stage: "reconnect", wake: 0, bReadyAt });
   await assertRecoveryResources(ctx, "reconnect", true, monitorId);
 
   const beforeWake = await readRecoveryBaseline(cdp);
-  const wakeBaseline = await peerLastSeen(newPeer, originalA.instanceId);
+  const wakeBaseline = await peerLastSeen(newPeer, originalA.deviceId);
   assert.notEqual(wakeBaseline.lastSeenUs, null);
   const watchAt = performance.now();
   const previousAnnouncement = await until(
@@ -2434,7 +2516,7 @@ async function assertNetworkRecovery(fixture) {
   );
   const beforeWakeSeen = await until(
     async () => {
-      const seen = await peerLastSeen(newPeer, originalA.instanceId);
+      const seen = await peerLastSeen(newPeer, originalA.deviceId);
       return seen.lastSeenUs > wakeBaseline.lastSeenUs && seen;
     },
     "B1 receives the announcement before wake",
@@ -2471,7 +2553,7 @@ async function assertNetworkRecovery(fixture) {
   await assertRecoveryRetry(ctx, bReadyAt, monitorId);
   for (let round = 1; round <= 3; round += 1) {
     await takeNetworkOffline(ctx, `resource round ${round} offline`, 1, monitorId);
-    const seen = await peerLastSeen(newPeer, originalA.instanceId);
+    const seen = await peerLastSeen(newPeer, originalA.deviceId);
     assert.notEqual(seen.lastSeenUs, null);
     await recoverOnline(ctx, {
       stage: `resource round ${round} online`,
@@ -2483,7 +2565,7 @@ async function assertNetworkRecovery(fixture) {
   }
 
   const stableB = await peerSnapshot(newPeer);
-  assert.deepEqual(stableB.peers, [originalA]);
+  assert.deepEqual(stableB.peers, [rowOf(originalA)]);
   await assertRetryCadence(cdp, timeOrigin, originalA, ctx.peerB, newNetwork.packets, "T06");
   assert.deepEqual(await peerSnapshot(newPeer), stableB);
   assert.deepEqual((await readProbe(cdp)).activeIds, [listenerId]);
@@ -2498,6 +2580,7 @@ async function assertNetworkRecovery(fixture) {
     2000,
   );
   assert.ok(goodbye.receivedAt >= stoppingAt);
+  assert.equal(goodbye.deviceId, originalA.deviceId);
   assert.equal(
     newNetwork.goodbyes.filter(({ instanceId }) => instanceId === originalA.instanceId).length,
     1,
@@ -2530,8 +2613,12 @@ async function assertDiscoverySync({
   assert.match(initial.name, /^Windows · [A-Z2-7]{4}$/u);
   assert.equal(initial.count, 0);
   const { device: peerA } = await until(() => packets[0], "A first UDP announcement");
+  assert.equal(
+    await cdp.evaluate('document.querySelector(".local .device-icon")?.dataset.platform'),
+    "windows",
+  );
   assert.equal(peerA.displayName, initial.name);
-  assert.equal(peerA.platform, "Windows");
+  assert.equal(peerA.platform, "windows");
   const initialNativeIds = await cdp.evaluate(`Object.getOwnPropertyNames(
     window.__internal_unstable_listeners_object_id__?.['discovery-changed'] ?? {}).map(Number)`);
   console.log(
@@ -2555,6 +2642,7 @@ async function assertDiscoverySync({
     instanceId,
     packets,
   );
+  assert.notEqual(peerA.deviceId, peerB.deviceId);
   const current = await assertReloadKeepsOneListener(cdp, joined, timeOrigin);
   requireRunning(app, "A");
   assert.equal(app.child.pid, pid);
@@ -2569,6 +2657,38 @@ async function assertDiscoverySync({
   );
   await assertStatusSnapshotRenders(cdp, finalSnapshot, current.timeOrigin);
   await assertTitlebar(cdp);
+}
+
+async function assertSameIdentityFiltered({ cdp, peer, packets, instanceId, sender, port }) {
+  const { device: a } = await until(() => packets[0], "A first UDP announcement");
+  peer.send("GO");
+  await peer.waitFor("RUNNING");
+  const from = (id) => packets.filter(({ device }) => device.instanceId === id);
+  await until(
+    () => from(a.instanceId).length >= 2 && from(instanceId).length >= 2,
+    "both processes announce twice with the same identity",
+  );
+  const { device: b } = from(instanceId)[0];
+  assert.equal(a.deviceId, b.deviceId);
+  assert.notEqual(a.instanceId, b.instanceId);
+  const page = await readUi(cdp);
+  assertHealthyEmpty(page, await readSnapshot(cdp));
+  const before = await peerSnapshot(peer);
+  assert.equal(before.status.kind, "running");
+  assert.deepEqual(before.peers, []);
+
+  const c = testAnnouncement("Windows · AAAA");
+  assert.notEqual(c.deviceId, a.deviceId);
+  await send(sender, port, { type: "announce", ...c });
+  const [joined, found] = await Promise.all([
+    rendered(cdp, page.timeOrigin, [rowOf(c)]),
+    peerFound(peer),
+  ]);
+  assert.equal(joined.count, 1);
+  for (const snapshot of [found.snapshot, await readSnapshot(cdp), await peerSnapshot(peer)]) {
+    assert.deepEqual(snapshot.peers, [rowOf(c)]);
+  }
+  console.log("same identity filtered, both peers see C", JSON.stringify({ a, b, c }));
 }
 
 function logAcceptance(stage, details) {
@@ -2640,14 +2760,16 @@ async function discoverLifecyclePeer(
   assert.equal(bEndpoints.length, 1);
   assert.deepEqual(aSnapshot.status, { kind: "running" });
   assert.deepEqual(bSnapshot.status, { kind: "running" });
-  assert.deepEqual(aSnapshot.peers, [bDevice]);
+  assert.deepEqual(aSnapshot.peers, [rowOf(bDevice)]);
   assert.deepEqual(bFound.snapshot, bSnapshot);
-  assert.deepEqual(bSnapshot.peers, [aDevice]);
+  assert.deepEqual(bSnapshot.peers, [rowOf(aDevice)]);
   assert.equal(aSnapshot.localName, aDevice.displayName);
+  assert.equal(aSnapshot.localPlatform, aDevice.platform);
+  assert.equal(bSnapshot.localPlatform, bDevice.platform);
   assert.equal(a.page.name, aDevice.displayName);
   assert.equal(bSnapshot.localName, bDevice.displayName);
-  assert.equal(aDevice.platform, "Windows");
-  assert.equal(bDevice.platform, "Windows");
+  assert.equal(aDevice.platform, "windows");
+  assert.equal(bDevice.platform, "windows");
   assert.ok(a.page.nameVisible && a.page.statusVisible && a.page.countVisible);
   assert.equal(a.page.status, "发现中");
   assert.equal(a.page.alertVisible, false);
@@ -2731,7 +2853,7 @@ async function assertOfflineLifecycle(fixture, variant) {
   assert.match(aDevice.displayName, /^Windows · [A-Z2-7]{4}$/u);
   assert.equal(aDevice.displayName, initialSnapshot.localName);
   assert.equal(aDevice.displayName, initial.page.name);
-  assert.equal(aDevice.platform, "Windows");
+  assert.equal(aDevice.platform, "windows");
   if (variant === "release") {
     assert.deepEqual(vite, [], "Release must run with Vite off");
   } else {
@@ -2791,6 +2913,7 @@ async function assertOfflineLifecycle(fixture, variant) {
     stop(),
     until(() => peerGoodbyes(b0.bDevice.instanceId)[0], "B0 UDP goodbye", 5000),
   ]);
+  assert.equal(goodbye.deviceId, b0.bDevice.deviceId);
   const normalRawMs = normal.observedAt - goodbye.receivedAt;
   const normalMs = Math.max(0, normalRawMs);
   logAcceptance("normal offline", { stopAt, normalExit, goodbye, normal, normalRawMs, normalMs });
@@ -2832,7 +2955,7 @@ async function assertOfflineLifecycle(fixture, variant) {
     cdp,
     normalChange,
     b1.a.page,
-    [b1.bDevice],
+    [rowOf(b1.bDevice)],
     "B1 online",
   );
   const afterJoin = performance.now();
@@ -2885,7 +3008,7 @@ async function assertOfflineLifecycle(fixture, variant) {
     firstA,
     readyA,
   });
-  await assertLifecycleChange(cdp, crashChange, b2.a.page, [b2.bDevice], "B2 online");
+  await assertLifecycleChange(cdp, crashChange, b2.a.page, [rowOf(b2.bDevice)], "B2 online");
   assert.deepEqual(peerGoodbyes(b1.bDevice.instanceId), []);
   assert.ok((await ownedProcesses(app)).some((entry) => sameProcess(app.desktop, entry)));
   const ids = [
@@ -2894,6 +3017,9 @@ async function assertOfflineLifecycle(fixture, variant) {
     b1.bDevice.instanceId,
     b2.bDevice.instanceId,
   ];
+  assert.notEqual(aDevice.deviceId, b0.bDevice.deviceId);
+  assert.equal(b1.bDevice.deviceId, b0.bDevice.deviceId);
+  assert.equal(b2.bDevice.deviceId, b0.bDevice.deviceId);
   assert.equal(b1.bDevice.displayName, b0.bDevice.displayName);
   assert.equal(b2.bDevice.displayName, b0.bDevice.displayName);
   assert.equal(new Set(ids).size, 4);
@@ -2935,6 +3061,7 @@ async function main() {
     console.log("T06 WebView2 discovery recovery passed");
   } else {
     await withDiscoveryFixture(peerExe, assertDiscoverySync);
+    await withDiscoveryFixture(peerExe, assertSameIdentityFiltered, { sameIdentity: true });
     console.log("T04 WebView2 discovery sync passed");
   }
 }

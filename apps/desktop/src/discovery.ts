@@ -1,9 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 
+export type Platform = "windows" | "macos" | "linux" | "android" | "ios" | "unknown";
+
 export type DeviceInfo = {
-  instanceId: string;
+  deviceId: string;
   displayName: string;
-  platform: string;
+  platform: Platform;
 };
 
 type DiscoveryStatus =
@@ -12,6 +14,7 @@ type DiscoveryStatus =
 export type DiscoverySnapshot = {
   sequence: number;
   localName: string;
+  localPlatform: Platform;
   status: DiscoveryStatus;
   peers: DeviceInfo[];
 };

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type DeviceInfo,
   type DiscoverySnapshot,
+  type Platform,
   readDiscovery,
   retryDiscovery,
   subscribeDiscovery,
@@ -31,11 +32,9 @@ function updateView(current: DeviceView, snapshot: DiscoverySnapshot): DeviceVie
   if (current.snapshot && current.snapshot.sequence >= snapshot.sequence) return current;
 
   const peers = onlinePeers(snapshot);
-  // 列表从空变为有设备时选中第一台。后续更新按实例保留选择或取消选择。
-  const selectedId = onlinePeers(current.snapshot).length
-    ? current.selectedId
-    : peers[0]?.instanceId;
-  const index = peers.findIndex((peer) => peer.instanceId === selectedId);
+  // 列表从空变为有设备时选中第一台。后续更新按设备 ID 保留选择或取消选择。
+  const selectedId = onlinePeers(current.snapshot).length ? current.selectedId : peers[0]?.deviceId;
+  const index = peers.findIndex((peer) => peer.deviceId === selectedId);
   const lastPage = Math.max(0, Math.ceil(peers.length / pinsPerPage) - 1);
   return {
     snapshot,
@@ -44,14 +43,55 @@ function updateView(current: DeviceView, snapshot: DiscoverySnapshot): DeviceVie
   };
 }
 
-function DeviceIcon() {
-  return <span className="device-icon" aria-hidden="true" />;
+const platforms: Record<Platform, { label: string; path: string }> = {
+  windows: {
+    label: "Windows",
+    path: "M2 5 22 2v20L2 19ZM2 12h20M10.5 4v16",
+  },
+  macos: {
+    label: "macOS",
+    path: "M6 2h12q4 0 4 4v12q0 4-4 4H6q-4 0-4-4V6q0-4 4-4ZM14 2c-2 3-3 6-3 10h3c-1 4-1 7 0 10M7 8v2M18 8v2M7 15q5 4 10 0",
+  },
+  linux: {
+    label: "Linux",
+    path: "M6 18c-4 0-3-4 0-8 1-1 0-8 6-8s5 7 6 8c3 4 4 8 0 8M6 18q0-5 3-7m6 0q3 2 3 7M10 7h.1M14 7h.1M10 10l2 1 2-1M3 21l3-3 3 3h6l3-3 3 3",
+  },
+  android: {
+    label: "Android",
+    path: "M2 18a10 10 0 0 1 20 0ZM7 9 4 4m13 5 3-5M7.5 13.5v.5m9-.5v.5",
+  },
+  ios: {
+    label: "iOS",
+    path: "M8 2h8a3 3 0 0 1 3 3v14a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3V5a3 3 0 0 1 3-3ZM10 5h4m-4 14h4",
+  },
+  unknown: {
+    label: "未知设备",
+    path: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM9 9a3 3 0 1 1 4 3c-1 .4-1 1-1 2m0 3v.1",
+  },
+};
+
+function DeviceIcon({ platform }: { platform: Platform }): React.JSX.Element {
+  return (
+    <svg
+      className="device-icon"
+      data-platform={platform}
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d={platforms[platform].path} />
+    </svg>
+  );
 }
 
-function PinMarker() {
+function PinMarker({ platform }: { platform: Platform }): React.JSX.Element {
   return (
     <span className="pin-marker">
-      <DeviceIcon />
+      <DeviceIcon platform={platform} />
     </span>
   );
 }
@@ -69,11 +109,11 @@ function PeerButton({ peer, selected, pin, onClick }: PeerButtonProps) {
       type="button"
       className={pin ? "pin" : "device-row"}
       aria-pressed={selected}
-      aria-description={`${peer.platform}，在线`}
+      aria-description={`${platforms[peer.platform].label}，在线`}
       title={peer.displayName}
       onClick={onClick}
     >
-      {pin ? <PinMarker /> : <DeviceIcon />}
+      {pin ? <PinMarker platform={peer.platform} /> : <DeviceIcon platform={peer.platform} />}
       <span className="device-name">{peer.displayName}</span>
     </button>
   );
@@ -184,13 +224,13 @@ export function DeviceList() {
             <ul className="device-list" aria-label="在线设备">
               {peers.map((peer, index) => (
                 <li
-                  key={peer.instanceId}
-                  ref={!collapsed && peer.instanceId === selectedId ? revealRow : undefined}
+                  key={peer.deviceId}
+                  ref={!collapsed && peer.deviceId === selectedId ? revealRow : undefined}
                 >
                   <PeerButton
                     peer={peer}
-                    selected={peer.instanceId === selectedId}
-                    onClick={() => togglePeer(peer.instanceId, Math.floor(index / pinsPerPage))}
+                    selected={peer.deviceId === selectedId}
+                    onClick={() => togglePeer(peer.deviceId, Math.floor(index / pinsPerPage))}
                   />
                 </li>
               ))}
@@ -216,7 +256,7 @@ export function DeviceList() {
               {!failed && <span className="pulse" />}
             </div>
             <div className="local pin">
-              <PinMarker />
+              <PinMarker platform={snapshot?.localPlatform ?? "unknown"} />
               <strong className="device-name" title={snapshot?.localName}>
                 {snapshot?.localName ?? (readError ? "未知设备" : "读取中…")}
               </strong>
@@ -225,11 +265,11 @@ export function DeviceList() {
             <fieldset className="peers" data-dense={pins.length > 4} aria-label="扫描图上的设备">
               {pins.map((peer) => (
                 <PeerButton
-                  key={peer.instanceId}
+                  key={peer.deviceId}
                   pin
                   peer={peer}
-                  selected={peer.instanceId === selectedId}
-                  onClick={() => togglePeer(peer.instanceId, page)}
+                  selected={peer.deviceId === selectedId}
+                  onClick={() => togglePeer(peer.deviceId, page)}
                 />
               ))}
             </fieldset>

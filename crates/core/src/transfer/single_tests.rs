@@ -16,6 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, dup
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+mod cancel_local;
 mod cancel_peer;
 mod item;
 mod receive;

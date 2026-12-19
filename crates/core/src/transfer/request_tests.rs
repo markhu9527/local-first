@@ -87,13 +87,13 @@ pub(super) fn assert_no_events(events: &mut Events) {
 }
 
 #[derive(Default)]
-struct Counts {
+pub(super) struct Counts {
     polls: AtomicUsize,
     drops: AtomicUsize,
 }
 
 impl Counts {
-    fn snapshot(&self) -> (usize, usize) {
+    pub(super) fn snapshot(&self) -> (usize, usize) {
         (
             self.polls.load(Ordering::SeqCst),
             self.drops.load(Ordering::SeqCst),
@@ -123,7 +123,7 @@ impl Drop for MemorySource {
     }
 }
 
-fn tracked(kind: ItemKind) -> (OutgoingItem, Arc<Counts>) {
+pub(super) fn tracked(kind: ItemKind) -> (OutgoingItem, Arc<Counts>) {
     let counts = Arc::new(Counts::default());
     let source = MemorySource {
         bytes: b"abc",

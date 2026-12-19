@@ -1,41 +1,25 @@
+use super::cancel::{Active, Lease, Stop};
 use super::candidates;
 use super::frame::{FrameKind, FrameReader, PendingFrame, WireError, data_parts};
 use super::item::{ItemSink, ItemSource};
 use super::protocol::{Accepted, CancelReason, Control};
 use super::service::{Decision, Emit, Job, select_sources};
 use super::{
-    Connection, Endpoint, Failure, Incoming, IncomingItem, OutgoingItem, RejectReason,
+    Connection, Endpoint, Failure, Incoming, IncomingItem, Offer, OutgoingItem, RejectReason,
     TransferEvent, TransferSide, TransferState,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, split};
+use tokio::io::{AsyncRead, AsyncWrite, split};
 use tokio::sync::oneshot;
-use tokio::time::timeout;
-use uuid::Uuid;
 
 mod ending;
+use ending::FrameWriter;
 pub(super) use ending::SessionError;
 
-// 对端停止读取时，写帧或关闭流也必须能结束。超时后弃用整个连接。
-const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-
-async fn write_frame(
-    stream: &mut (impl AsyncWrite + Unpin),
-    mut frame: PendingFrame,
-) -> io::Result<()> {
-    timeout(WRITE_TIMEOUT, frame.write_to(stream)).await?
-}
-
-async fn write_control(stream: &mut (impl AsyncWrite + Unpin), message: Control) -> io::Result<()> {
-    write_frame(stream, PendingFrame::control(&message)?).await
-}
-
-async fn close(mut stream: impl AsyncWrite + Unpin) {
-    let _ = timeout(WRITE_TIMEOUT, stream.shutdown()).await;
-}
+type Outcome = Result<TransferState, SessionError>;
+type Sources = Vec<Box<dyn AsyncRead + Unpin + Send>>;
 
 async fn read_control(
     reader: &mut FrameReader,
@@ -84,7 +68,7 @@ impl Receipts {
 #[derive(Default)]
 struct ReceiptQueue {
     indices: VecDeque<u32>,
-    frame: Option<PendingFrame>,
+    last_index: Option<u32>,
 }
 
 impl ReceiptQueue {
@@ -96,19 +80,17 @@ impl ReceiptQueue {
         self.indices.is_empty()
     }
 
-    fn started(&self) -> bool {
-        self.frame.as_ref().is_some_and(PendingFrame::started)
-    }
-
-    async fn write_one(&mut self, tx: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
-        let frame = match &mut self.frame {
-            Some(frame) => frame,
-            slot => slot.insert(PendingFrame::control(&Control::ItemReceived {
-                index: self.indices[0],
-            })?),
-        };
-        frame.write_to(tx).await?;
-        self.frame = None;
+    async fn write_one(&mut self, tx: &mut FrameWriter<impl AsyncWrite + Unpin>) -> io::Result<()> {
+        if tx.is_idle() {
+            let index = self.indices[0];
+            let frame = PendingFrame::control(&Control::ItemReceived { index })?;
+            if self.last_index == Some(index) {
+                tx.begin_terminal(frame);
+            } else {
+                tx.begin(frame);
+            }
+        }
+        tx.flush_frame().await?;
         self.indices.pop_front();
         Ok(())
     }
@@ -116,7 +98,7 @@ impl ReceiptQueue {
     /// 读流或落地端挂起时继续写回执。切换方向不会重启读写操作。
     async fn drive<T>(
         &mut self,
-        tx: &mut (impl AsyncWrite + Unpin),
+        tx: &mut FrameWriter<impl AsyncWrite + Unpin>,
         operation: impl Future<Output = T>,
     ) -> Result<T, Failure> {
         tokio::pin!(operation);
@@ -131,22 +113,15 @@ impl ReceiptQueue {
     }
 }
 
-/// 一条连接始终只有一个读游标和一个写者。半帧被打断后直接释放连接。
+/// 一条连接始终只有一个读游标和一个写者。
 pub(super) struct DataSession<R, W> {
     frames: FrameReader,
     rx: R,
-    tx: W,
+    tx: FrameWriter<W>,
     receipts: Receipts,
     queue: ReceiptQueue,
     next_data: Option<(u32, u64)>,
     buffered: Option<Vec<u8>>,
-    closing: Closing,
-}
-
-enum Closing {
-    Graceful,
-    ResumeCancel(PendingFrame),
-    Abort,
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
@@ -154,50 +129,55 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         Self {
             frames,
             rx,
-            tx,
+            tx: FrameWriter::new(tx),
             receipts: Receipts::default(),
             queue: ReceiptQueue::default(),
             next_data: None,
             buffered: None,
-            closing: Closing::Graceful,
         }
     }
 
-    pub(super) async fn close(mut self) {
-        match self.closing {
-            Closing::Abort => return,
-            Closing::ResumeCancel(frame) => {
-                if write_frame(&mut self.tx, frame).await.is_err() {
-                    return;
-                }
-            }
-            Closing::Graceful => {}
+    pub(super) async fn close(self) {
+        self.end(None).await;
+    }
+
+    async fn end(self, notice: Option<CancelReason>) {
+        self.tx.end(notice).await;
+    }
+
+    async fn write_offer(
+        &mut self,
+        lease: &mut Lease,
+        frame: PendingFrame,
+    ) -> Result<io::Result<()>, Stop> {
+        self.tx.begin(frame);
+        let result = lease.race(self.tx.flush_with_timeout()).await;
+        if !matches!(&result, Ok(Ok(()))) {
+            // 首帧未刷新时，对端还没有可以取消的会话。
+            self.tx.abort();
         }
-        close(self.tx).await;
+        result
+    }
+
+    fn begin_reject(&mut self, reason: RejectReason) -> Result<(), Failure> {
+        let frame = PendingFrame::control(&Control::Reject { reason }).map_err(Failure::Io)?;
+        self.tx.begin_terminal(frame);
+        Ok(())
+    }
+
+    async fn reject_invalid(&mut self) {
+        if self.begin_reject(RejectReason::Invalid).is_ok() {
+            let _ = self.tx.flush_with_timeout().await;
+        }
     }
 
     async fn fail(&mut self, failure: Failure) -> SessionError {
-        if self.queue.started() {
-            self.closing = Closing::Abort;
-        }
         let reason = match failure {
             Failure::Storage(_) => CancelReason::Storage,
             Failure::Protocol => CancelReason::Protocol,
             _ => return failure.into(),
         };
-        if matches!(self.closing, Closing::Graceful)
-            && let Ok(mut frame) = PendingFrame::control(&Control::Cancel { reason })
-        {
-            // 对端不读时也应立即释放源或落地端并报告原始错误。
-            self.closing = tokio::select! {
-                biased;
-                result = frame.write_to(&mut self.tx) => match result {
-                    Ok(()) => Closing::Graceful,
-                    Err(_) => Closing::Abort,
-                },
-                _ = std::future::ready(()) => Closing::ResumeCancel(frame),
-            };
-        }
+        self.tx.try_notice(reason).await;
         failure.into()
     }
 
@@ -210,22 +190,18 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         }
     }
 
-    async fn write_guarded(&mut self, mut frame: PendingFrame) -> Result<(), SessionError> {
+    async fn write_guarded(&mut self, frame: PendingFrame) -> Result<(), SessionError> {
+        self.tx.begin(frame);
+        self.flush_guarded().await
+    }
+
+    async fn flush_guarded(&mut self) -> Result<(), SessionError> {
         tokio::select! {
             biased;
             message = self.receipts.read_until(&mut self.frames, &mut self.rx, None) => {
-                if frame.started() {
-                    self.closing = Closing::Abort;
-                }
                 Err(self.unexpected(message).await)
             }
-            result = timeout(WRITE_TIMEOUT, frame.write_to(&mut self.tx)) => {
-                let result = result.unwrap_or_else(|e| Err(e.into()));
-                if result.is_err() {
-                    self.closing = Closing::Abort;
-                }
-                Ok(result.map_err(Failure::Io)?)
-            }
+            result = self.tx.flush_with_timeout() => Ok(result.map_err(Failure::Io)?),
         }
     }
 
@@ -242,11 +218,6 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         &mut self,
         items: Vec<(u32, OutgoingItem)>,
     ) -> Result<(), SessionError> {
-        let result = self.send_all(items).await;
-        self.finish_batch(result).await
-    }
-
-    async fn send_all(&mut self, items: Vec<(u32, OutgoingItem)>) -> Result<(), SessionError> {
         self.receipts.pending = items.iter().map(|(i, item)| (*i, item.size == 0)).collect();
         for (index, item) in items {
             if item.size != 0 {
@@ -321,27 +292,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         &mut self,
         items: Vec<(IncomingItem, u64)>,
     ) -> Result<(), SessionError> {
-        let result = self.receive_all(items).await;
-        self.finish_batch(result).await
-    }
-
-    async fn finish_batch(&mut self, result: Result<(), SessionError>) -> Result<(), SessionError> {
-        if result.is_err() {
-            // 对端可能已停读。只在帧边界尝试关闭一次，不续写队列或受阻的取消帧。
-            if !self.queue.started() && matches!(self.closing, Closing::Graceful) {
-                tokio::select! {
-                    biased;
-                    _ = self.tx.shutdown() => {}
-                    _ = std::future::ready(()) => {}
-                }
-            }
-            self.queue = ReceiptQueue::default();
-            self.closing = Closing::Abort;
-        }
-        result
-    }
-
-    async fn receive_all(&mut self, items: Vec<(IncomingItem, u64)>) -> Result<(), SessionError> {
+        self.queue.last_index = items.last().map(|(item, _)| item.index);
         let next_data = |rest: &[(IncomingItem, u64)]| {
             rest.iter()
                 .find(|(_, size)| *size != 0)
@@ -473,34 +424,59 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
 }
 
 pub(super) async fn outbound(ep: Arc<Endpoint>, job: Job, emit: Emit) {
-    let transfer_id = job.offer.transfer_id;
+    let Job {
+        mut lease,
+        target_id,
+        candidates,
+        offer,
+        frame,
+        sources,
+    } = job;
+    let transfer_id = offer.transfer_id;
     let report = |state| emit(TransferEvent::State { transfer_id, state });
     report(TransferState::Connecting);
-    let connection =
-        candidates::connect_first(&job.candidates, |addr| ep.connect(&job.target_id, addr)).await;
-    let conn = match connection {
-        Err(e) => {
-            drop(job);
-            report(TransferState::Failed(Failure::Connect(e)));
-            return;
+    let mut session = None;
+    let result = async {
+        let connection = lease
+            .race(candidates::connect_first(&candidates, |addr| {
+                ep.connect(&target_id, addr)
+            }))
+            .await;
+        drop(ep);
+        let conn = match connection? {
+            Ok(conn) => conn,
+            Err(e) => return Ok(Err(Failure::Connect(e).into())),
+        };
+        let (rx, tx) = split(conn.into_parts().1);
+        let session = session.insert(DataSession::new(FrameReader::default(), rx, tx));
+        if let Err(e) = session.write_offer(&mut lease, frame).await? {
+            return Ok(Err(Failure::Io(e).into()));
         }
-        Ok(conn) => conn,
-    };
-    let (rx, tx) = split(conn.into_parts().1);
-    let mut session = DataSession::new(FrameReader::default(), rx, tx);
-    let result = send_offer(&mut session, job, report).await;
-    report(result.unwrap_or_else(|e| e.into_state(TransferSide::Receiver)));
-    session.close().await;
+        lease
+            .race(send_after_offer(session, offer, sources, &report))
+            .await
+    }
+    .await;
+    finish(
+        lease,
+        result,
+        TransferSide::Sender,
+        report,
+        async move |notice| {
+            if let Some(session) = session {
+                session.end(notice).await;
+            }
+        },
+    )
+    .await;
 }
 
-async fn send_offer(
+async fn send_after_offer(
     session: &mut DataSession<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
-    job: Job,
+    offer: Offer,
+    sources: Sources,
     report: impl Fn(TransferState),
-) -> Result<TransferState, SessionError> {
-    write_frame(&mut session.tx, job.frame)
-        .await
-        .map_err(Failure::Io)?;
+) -> Outcome {
     report(TransferState::Waiting);
     let items = match read_control(&mut session.frames, &mut session.rx).await {
         Ok(Control::Reject { reason }) => return Ok(TransferState::Rejected(reason)),
@@ -510,7 +486,7 @@ async fn send_offer(
     if items.is_empty() {
         return Ok(TransferState::Rejected(RejectReason::Declined));
     }
-    let selected = match select_sources(job.offer, job.sources, items) {
+    let selected = match select_sources(offer, sources, items) {
         Ok(items) => items,
         Err(e) => return Err(session.fail(e).await),
     };
@@ -519,23 +495,41 @@ async fn send_offer(
     Ok(TransferState::Completed)
 }
 
-pub(super) async fn inbound(conn: Connection, emit: Emit) {
+pub(super) async fn inbound(conn: Connection, emit: Emit, active: Active) {
     let (peer_id, stream) = conn.into_parts();
     let (rx, tx) = split(stream);
     let mut session = DataSession::new(FrameReader::default(), rx, tx);
-    let result = receive(&mut session, peer_id, &emit).await;
-    if let Some((transfer_id, state)) = result {
-        emit(TransferEvent::State { transfer_id, state });
-    }
-    session.close().await;
+    let Some((request, decision)) = read_offer(&mut session, peer_id).await else {
+        session.close().await;
+        return;
+    };
+    let transfer_id = request.offer.transfer_id;
+    let Some(mut lease) = active.register(transfer_id) else {
+        drop((request, decision));
+        session.reject_invalid().await;
+        session.close().await;
+        return;
+    };
+    let report = |state| emit(TransferEvent::State { transfer_id, state });
+    report(TransferState::Waiting);
+    emit(TransferEvent::Incoming(request));
+    let result = lease.race(receive(&mut session, decision, &report)).await;
+    finish(
+        lease,
+        result,
+        TransferSide::Receiver,
+        report,
+        async move |notice| {
+            session.end(notice).await;
+        },
+    )
+    .await;
 }
 
-/// 只有整单通过校验并进入 Waiting 后，才有向调用方报告的终态。
-async fn receive(
+async fn read_offer(
     session: &mut DataSession<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
     peer_id: String,
-    emit: &Emit,
-) -> Option<(Uuid, TransferState)> {
+) -> Option<(Incoming, oneshot::Receiver<Decision>)> {
     let offer = match read_control(&mut session.frames, &mut session.rx).await {
         Ok(Control::Offer(offer)) => offer,
         other => {
@@ -543,71 +537,89 @@ async fn receive(
             return None;
         }
     };
-    let transfer_id = offer.transfer_id;
     let (reply, decision) = oneshot::channel();
-    let request = match Incoming::new(peer_id, offer, reply) {
-        Ok(request) => request,
+    match Incoming::new(peer_id, offer, reply) {
+        Ok(request) => Some((request, decision)),
         Err(WireError::Invalid) => {
-            let _ = write_control(
-                &mut session.tx,
-                Control::Reject {
-                    reason: RejectReason::Invalid,
-                },
-            )
-            .await;
-            return None;
+            session.reject_invalid().await;
+            None
         }
         Err(e) => {
             session.unexpected(Err(e)).await;
-            return None;
+            None
         }
-    };
+    }
+}
 
-    emit(TransferEvent::State {
-        transfer_id,
-        state: TransferState::Waiting,
-    });
-    emit(TransferEvent::Incoming(request));
-
+async fn receive(
+    session: &mut DataSession<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
+    decision: oneshot::Receiver<Decision>,
+    report: impl Fn(TransferState),
+) -> Outcome {
     let decision = tokio::select! {
         biased;
         message = read_control(&mut session.frames, &mut session.rx) => {
-            return Some((transfer_id, session.unexpected(message).await.into_state(TransferSide::Sender)));
+            return Err(session.unexpected(message).await);
         }
         result = decision => result,
     };
-    let end = match decision {
+    match decision {
         Ok(Decision::Decline) => {
             let reason = RejectReason::Declined;
-            match write_control(&mut session.tx, Control::Reject { reason }).await {
-                Ok(()) => TransferState::Rejected(reason),
-                Err(e) => TransferState::Failed(Failure::Io(e)),
-            }
+            session.begin_reject(reason)?;
+            session.flush_guarded().await?;
+            Ok(TransferState::Rejected(reason))
         }
         Ok(Decision::Accept(items)) => {
-            let result = async {
-                let accepted = items
-                    .iter()
-                    .map(|(item, _)| Accepted {
-                        index: item.index,
-                        offset: 0,
-                    })
-                    .collect();
-                session.send_accept(accepted).await?;
-                emit(TransferEvent::State {
-                    transfer_id,
-                    state: TransferState::Receiving,
-                });
-                session.receive_items(items).await?;
-                Ok(TransferState::Completed)
-            }
-            .await;
-            result.unwrap_or_else(|e: SessionError| e.into_state(TransferSide::Sender))
+            let accepted = items
+                .iter()
+                .map(|(item, _)| Accepted {
+                    index: item.index,
+                    offset: 0,
+                })
+                .collect();
+            session.send_accept(accepted).await?;
+            report(TransferState::Receiving);
+            session.receive_items(items).await?;
+            Ok(TransferState::Completed)
         }
-        Err(_) => TransferState::Failed(Failure::DecisionDropped),
+        Err(_) => Err(Failure::DecisionDropped.into()),
+    }
+}
+
+async fn finish(
+    mut lease: Lease,
+    result: Result<Outcome, Stop>,
+    side: TransferSide,
+    report: impl FnOnce(TransferState),
+    end: impl AsyncFnOnce(Option<CancelReason>),
+) {
+    lease.seal();
+    let peer = match side {
+        TransferSide::Sender => TransferSide::Receiver,
+        TransferSide::Receiver => TransferSide::Sender,
     };
-    Some((transfer_id, end))
+    let (state, notice, ack) = match result {
+        Ok(result) => (result.unwrap_or_else(|e| e.into_state(peer)), None, None),
+        Err(Stop::User(ack)) => {
+            let reason = CancelReason::User;
+            (
+                TransferState::Cancelled { by: side, reason },
+                Some(reason),
+                Some(ack),
+            )
+        }
+    };
+    report(state);
+    end(notice).await;
+    drop(lease);
+    if let Some(ack) = ack {
+        let _ = ack.send(());
+    }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cancel_local;

@@ -1,3 +1,4 @@
+use super::cancel::{Active, Lease};
 use super::frame::{PendingFrame, WireError};
 use super::protocol::{Accepted, CancelReason, Control};
 use super::{
@@ -133,6 +134,7 @@ pub enum Failure {
 pub(super) type Emit = Arc<dyn Fn(TransferEvent) + Send + Sync>;
 
 pub(super) struct Job {
+    pub(super) lease: Lease,
     pub(super) target_id: String,
     pub(super) candidates: Vec<SocketAddrV4>,
     pub(super) offer: Offer,
@@ -170,6 +172,7 @@ pub struct TransferService {
     name: String,
     platform: Platform,
     jobs: mpsc::Sender<Job>,
+    active: Active,
     driver: JoinHandle<()>,
 }
 
@@ -183,12 +186,14 @@ impl TransferService {
     ) -> io::Result<Self> {
         let ep = Arc::new(Endpoint::start(runtime, identity, config)?);
         let (jobs, receiver) = mpsc::channel(1);
+        let active = Active::new();
         Ok(Self {
             port: ep.port(),
             name: identity.display_name(),
             platform: identity.platform(),
             jobs,
-            driver: runtime.spawn(run(ep, receiver, Arc::new(on_event))),
+            driver: runtime.spawn(run(ep, receiver, Arc::new(on_event), active.clone())),
+            active,
         })
     }
 
@@ -247,17 +252,30 @@ impl TransferService {
         let Control::Offer(offer) = message else {
             unreachable!()
         };
-        self.jobs
-            .send(Job {
-                target_id: target_id.to_owned(),
-                candidates,
-                offer,
-                frame,
-                sources,
-            })
+        let permit = self
+            .jobs
+            .reserve()
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        let lease = self
+            .active
+            .register(transfer_id)
+            .ok_or(io::ErrorKind::AlreadyExists)?;
+        permit.send(Job {
+            lease,
+            target_id: target_id.to_owned(),
+            candidates,
+            offer,
+            frame,
+            sources,
+        });
         Ok(transfer_id)
+    }
+
+    /// 按 ID 请求用户取消。返回 true 表示本端已取消并完成清理。
+    /// 对端收到完整取消帧后，才会报告取消。
+    pub async fn cancel(&self, transfer_id: Uuid) -> bool {
+        self.active.cancel(transfer_id).await
     }
 }
 
@@ -267,7 +285,7 @@ impl Drop for TransferService {
     }
 }
 
-async fn run(ep: Arc<Endpoint>, mut jobs: mpsc::Receiver<Job>, emit: Emit) {
+async fn run(ep: Arc<Endpoint>, mut jobs: mpsc::Receiver<Job>, emit: Emit, active: Active) {
     let mut sessions = JoinSet::new();
     // accept 还包含 TLS 握手。出站入队、回收会话都不能打断它。
     let accept = ep.accept();
@@ -276,7 +294,7 @@ async fn run(ep: Arc<Endpoint>, mut jobs: mpsc::Receiver<Job>, emit: Emit) {
         tokio::select! {
             result = &mut accept => {
                 if let Ok(conn) = result {
-                    sessions.spawn(session::inbound(conn, emit.clone()));
+                    sessions.spawn(session::inbound(conn, emit.clone(), active.clone()));
                 }
                 accept.set(ep.accept());
             }

@@ -6,7 +6,7 @@ use super::{
     Connection, Endpoint, Failure, Incoming, IncomingItem, OutgoingItem, RejectReason,
     TransferEvent, TransferState,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -76,12 +76,64 @@ impl Receipts {
     }
 }
 
+/// 队列只存已完成的序号。队首帧跨短写和刷新保留，成功后才出队。
+#[derive(Default)]
+struct ReceiptQueue {
+    indices: VecDeque<u32>,
+    frame: Option<PendingFrame>,
+}
+
+impl ReceiptQueue {
+    fn push(&mut self, index: u32) {
+        self.indices.push_back(index);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
+    fn started(&self) -> bool {
+        self.frame.as_ref().is_some_and(PendingFrame::started)
+    }
+
+    async fn write_one(&mut self, tx: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+        let frame = match &mut self.frame {
+            Some(frame) => frame,
+            slot => slot.insert(PendingFrame::control(&Control::ItemReceived {
+                index: self.indices[0],
+            })?),
+        };
+        frame.write_to(tx).await?;
+        self.frame = None;
+        self.indices.pop_front();
+        Ok(())
+    }
+
+    /// 读流或落地端挂起时继续写回执。切换方向不会重启读写操作。
+    async fn drive<T>(
+        &mut self,
+        tx: &mut (impl AsyncWrite + Unpin),
+        operation: impl Future<Output = T>,
+    ) -> Result<T, Failure> {
+        tokio::pin!(operation);
+        while !self.is_empty() {
+            tokio::select! {
+                biased;
+                result = &mut operation => return Ok(result),
+                result = self.write_one(tx) => result.map_err(Failure::Io)?,
+            }
+        }
+        Ok(operation.await)
+    }
+}
+
 /// 一条连接始终只有一个读游标和一个写者。半帧被打断后直接释放连接。
 pub(super) struct DataSession<R, W> {
     frames: FrameReader,
     rx: R,
     tx: W,
     receipts: Receipts,
+    queue: ReceiptQueue,
     next_data: Option<(u32, u64)>,
     buffered: Option<Vec<u8>>,
     closing: Closing,
@@ -100,6 +152,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
             rx,
             tx,
             receipts: Receipts::default(),
+            queue: ReceiptQueue::default(),
             next_data: None,
             buffered: None,
             closing: Closing::Graceful,
@@ -120,6 +173,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
     }
 
     async fn fail(&mut self, failure: Failure) -> Failure {
+        if self.queue.started() {
+            self.closing = Closing::Abort;
+        }
         let reason = match failure {
             Failure::Storage(_) => CancelReason::Storage,
             Failure::Protocol => CancelReason::Protocol,
@@ -128,7 +184,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         if matches!(self.closing, Closing::Graceful)
             && let Ok(mut frame) = PendingFrame::control(&Control::Cancel { reason })
         {
-            // 对端不读时也应立即释放源或落地端并报告原始错误。关闭时续写同一帧。
+            // 对端不读时也应立即释放源或落地端并报告原始错误。
             self.closing = tokio::select! {
                 biased;
                 result = frame.write_to(&mut self.tx) => match result {
@@ -187,6 +243,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         &mut self,
         items: Vec<(u32, OutgoingItem)>,
     ) -> Result<(), Failure> {
+        let result = self.send_all(items).await;
+        self.finish_batch(result).await
+    }
+
+    async fn send_all(&mut self, items: Vec<(u32, OutgoingItem)>) -> Result<(), Failure> {
         self.receipts.pending = items.iter().map(|(i, item)| (*i, item.size == 0)).collect();
         for (index, item) in items {
             if item.size != 0 {
@@ -237,8 +298,8 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
     ) -> Result<(), Failure> {
         tokio::select! {
             biased;
-            started = self.frames.wait_start(&mut self.rx) => {
-                if let Err(e) = started {
+            started = self.queue.drive(&mut self.tx, self.frames.wait_start(&mut self.rx)) => {
+                if let Err(e) = started? {
                     return Err(self.unexpected(Err(e)).await);
                 }
                 self.check_partial().await
@@ -250,21 +311,38 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         }
     }
 
-    async fn write_response(&mut self, message: Control) -> Result<(), Failure> {
-        let frame = PendingFrame::control(&message).map_err(Failure::Io)?;
+    pub(super) async fn send_accept(&mut self, items: Vec<Accepted>) -> Result<(), Failure> {
+        let frame = PendingFrame::control(&Control::Accept { items }).map_err(Failure::Io)?;
         self.guard_boundary(std::future::ready(Ok(()))).await?;
         self.write_guarded(frame).await?;
         self.check_partial().await
-    }
-
-    pub(super) async fn send_accept(&mut self, items: Vec<Accepted>) -> Result<(), Failure> {
-        self.write_response(Control::Accept { items }).await
     }
 
     pub(super) async fn receive_items(
         &mut self,
         items: Vec<(IncomingItem, u64)>,
     ) -> Result<(), Failure> {
+        let result = self.receive_all(items).await;
+        self.finish_batch(result).await
+    }
+
+    async fn finish_batch(&mut self, result: Result<(), Failure>) -> Result<(), Failure> {
+        if result.is_err() {
+            // 对端可能已停读。只在帧边界尝试关闭一次，不续写队列或受阻的取消帧。
+            if !self.queue.started() && matches!(self.closing, Closing::Graceful) {
+                tokio::select! {
+                    biased;
+                    _ = self.tx.shutdown() => {}
+                    _ = std::future::ready(()) => {}
+                }
+            }
+            self.queue = ReceiptQueue::default();
+            self.closing = Closing::Abort;
+        }
+        result
+    }
+
+    async fn receive_all(&mut self, items: Vec<(IncomingItem, u64)>) -> Result<(), Failure> {
         let next_data = |rest: &[(IncomingItem, u64)]| {
             rest.iter()
                 .find(|(_, size)| *size != 0)
@@ -281,15 +359,37 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
             self.receive_body(ItemSink::new(item, size)).await?;
             self.send_receipt(index).await?;
         }
-        Ok(())
+        while !self.queue.is_empty() {
+            tokio::select! {
+                biased;
+                message = read_control(&mut self.frames, &mut self.rx) => {
+                    return Err(self.unexpected(message).await);
+                }
+                written = self.queue.write_one(&mut self.tx) => written.map_err(Failure::Io)?,
+            }
+        }
+        self.check_partial().await
     }
 
     async fn read_data(&mut self) -> Result<Vec<u8>, Failure> {
-        match self.frames.read(&mut self.rx).await {
+        let read = self.frames.read(&mut self.rx);
+        match self.queue.drive(&mut self.tx, read).await? {
             Ok(body) if body[0] == 1 => Ok(body),
             Ok(body) => Err(self.unexpected(Control::decode(&body)).await),
             Err(e) => Err(self.unexpected(Err(e)).await),
         }
+    }
+
+    // 上一项还没发布时，至多保留下一个非空条目的首帧。
+    async fn preview_next(&mut self, index: u32, size: u64) -> Result<(), Failure> {
+        if self.buffered.is_none() {
+            let body = self.read_data().await?;
+            if !data_parts(&body).is_ok_and(|(i, data)| i == index && data.len() as u64 <= size) {
+                return Err(self.fail(Failure::Protocol).await);
+            }
+            self.buffered = Some(body);
+        }
+        Ok(())
     }
 
     pub(super) async fn receive_body(&mut self, mut sink: ItemSink) -> Result<(), Failure> {
@@ -306,7 +406,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
             let result = tokio::select! {
                 biased;
                 result = &mut write => result,
-                kind = self.frames.read_kind(&mut self.rx) => match kind {
+                kind = self.queue.drive(&mut self.tx, self.frames.read_kind(&mut self.rx)) => match kind? {
                     Ok(FrameKind::Data { payload_len }) => {
                         if data_parts(&body).is_ok_and(|(_, current)| {
                             let limit = match remaining - current.len() as u64 {
@@ -315,7 +415,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
                             };
                             payload_len as u64 <= limit
                         }) {
-                            write.await
+                            self.queue.drive(&mut self.tx, write).await?
                         } else {
                             Err(Failure::Protocol)
                         }
@@ -335,18 +435,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         let Some((index, size)) = self.next_data else {
             return self.guard_boundary(sink.finish()).await;
         };
-        // 已到达的下一帧必须属于下一个非空条目。半帧由 reader 保留，不妨碍发布和回执。
+        // 半帧由 reader 保留，不妨碍发布和回执。
         let finish = sink.finish();
         tokio::pin!(finish);
         let result = tokio::select! {
             biased;
-            body = self.read_data(), if self.buffered.is_none() => {
-                let body = body?;
-                if !data_parts(&body).is_ok_and(|(i, data)| i == index && data.len() as u64 <= size) {
-                    return Err(self.fail(Failure::Protocol).await);
-                }
-                self.buffered = Some(body);
-                finish.await
+            preview = self.preview_next(index, size) => {
+                preview?;
+                self.queue.drive(&mut self.tx, finish).await?
             }
             result = &mut finish => result,
         };
@@ -357,13 +453,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
     }
 
     pub(super) async fn send_receipt(&mut self, index: u32) -> Result<(), Failure> {
-        let receipt = Control::ItemReceived { index };
-        if self.next_data.is_some() {
-            write_control(&mut self.tx, receipt)
-                .await
-                .map_err(Failure::Io)
-        } else {
-            self.write_response(receipt).await
+        self.queue.push(index);
+        tokio::select! {
+            biased;
+            result = self.queue.write_one(&mut self.tx) => result.map_err(Failure::Io),
+            _ = std::future::ready(()) => Ok(()),
         }
     }
 }

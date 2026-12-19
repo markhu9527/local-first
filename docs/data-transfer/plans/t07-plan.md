@@ -119,7 +119,7 @@
 - Consumes　Task 1 的 `select_sources`、`send_items` 和 Task 2 的 `send_accept`、`receive_items`。沿用 `PendingFrame::control(value: &impl Serialize) -> io::Result<Self>`、`started(&self) -> bool`、`async fn write_to(&mut self, w: &mut (impl AsyncWrite + Unpin)) -> io::Result<()>`。
 - Produces　`session.rs` 私有 `ReceiptQueue`，提供 `fn push(&mut self, index: u32)`、`fn is_empty(&self) -> bool`、`async fn write_one(&mut self, tx: &mut (impl AsyncWrite + Unpin)) -> io::Result<()>`。会话结束条件包括队列和在写帧均空。
 
-- [ ] **Step 1　用有界流制造背压。** 以 `tokio::join!` 并发驱动两端和读写探针，按实际读写字节统计帧。
+- [x] **Step 1　用有界流制造背压。** 以 `tokio::join!` 并发驱动两端和读写探针，按实际读写字节统计帧。
 
 | 测试 | 输入与断言 |
 | --- | --- |
@@ -127,12 +127,12 @@
 | `abort_partial_receipt` | 同样容量，选 `[0,2,3,4]`。发完 0，等其回执写满 16 字节，保持不读，给 2 一字节后发 4。会话应先返回 `assert!(matches!(result, Err(Failure::Protocol)))`、`assert_eq!(discarded_indices, [2,3,4])`。释放连接后读至 EOF，`assert_eq!(wire.len(), 16)`，没有拼入取消帧。 |
 | `large_duplex` | 26_000 个文字项，前 25_999 项为空，末项 65_539 字节。T05 分帧编解码 `offer` 和反序全选 `accept`，分别验 `assert!(body_len <= 1_048_576)`。确认后用 `duplex(256)` 对接两端 `DataSession`，先用 `oneshot` 暂停两端读取，等数据和回执两个 `poll_write` 都返回 `Pending`，`assert!(data_blocked && receipt_blocked)` 再同时放行。验 `assert!(sent.is_ok() && received.is_ok())`、`assert_eq!((finished, ack_count), (26_000,26_000))`、`assert_eq!(data_lengths, [65_536,3])`、`assert_eq!(published_last, input_last)`，零长源均未读。 |
 
-- [ ] **Step 2　验证红灯。** Run `cargo test --locked -p local-first-core --lib transfer::multi_tests::pressure::`。Expected 为逐项等待回执写完的实现卡在首个回执，前两例触发外层超时。
-- [ ] **Step 3　实现 `ReceiptQueue`。** `send_receipt` 将完成序号放入 `VecDeque<u32>`，立即尝试推进队首一次，挂起即交还会话。只为队首编码一个 `Control::ItemReceived { index }`，将 `PendingFrame` 跨轮保留，全部写完并刷新才出队。26_000 项的序号净占 104_000 字节，逐帧缓存完整回执约 1.08 MB。队列至多为获准数，不给每项分配数据块、任务或已编码帧。
-- [ ] **Step 4　并发推进两个方向。** 借用互不重叠的 reader、落地端、队列和写半端。在等数据、写落地端和 `finish` 时用 `tokio::select!` 同时驱动非空队列的 `write_one`。固定当前操作，短写和刷新从原进度继续。回执卡住仍可收后项，数据卡住仍可送回执。末项完成后继续监听异常入站并排空回执再返回。禁止用两个独占 `&mut self` 的方法互相等待。
-- [ ] **Step 5　统一失败出口。** 停止入队，丢弃尚未发送的回执。仅在帧边界尽力发送一次 `cancel(protocol)` 或 `cancel(storage)`。已有短写无法完成，或错误出口写入、关闭受阻时，直接释放连接，保留原始错误。收到对端取消不回送。停滞检测交由 T10。
-- [ ] **Step 6　验证绿灯。** 重跑 Step 2 和 `cargo test --locked -p local-first-core --lib transfer::multi_tests::`。Expected 为三项背压测试通过，多条目测试共 14 项，`0 failed`，无超时。
-- [ ] **Step 7　提交点 `双向背压下持续收发数据和回执`。** 执行以下回归。Expected 为逐条退出 0，T04～T07 测试实际运行且 `0 failed`，格式和空白检查无输出，Clippy 无新增警告。对照起始状态向用户回传本项差异、实测结果和未验证项，供统一审阅和 Grok 评测。
+- [x] **Step 2　验证红灯。** Run `cargo test --locked -p local-first-core --lib transfer::multi_tests::pressure::`。Expected 为逐项等待回执写完的实现卡在首个回执，前两例触发外层超时。
+- [x] **Step 3　实现 `ReceiptQueue`。** `send_receipt` 将完成序号放入 `VecDeque<u32>`，立即尝试推进队首一次，挂起即交还会话。只为队首编码一个 `Control::ItemReceived { index }`，将 `PendingFrame` 跨轮保留，全部写完并刷新才出队。26_000 项的序号净占 104_000 字节，逐帧缓存完整回执约 1.08 MB。队列至多为获准数，不给每项分配数据块、任务或已编码帧。
+- [x] **Step 4　并发推进两个方向。** 借用互不重叠的 reader、落地端、队列和写半端。在等数据、写落地端和 `finish` 时用 `tokio::select!` 同时驱动非空队列的 `write_one`。固定当前操作，短写和刷新从原进度继续。回执卡住仍可收后项，数据卡住仍可送回执。末项完成后继续监听异常入站并排空回执再返回。禁止用两个独占 `&mut self` 的方法互相等待。
+- [x] **Step 5　统一失败出口。** 停止入队，丢弃尚未发送的回执。仅在帧边界尽力发送一次 `cancel(protocol)` 或 `cancel(storage)`。已有短写无法完成，或错误出口写入、关闭受阻时，直接释放连接，保留原始错误。收到对端取消不回送。停滞检测交由 T10。
+- [x] **Step 6　验证绿灯。** 重跑 Step 2 和 `cargo test --locked -p local-first-core --lib transfer::multi_tests::`。Expected 为三项背压测试通过，多条目测试共 14 项，`0 failed`，无超时。
+- [x] **Step 7　提交点 `双向背压下持续收发数据和回执`。** 执行以下回归。Expected 为逐条退出 0，T04～T07 测试实际运行且 `0 failed`，格式和空白检查无输出，Clippy 无新增警告。对照起始状态向用户回传本项差异、实测结果和未验证项，供统一审阅和 Grok 评测。
 
 ```powershell
 cargo test --locked -p local-first-core --lib transfer::

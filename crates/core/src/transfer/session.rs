@@ -1,11 +1,12 @@
 use super::frame::{FrameKind, FrameReader, PendingFrame, WireError, data_parts};
 use super::item::{ItemSink, ItemSource};
 use super::protocol::{Accepted, CancelReason, Control};
-use super::service::{Decision, Emit, Job};
+use super::service::{Decision, Emit, Job, select_sources};
 use super::{
     Connection, Endpoint, Failure, Incoming, OutgoingItem, RejectReason, TransferEvent,
     TransferState,
 };
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,11 +40,48 @@ async fn read_control(
     Control::decode(&reader.read(stream).await?)
 }
 
+#[derive(Default)]
+struct Receipts {
+    // 只保留尚未回执的条目，值为 true 表示无需数据帧。
+    pending: BTreeMap<u32, bool>,
+    sent_through: Option<u32>,
+    at_frame_start: Option<u32>,
+}
+
+impl Receipts {
+    /// 发送期间持续收取有效回执，只有遇到异常或等到指定序号才返回。
+    async fn read_until(
+        &mut self,
+        frames: &mut FrameReader,
+        rx: &mut (impl AsyncRead + Unpin),
+        target: Option<u32>,
+    ) -> Result<Control, WireError> {
+        loop {
+            // 半帧可能跨过多次短写甚至多个条目，须沿用首字节到达时的上限。
+            if !frames.has_partial() {
+                self.at_frame_start = self.sent_through;
+            }
+            let message = read_control(frames, rx).await?;
+            let Control::ItemReceived { index } = message else {
+                return Ok(message);
+            };
+            let zero = self.pending.remove(&index).ok_or(WireError::Protocol)?;
+            if !zero && self.at_frame_start < Some(index) {
+                return Err(WireError::Protocol);
+            }
+            if target == Some(index) {
+                return Ok(message);
+            }
+        }
+    }
+}
+
 /// 一条连接始终只有一个读游标和一个写者。半帧被打断后直接释放连接。
 pub(super) struct DataSession<R, W> {
     frames: FrameReader,
     rx: R,
     tx: W,
+    receipts: Receipts,
     closing: Closing,
 }
 
@@ -59,6 +97,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
             frames,
             rx,
             tx,
+            receipts: Receipts::default(),
             closing: Closing::Graceful,
         }
     }
@@ -115,7 +154,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
     async fn write_guarded(&mut self, mut frame: PendingFrame) -> Result<(), Failure> {
         tokio::select! {
             biased;
-            message = read_control(&mut self.frames, &mut self.rx) => {
+            message = self.receipts.read_until(&mut self.frames, &mut self.rx, None) => {
                 if frame.started() {
                     self.closing = Closing::Abort;
                 }
@@ -140,28 +179,49 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         Ok(())
     }
 
+    pub(super) async fn send_items(
+        &mut self,
+        items: Vec<(u32, OutgoingItem)>,
+    ) -> Result<(), Failure> {
+        self.receipts.pending = items.iter().map(|(i, item)| (*i, item.size == 0)).collect();
+        for (index, item) in items {
+            if item.size != 0 {
+                self.send_body(ItemSource::new(index, item)).await?;
+                self.receipts.sent_through = Some(index);
+            }
+        }
+        while let Some((&index, _)) = self.receipts.pending.first_key_value() {
+            self.expect_receipt(index).await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn send_body(&mut self, mut source: ItemSource) -> Result<(), Failure> {
-        loop {
-            // 最后一帧刷新后即可收到合法回执，不再用发送阶段的规则抢读。
-            let sending = source.remaining() != 0;
+        while source.remaining() != 0 {
+            // 有效回执在读分支内部消化，短读中的 next_frame 始终是同一个 future。
             let next = tokio::select! {
                 biased;
-                message = read_control(&mut self.frames, &mut self.rx), if sending => {
+                message = self.receipts.read_until(&mut self.frames, &mut self.rx, None) => {
                     return Err(self.unexpected(message).await);
                 }
                 result = source.next_frame() => result,
             };
             match next {
                 Ok(Some((frame, _))) => self.write_guarded(frame).await?,
-                Ok(None) => return self.check_partial().await,
+                Ok(None) => break,
                 Err(e) => return Err(self.fail(Failure::Storage(e)).await),
             }
         }
+        Ok(())
     }
 
     pub(super) async fn expect_receipt(&mut self, index: u32) -> Result<(), Failure> {
-        match read_control(&mut self.frames, &mut self.rx).await {
-            Ok(Control::ItemReceived { index: received }) if received == index => Ok(()),
+        match self
+            .receipts
+            .read_until(&mut self.frames, &mut self.rx, Some(index))
+            .await
+        {
+            Ok(Control::ItemReceived { .. }) => Ok(()),
             other => Err(self.unexpected(other).await),
         }
     }
@@ -261,7 +321,7 @@ pub(super) async fn outbound(ep: Arc<Endpoint>, job: Job, emit: Emit) {
 
 async fn send_offer(
     session: &mut DataSession<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
-    mut job: Job,
+    job: Job,
     report: impl Fn(TransferState),
 ) -> Result<TransferState, Failure> {
     write_frame(&mut session.tx, job.frame)
@@ -273,21 +333,15 @@ async fn send_offer(
         Ok(Control::Accept { items }) => items,
         other => return Err(session.unexpected(other).await),
     };
-    let ([item], [Accepted { index, offset: 0 }]) = (job.offer.items.as_slice(), items.as_slice())
-    else {
-        return Err(session.fail(Failure::Protocol).await);
-    };
-    if item.index != *index {
-        return Err(session.fail(Failure::Protocol).await);
+    if items.is_empty() {
+        return Ok(TransferState::Rejected(RejectReason::Declined));
     }
-    report(TransferState::Sending);
-    let outgoing = OutgoingItem {
-        kind: item.kind.clone(),
-        size: item.size,
-        source: job.sources.pop().expect("清单和数据源一一对应"),
+    let selected = match select_sources(job.offer, job.sources, items) {
+        Ok(items) => items,
+        Err(e) => return Err(session.fail(e).await),
     };
-    session.send_body(ItemSource::new(*index, outgoing)).await?;
-    session.expect_receipt(*index).await?;
+    report(TransferState::Sending);
+    session.send_items(selected).await?;
     Ok(TransferState::Completed)
 }
 

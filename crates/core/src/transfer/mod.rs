@@ -26,6 +26,8 @@ pub use service::{Failure, Incoming, OutgoingItem, TransferEvent, TransferServic
 #[cfg(test)]
 mod loopback_tests;
 #[cfg(test)]
+mod multi_tests;
+#[cfg(test)]
 mod request_tests;
 #[cfg(test)]
 mod single_tests;

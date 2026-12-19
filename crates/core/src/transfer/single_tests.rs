@@ -20,7 +20,7 @@ mod item;
 mod receive;
 mod send;
 
-async fn states(events: &mut Events, id: Uuid, count: usize) -> Vec<TransferState> {
+pub(super) async fn states(events: &mut Events, id: Uuid, count: usize) -> Vec<TransferState> {
     let mut result = Vec::new();
     for _ in 0..count {
         result.push(state(events, id).await);
@@ -29,7 +29,7 @@ async fn states(events: &mut Events, id: Uuid, count: usize) -> Vec<TransferStat
     result
 }
 
-async fn assert_pending(future: impl Future) {
+pub(super) async fn assert_pending(future: impl Future) {
     tokio::select! {
         biased;
         _ = future => panic!("操作应当挂起"),
@@ -37,7 +37,7 @@ async fn assert_pending(future: impl Future) {
     }
 }
 
-async fn assert_quiet(peer: &mut (impl AsyncRead + Unpin)) {
+pub(super) async fn assert_quiet(peer: &mut (impl AsyncRead + Unpin)) {
     assert_pending(peer.read_u8()).await;
 }
 
@@ -45,7 +45,7 @@ fn accept(index: u32, offset: u64) -> Value {
     json!({"type":"accept", "items":[{"index":index,"offset":offset}]})
 }
 
-fn receipt(index: u32) -> Value {
+pub(super) fn receipt(index: u32) -> Value {
     json!({"type":"itemReceived", "index":index})
 }
 
@@ -53,7 +53,7 @@ fn cancel(reason: &str) -> Value {
     json!({"type":"cancel","reason":reason})
 }
 
-async fn assert_cancel(peer: &mut (impl AsyncRead + Unpin), reason: &str) {
+pub(super) async fn assert_cancel(peer: &mut (impl AsyncRead + Unpin), reason: &str) {
     assert_eq!(read_json(peer).await, cancel(reason));
     assert_closed(peer).await;
 }
@@ -64,7 +64,7 @@ fn sample() -> Vec<u8> {
         .collect()
 }
 
-struct ReadProbe<R>(R, Arc<AtomicUsize>);
+pub(super) struct ReadProbe<R>(pub(super) R, pub(super) Arc<AtomicUsize>);
 
 impl<R: AsyncRead + Unpin> AsyncRead for ReadProbe<R> {
     fn poll_read(
@@ -81,12 +81,12 @@ impl<R: AsyncRead + Unpin> AsyncRead for ReadProbe<R> {
 }
 
 // 测试先等到 I/O 确实挂起，再由对端放行。
-struct Gate {
+pub(super) struct Gate {
     reached: Option<oneshot::Sender<()>>,
     release: oneshot::Receiver<()>,
 }
 
-fn gate() -> (Gate, oneshot::Receiver<()>, oneshot::Sender<()>) {
+pub(super) fn gate() -> (Gate, oneshot::Receiver<()>, oneshot::Sender<()>) {
     let (notify, reached) = oneshot::channel();
     let (release, wait) = oneshot::channel();
     (
@@ -110,8 +110,8 @@ impl Gate {
 }
 
 #[derive(Default)]
-struct Reads {
-    polls: AtomicUsize,
+pub(super) struct Reads {
+    pub(super) polls: AtomicUsize,
     bytes: AtomicUsize,
 }
 
@@ -141,7 +141,7 @@ impl<R: io::Read + Unpin> AsyncRead for Source<R> {
     }
 }
 
-fn source(
+pub(super) fn source(
     input: impl io::Read + Unpin + Send + 'static,
     size: u64,
     gate: Option<Gate>,
@@ -163,15 +163,15 @@ fn source(
 }
 
 #[derive(Default)]
-struct Writes {
-    written: usize,
-    published: Vec<u8>,
-    discarded: usize,
-    ends: Vec<&'static str>,
+pub(super) struct Writes {
+    pub(super) written: usize,
+    pub(super) published: Vec<u8>,
+    pub(super) discarded: usize,
+    pub(super) ends: Vec<&'static str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stage {
+pub(super) enum Stage {
     Write,
     Flush,
     Shutdown,
@@ -185,7 +185,7 @@ struct Sink {
     gates: VecDeque<(Stage, Gate)>,
 }
 
-fn sink(
+pub(super) fn sink(
     index: u32,
     fail: Option<Stage>,
     gates: VecDeque<(Stage, Gate)>,
@@ -256,6 +256,6 @@ impl Drop for Sink {
     }
 }
 
-fn data_body(index: u32, payload: &[u8]) -> Vec<u8> {
+pub(super) fn data_body(index: u32, payload: &[u8]) -> Vec<u8> {
     [&[1][..], &index.to_be_bytes(), payload].concat()
 }

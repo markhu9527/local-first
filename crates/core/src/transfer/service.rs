@@ -1,10 +1,11 @@
 use super::frame::PendingFrame;
-use super::protocol::Control;
+use super::protocol::{Accepted, Control};
 use super::{
     ConnectError, Endpoint, IncomingItem, Item, ItemKind, ListenConfig, Offer, RejectReason,
     session,
 };
 use crate::identity::{DeviceIdentity, Platform};
+use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddrV4;
 use std::num::NonZeroU16;
@@ -107,6 +108,30 @@ pub(super) struct Job {
     pub(super) offer: Offer,
     pub(super) frame: PendingFrame,
     pub(super) sources: Vec<Box<dyn AsyncRead + Unpin + Send>>,
+}
+
+/// 先校验整份答复，再交出按原序号排列的数据源。取走后重复选择也会失败。
+pub(super) fn select_sources(
+    offer: Offer,
+    sources: Vec<Box<dyn AsyncRead + Unpin + Send>>,
+    mut items: Vec<Accepted>,
+) -> Result<Vec<(u32, OutgoingItem)>, Failure> {
+    let mut available: BTreeMap<_, _> = offer
+        .items
+        .into_iter()
+        .zip(sources)
+        .map(|(Item { index, kind, size }, source)| (index, OutgoingItem { kind, size, source }))
+        .collect();
+    items.sort_unstable_by_key(|item| item.index);
+    items
+        .into_iter()
+        .map(|Accepted { index, offset }| {
+            if offset != 0 {
+                return Err(Failure::Protocol);
+            }
+            Ok((index, available.remove(&index).ok_or(Failure::Protocol)?))
+        })
+        .collect()
 }
 
 /// 在调用方的运行时上监听和发起传输。丢弃服务将中止驱动及其会话。

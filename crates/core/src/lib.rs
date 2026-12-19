@@ -2,6 +2,7 @@
 
 pub mod discovery;
 pub mod identity;
+pub mod transfer;
 
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")

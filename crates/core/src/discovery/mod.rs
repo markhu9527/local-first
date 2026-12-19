@@ -9,6 +9,7 @@ mod loopback_tests;
 
 use std::io::{self, ErrorKind};
 use std::net::Ipv4Addr;
+use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -17,9 +18,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::identity::DeviceIdentity;
+use crate::identity::{DeviceIdentity, Platform};
 use peers::PeerTable;
-use protocol::{Message, decode_packet, encode_announce, encode_goodbye};
+use protocol::{Announcement, Message, decode_packet, encode_announce, encode_goodbye};
 use transport::{DiscoverySocket, SOCKET_TIMEOUT, open_socket};
 
 const ANNOUNCE_INTERVAL: Duration = Duration::from_secs(3);
@@ -29,6 +30,8 @@ const EXPIRY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 pub struct DiscoveryConfig {
     pub interface: Ipv4Addr,
     pub port: u16,
+    /// 传输服务实际监听的 TCP 端口。未启动服务时省略此字段。
+    pub transfer_port: Option<NonZeroU16>,
 }
 
 impl DiscoveryConfig {
@@ -36,6 +39,7 @@ impl DiscoveryConfig {
         Self {
             interface: Ipv4Addr::LOCALHOST,
             port,
+            transfer_port: None,
         }
     }
 }
@@ -45,6 +49,7 @@ impl Default for DiscoveryConfig {
         Self {
             interface: Ipv4Addr::UNSPECIFIED,
             port: 45678,
+            transfer_port: None,
         }
     }
 }
@@ -52,9 +57,9 @@ impl Default for DiscoveryConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceInfo {
-    pub instance_id: Uuid,
+    pub device_id: String,
     pub display_name: String,
-    pub platform: String,
+    pub platform: Platform,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +75,7 @@ pub enum DiscoveryStatus {
 pub struct DiscoverySnapshot {
     pub sequence: u64,
     pub local_name: String,
+    pub local_platform: Platform,
     pub status: DiscoveryStatus,
     pub peers: Vec<DeviceInfo>,
 }
@@ -82,6 +88,7 @@ struct State {
 
 struct Shared {
     local: DeviceInfo,
+    instance_id: Uuid,
     state: Mutex<State>,
     on_change: Box<dyn Fn(DiscoverySnapshot) + Send + Sync>,
 }
@@ -91,6 +98,7 @@ impl Shared {
         DiscoverySnapshot {
             sequence: state.sequence,
             local_name: self.local.display_name.clone(),
+            local_platform: self.local.platform,
             status: state.status.clone(),
             peers: state.peers.devices(),
         }
@@ -132,12 +140,15 @@ impl Shared {
             return;
         };
         self.update(|state| match message {
-            Message::Announce(device) => {
+            Message::Announce(a) => {
                 state
                     .peers
-                    .receive_announcement(self.local.instance_id, device, received)
+                    .receive_announcement(&self.local.device_id, a, received)
             }
-            Message::Goodbye { instance_id } => state.peers.remove(instance_id),
+            Message::Goodbye {
+                device_id,
+                instance_id,
+            } => state.peers.remove(&device_id, instance_id),
         });
     }
 
@@ -176,13 +187,14 @@ impl DiscoveryService {
         on_change: impl Fn(DiscoverySnapshot) + Send + Sync + 'static,
     ) -> Self {
         let local = DeviceInfo {
-            instance_id: Uuid::new_v4(),
+            device_id: identity.device_id().to_owned(),
             display_name: identity.display_name(),
-            platform: identity.platform().label().to_owned(),
+            platform: identity.platform(),
         };
         Self {
             shared: Arc::new(Shared {
                 local,
+                instance_id: Uuid::new_v4(),
                 state: Mutex::new(State {
                     sequence: 0,
                     status: DiscoveryStatus::Starting,
@@ -299,7 +311,8 @@ impl DiscoveryService {
         let thread = thread::Builder::new()
             .name("local-first-discovery".into())
             .spawn(move || {
-                if let Err(message) = run_discovery(&shared, socket, &worker_signal)
+                if let Err(message) =
+                    run_discovery(&shared, socket, &worker_signal, config.transfer_port)
                     && worker_signal.load(Ordering::Acquire) == WorkerSignal::Run as u8
                 {
                     shared.set_status(DiscoveryStatus::Failed { message });
@@ -322,9 +335,14 @@ fn run_discovery(
     shared: &Shared,
     socket: DiscoverySocket,
     signal: &AtomicU8,
+    transfer_port: Option<NonZeroU16>,
 ) -> Result<(), String> {
-    let packet =
-        encode_announce(&shared.local).map_err(|error| format!("无法编码本机公告：{error}"))?;
+    let packet = encode_announce(&Announcement {
+        device: shared.local.clone(),
+        instance_id: shared.instance_id,
+        transfer_port,
+    })
+    .map_err(|error| format!("无法编码本机公告：{error}"))?;
     let announce = || {
         socket
             .announce(&packet)
@@ -387,7 +405,7 @@ fn run_discovery(
         }
     }
     if signal.load(Ordering::Acquire) == WorkerSignal::Exit as u8
-        && let Ok(packet) = encode_goodbye(shared.local.instance_id)
+        && let Ok(packet) = encode_goodbye(&shared.local.device_id, shared.instance_id)
     {
         let _ = socket.send(&packet);
     }
@@ -396,9 +414,26 @@ fn run_discovery(
 
 #[cfg(test)]
 mod tests {
-    use super::{DiscoveryService, DiscoverySnapshot};
-    use crate::identity::DeviceIdentity;
+    use super::protocol::Announcement;
+    use super::{DeviceInfo, DiscoveryService, DiscoverySnapshot};
+    use crate::identity::{DeviceIdentity, Platform};
+    use data_encoding::BASE32_NOPAD;
     use std::sync::mpsc::{self, Receiver};
+    use uuid::Uuid;
+
+    pub(super) fn peer(suffix: u8) -> Announcement {
+        let mut bytes = [0; 32];
+        bytes[31] = suffix;
+        Announcement {
+            device: DeviceInfo {
+                device_id: BASE32_NOPAD.encode(&bytes),
+                display_name: "Windows · AAAA".into(),
+                platform: Platform::Windows,
+            },
+            instance_id: Uuid::new_v4(),
+            transfer_port: None,
+        }
+    }
 
     pub(super) fn temporary_identity() -> DeviceIdentity {
         let dir = tempfile::tempdir().unwrap();
@@ -429,8 +464,11 @@ mod tests {
         assert_eq!(a.snapshot().local_name, expected);
         assert_eq!(b.snapshot().local_name, expected);
         assert_eq!(b.shared.local.display_name, expected);
-        assert_eq!(b.shared.local.platform, identity.platform().label());
-        assert_ne!(a.shared.local.instance_id, b.shared.local.instance_id);
-        assert_eq!(b.shared.local.instance_id.get_version_num(), 4);
+        assert_eq!(b.shared.local.platform, identity.platform());
+        assert_eq!(b.snapshot().local_platform, identity.platform());
+        assert_eq!(b.shared.local.device_id, identity.device_id());
+        assert_eq!(a.shared.local, b.shared.local);
+        assert_ne!(a.shared.instance_id, b.shared.instance_id);
+        assert_eq!(b.shared.instance_id.get_version_num(), 4);
     }
 }

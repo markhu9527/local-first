@@ -3,11 +3,12 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use super::DeviceInfo;
+use super::protocol::Announcement;
 
 const PEER_TIMEOUT: Duration = Duration::from_secs(12);
 
 struct PeerEntry {
-    device: DeviceInfo,
+    announcement: Announcement,
     last_seen: Instant,
 }
 
@@ -19,29 +20,28 @@ pub(super) struct PeerTable {
 impl PeerTable {
     pub(super) fn receive_announcement(
         &mut self,
-        local_id: Uuid,
-        device: DeviceInfo,
+        local_id: &str,
+        announcement: Announcement,
         now: Instant,
     ) -> bool {
-        if device.instance_id == local_id {
+        let id = &announcement.device.device_id;
+        if id == local_id {
             return false;
         }
         if let Some(entry) = self
             .entries
             .iter_mut()
-            .find(|entry| entry.device.instance_id == device.instance_id)
+            .find(|entry| entry.announcement.device.device_id == *id)
         {
+            let changed = entry.announcement.device != announcement.device;
+            entry.announcement = announcement;
             entry.last_seen = entry.last_seen.max(now);
-            if entry.device == device {
-                return false;
-            }
-            entry.device = device;
-        } else {
-            self.entries.push(PeerEntry {
-                device,
-                last_seen: now,
-            });
+            return changed;
         }
+        self.entries.push(PeerEntry {
+            announcement,
+            last_seen: now,
+        });
         true
     }
 
@@ -52,12 +52,11 @@ impl PeerTable {
         self.entries.len() != before
     }
 
-    pub(super) fn remove(&mut self, instance_id: Uuid) -> bool {
-        let Some(index) = self
-            .entries
-            .iter()
-            .position(|entry| entry.device.instance_id == instance_id)
-        else {
+    pub(super) fn remove(&mut self, device_id: &str, instance_id: Uuid) -> bool {
+        let Some(index) = self.entries.iter().position(|entry| {
+            entry.announcement.device.device_id == device_id
+                && entry.announcement.instance_id == instance_id
+        }) else {
             return false;
         };
         self.entries.remove(index);
@@ -70,18 +69,18 @@ impl PeerTable {
         changed
     }
 
-    #[cfg(all(test, windows))]
-    pub(super) fn last_seen(&self, instance_id: Uuid) -> Option<Instant> {
+    #[cfg(test)]
+    pub(super) fn last_seen(&self, device_id: &str) -> Option<Instant> {
         self.entries
             .iter()
-            .find(|entry| entry.device.instance_id == instance_id)
+            .find(|entry| entry.announcement.device.device_id == device_id)
             .map(|entry| entry.last_seen)
     }
 
     pub(super) fn devices(&self) -> Vec<DeviceInfo> {
         self.entries
             .iter()
-            .map(|entry| entry.device.clone())
+            .map(|entry| entry.announcement.device.clone())
             .collect()
     }
 }
@@ -89,10 +88,11 @@ impl PeerTable {
 #[cfg(test)]
 mod tests {
     use super::PeerTable;
-    use crate::discovery::protocol::{Message, decode_packet, encode_announce};
-    use crate::discovery::tests::{service_with_events, temporary_identity};
-    use crate::discovery::{DeviceInfo, DiscoveryService, DiscoverySnapshot, DiscoveryStatus};
+    use crate::discovery::protocol::{decode_packet, encode_announce, encode_goodbye};
+    use crate::discovery::tests::{peer, service_with_events};
+    use crate::discovery::{DiscoveryService, DiscoverySnapshot, DiscoveryStatus};
     use serde_json::{Value, json};
+    use std::num::NonZeroU16;
     use std::sync::mpsc::Receiver;
     use std::time::{Duration, Instant};
     use uuid::Uuid;
@@ -104,30 +104,20 @@ mod tests {
         (service, events)
     }
 
-    fn peer(id: u128) -> DeviceInfo {
-        DeviceInfo {
-            instance_id: Uuid::from_u128(id),
-            display_name: "Shared".into(),
-            platform: "Windows".into(),
-        }
-    }
-
     #[test]
     fn announce_refreshes_only_last_seen() {
-        let device = DeviceInfo {
-            instance_id: Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap(),
-            display_name: "Windows · K7QD".into(),
-            platform: "Windows".into(),
-        };
+        let p = peer(1);
+        let local = peer(0).device.device_id;
         let mut table = PeerTable::default();
         let first = Instant::now();
         let next = first + Duration::from_secs(3);
 
-        assert!(table.receive_announcement(Uuid::nil(), device.clone(), first));
-        assert_eq!(table.entries[0].last_seen, first);
-        assert!(!table.receive_announcement(Uuid::nil(), device.clone(), next));
-        assert_eq!(table.entries[0].last_seen, next);
-        assert_eq!(table.devices(), vec![device]);
+        assert!(table.receive_announcement(&local, p.clone(), first));
+        assert_eq!(table.last_seen(&p.device.device_id), Some(first));
+        assert!(!table.receive_announcement(&local, p.clone(), next));
+        assert!(!table.receive_announcement(&local, p.clone(), first));
+        assert_eq!(table.last_seen(&p.device.device_id), Some(next));
+        assert_eq!(table.devices(), vec![p.device]);
     }
 
     #[test]
@@ -137,7 +127,7 @@ mod tests {
         let device = peer(1);
         shared.receive_datagram(&encode_announce(&device).unwrap(), Instant::now());
         let online = service.snapshot();
-        assert_eq!(online.peers, vec![device]);
+        assert_eq!(online.peers, vec![device.device]);
         assert_eq!(events.try_iter().collect::<Vec<_>>(), vec![online.clone()]);
 
         let failed = DiscoverySnapshot {
@@ -166,78 +156,92 @@ mod tests {
 
     #[test]
     fn invalid_datagrams_preserve_peer_and_last_seen() {
-        let service = DiscoveryService::new(&temporary_identity(), |_| {});
+        let (service, events) = running_service();
         let shared = &service.shared;
-        shared.set_status(DiscoveryStatus::Running);
-        let empty = service.snapshot();
-        assert!(empty.peers.is_empty());
-        let last_seen = || shared.state.lock().unwrap().peers.entries[0].last_seen;
+        let p = peer(1);
+        let id = &p.device.device_id;
+        let packet = encode_announce(&p).unwrap();
+        let goodbye = encode_goodbye(id, p.instance_id).unwrap();
+        let mut invalid = Vec::new();
+        for bytes in [&packet, &goodbye] {
+            let valid: Value = serde_json::from_slice(bytes).unwrap();
+            invalid.push(bytes[..bytes.len() - 1].to_vec());
+            let mut oversized = bytes.clone();
+            oversized.resize(513, b' ');
+            invalid.push(oversized);
+            for field in valid.as_object().unwrap().keys() {
+                let mut missing = valid.clone();
+                missing.as_object_mut().unwrap().remove(field);
+                invalid.push(serde_json::to_vec(&missing).unwrap());
+            }
+            for (key, value) in [
+                ("version", json!(1)),
+                ("version", json!(3)),
+                ("type", json!("other")),
+                ("instanceId", json!("not a uuid")),
+                ("deviceId", json!(&id[..51])),
+                ("deviceId", json!(id.to_ascii_lowercase())),
+                ("deviceId", json!(format!("{}B", &id[..51]))),
+                ("deviceId", json!(format!("1{}", &id[1..]))),
+            ] {
+                let mut changed = valid.clone();
+                changed[key] = value;
+                invalid.push(serde_json::to_vec(&changed).unwrap());
+            }
+            let mut v1 = valid;
+            v1["version"] = 1.into();
+            v1.as_object_mut().unwrap().remove("deviceId");
+            if v1["type"] == "announce" {
+                v1["platform"] = "Windows".into();
+            }
+            invalid.push(serde_json::to_vec(&v1).unwrap());
+        }
+        for (key, value) in [
+            ("platform", json!(7)),
+            ("platform", json!(null)),
+            ("platform", json!({})),
+            ("platform", json!([])),
+            ("transferPort", json!(null)),
+            ("transferPort", json!(0)),
+            ("transferPort", json!(-1)),
+            ("transferPort", json!(65536)),
+            ("transferPort", json!("1")),
+            ("transferPort", json!(1.5)),
+        ] {
+            let mut changed: Value = serde_json::from_slice(&packet).unwrap();
+            changed[key] = value;
+            invalid.push(serde_json::to_vec(&changed).unwrap());
+        }
 
         let t0 = Instant::now();
-        let t1 = t0 + Duration::from_secs(1);
-        let t2 = t0 + Duration::from_secs(2);
-        let t3 = t0 + Duration::from_secs(3);
-        let peer = DeviceInfo {
-            instance_id: Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap(),
-            display_name: "Shared".into(),
-            platform: "Windows".into(),
+        let last_seen = || shared.state.lock().unwrap().peers.last_seen(id);
+        let reject_all = |now, expected_seen| {
+            let before = service.snapshot();
+            for bytes in &invalid {
+                assert_eq!(
+                    decode_packet(bytes),
+                    None,
+                    "{}",
+                    String::from_utf8_lossy(bytes)
+                );
+                shared.receive_datagram(bytes, now);
+                assert_eq!(service.snapshot(), before);
+                assert_eq!(events.try_iter().count(), 0);
+                assert_eq!(last_seen(), expected_seen);
+            }
         };
-        let changed = DeviceInfo {
-            instance_id: peer.instance_id,
-            display_name: "Zulu".into(),
-            platform: "macOS".into(),
-        };
-        let packet = encode_announce(&changed).unwrap();
-        let mut truncated = packet.clone();
-        assert_eq!(truncated.pop(), Some(b'}'));
+        reject_all(t0, None);
+        shared.receive_datagram(&packet, t0);
+        let online = service.snapshot();
+        assert_eq!(online.peers, vec![p.device.clone()]);
+        assert_eq!(events.try_recv().unwrap(), online);
+        reject_all(t0 + Duration::from_secs(11), Some(t0));
 
-        let mut wrong_platform: Value = serde_json::from_slice(&packet).unwrap();
-        let mut unknown_version = wrong_platform.clone();
-        wrong_platform["platform"] = 7.into();
-        unknown_version["version"] = 2.into();
-        let wrong_platform = serde_json::to_vec(&wrong_platform).unwrap();
-        let unknown_version = serde_json::to_vec(&unknown_version).unwrap();
-        assert!(wrong_platform.len() < 256);
-        assert!(unknown_version.len() < 256);
-
-        let mut oversized = packet.clone();
-        oversized.resize(257, b' ');
-        let mut boundary = packet;
-        boundary.resize(256, b' ');
-        let invalid = [
-            ("truncated JSON", truncated),
-            ("numeric platform", wrong_platform),
-            ("257-byte announcement", oversized),
-            ("unknown version", unknown_version),
-        ];
-
-        for (label, bytes) in &invalid {
-            assert_eq!(decode_packet(bytes), None, "{label}");
-            shared.receive_datagram(bytes, t0);
-            assert_eq!(service.snapshot(), empty, "{label}");
-        }
-
-        shared.receive_datagram(&encode_announce(&peer).unwrap(), t1);
-        let original = service.snapshot();
-        assert_eq!(original.peers, vec![peer]);
-        assert_eq!(original.sequence, empty.sequence + 1);
-        assert_eq!(last_seen(), t1);
-
-        for (label, bytes) in &invalid {
-            shared.receive_datagram(bytes, t2);
-            assert_eq!(service.snapshot(), original, "{label}");
-            assert_eq!(last_seen(), t1, "{label}");
-        }
-
-        assert_eq!(
-            decode_packet(&boundary),
-            Some(Message::Announce(changed.clone()))
-        );
-        shared.receive_datagram(&boundary, t3);
-        let recovered = service.snapshot();
-        assert_eq!(recovered.peers, vec![changed]);
-        assert_eq!(recovered.sequence, original.sequence + 1);
-        assert_eq!(last_seen(), t3);
+        let expiry = t0 + Duration::from_secs(12);
+        let mut next_check = expiry;
+        shared.check_expiry(expiry, &mut next_check);
+        assert!(service.snapshot().peers.is_empty());
+        assert_eq!(events.try_recv().unwrap(), service.snapshot());
     }
 
     #[test]
@@ -260,6 +264,7 @@ mod tests {
             assert_eq!(events.try_iter().count(), 0);
         }
 
+        let (p, q, r) = (p.device, q.device, r.device);
         for (millis, expected, delta, changed) in [
             (11_999, vec![p, q.clone(), r], 0, false),
             (12_000, vec![q.clone()], 1, true),
@@ -289,7 +294,7 @@ mod tests {
         let p = peer(1);
         let packet = encode_announce(&p).unwrap();
         let mut invalid: Value = serde_json::from_slice(&packet).unwrap();
-        invalid["version"] = 2.into();
+        invalid["version"] = 1.into();
         let invalid = serde_json::to_vec(&invalid).unwrap();
 
         shared.receive_datagram(&packet, t0);
@@ -317,57 +322,74 @@ mod tests {
 
         shared.receive_datagram(&packet, t0 + Duration::from_millis(21_001));
         let returned = service.snapshot();
-        assert_eq!(returned.peers, vec![p]);
+        assert_eq!(returned.peers, vec![p.device]);
         assert_eq!(returned.sequence, online.sequence + 2);
         assert_eq!(events.try_iter().collect::<Vec<_>>(), vec![returned]);
     }
 
     #[test]
-    fn goodbye_removes_only_matching_instance_once() {
+    fn restart_replaces_current_instance() {
         let (service, events) = running_service();
         let shared = &service.shared;
         let t0 = Instant::now();
-        let (p, q) = (peer(1), peer(2));
-        let p_announcement = encode_announce(&p).unwrap();
-        shared.receive_datagram(&p_announcement, t0);
-        shared.receive_datagram(&encode_announce(&q).unwrap(), t0);
-        let online = service.snapshot();
-        assert_eq!(online.peers, vec![p.clone(), q.clone()]);
-        assert_eq!(events.try_iter().count(), 2);
-
-        let goodbye = |version, id| {
-            serde_json::to_vec(&json!({ "version": version, "type": "goodbye", "instanceId": id }))
-                .unwrap()
-        };
-        let p_goodbye = goodbye(1, json!(p.instance_id));
-        let mut oversized = p_goodbye.clone();
-        oversized.resize(257, b' ');
-        for packet in [
-            goodbye(1, json!(Uuid::from_u128(3))),
-            goodbye(1, json!(shared.local.instance_id)),
-            goodbye(2, json!(p.instance_id)),
-            goodbye(1, json!("not a UUID")),
-            oversized,
-        ] {
-            shared.receive_datagram(&packet, t0);
-            assert_eq!(service.snapshot(), online);
-            assert_eq!(events.try_iter().count(), 0);
-        }
-
-        shared.receive_datagram(&p_goodbye, t0);
-        let removed = service.snapshot();
-        assert_eq!(removed.peers, vec![q.clone()]);
-        assert_eq!(removed.sequence, online.sequence + 1);
-        assert_eq!(events.try_iter().collect::<Vec<_>>(), vec![removed.clone()]);
-
-        shared.receive_datagram(&p_goodbye, t0);
-        assert_eq!(service.snapshot(), removed);
+        let mut local = peer(0);
+        local.device.device_id = shared.local.device_id.clone();
+        shared.receive_datagram(&encode_announce(&local).unwrap(), t0);
+        assert!(service.snapshot().peers.is_empty());
         assert_eq!(events.try_iter().count(), 0);
 
-        shared.receive_datagram(&p_announcement, t0);
+        let (p, q) = (peer(1), peer(2));
+        for a in [&p, &q] {
+            shared.receive_datagram(&encode_announce(a).unwrap(), t0);
+            assert_eq!(events.try_recv().unwrap(), service.snapshot());
+        }
+        let before = service.snapshot();
+        assert_eq!(before.peers, vec![p.device.clone(), q.device.clone()]);
+
+        let mut new_p = p.clone();
+        new_p.instance_id = Uuid::new_v4();
+        let restarted = encode_announce(&new_p).unwrap();
+        let old_goodbye = encode_goodbye(&p.device.device_id, p.instance_id).unwrap();
+        let wrong_device = encode_goodbye(&q.device.device_id, new_p.instance_id).unwrap();
+        new_p.transfer_port = NonZeroU16::new(45679);
+        let port_change = encode_announce(&new_p).unwrap();
+        let now = t0 + Duration::from_secs(3);
+        for packet in [
+            &restarted,
+            &old_goodbye,
+            &old_goodbye,
+            &wrong_device,
+            &port_change,
+        ] {
+            shared.receive_datagram(packet, now);
+            assert_eq!(service.snapshot(), before);
+            assert_eq!(events.try_iter().count(), 0);
+        }
+        {
+            let state = shared.state.lock().unwrap();
+            assert_eq!(state.peers.entries[0].announcement, new_p);
+            assert_eq!(state.peers.last_seen(&p.device.device_id), Some(now));
+        }
+
+        new_p.device.display_name = "Renamed".into();
+        shared.receive_datagram(&encode_announce(&new_p).unwrap(), now);
+        let renamed = service.snapshot();
+        assert_eq!(renamed.peers, vec![new_p.device.clone(), q.device.clone()]);
+        assert_eq!(renamed.sequence, before.sequence + 1);
+        assert_eq!(events.try_recv().unwrap(), renamed);
+
+        let goodbye = encode_goodbye(&p.device.device_id, new_p.instance_id).unwrap();
+        shared.receive_datagram(&goodbye, now);
+        shared.receive_datagram(&goodbye, now);
+        let removed = service.snapshot();
+        assert_eq!(removed.peers, vec![q.device.clone()]);
+        assert_eq!(removed.sequence, before.sequence + 2);
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), vec![removed]);
+
+        shared.receive_datagram(&encode_announce(&new_p).unwrap(), now);
         let returned = service.snapshot();
-        assert_eq!(returned.peers, vec![q, p]);
-        assert_eq!(returned.sequence, online.sequence + 2);
+        assert_eq!(returned.peers, vec![q.device, new_p.device]);
+        assert_eq!(returned.sequence, before.sequence + 3);
         assert_eq!(events.try_iter().collect::<Vec<_>>(), vec![returned]);
     }
 }

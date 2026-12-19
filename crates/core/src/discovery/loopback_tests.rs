@@ -1,13 +1,14 @@
-use super::protocol::{Message, decode_packet, encode_announce};
-use super::tests::{service_with_events, temporary_identity};
+use super::protocol::{Announcement, Message, decode_packet, encode_announce};
+use super::tests::{peer, service_with_events, temporary_identity};
 use super::transport::{MULTICAST_GROUP, open_socket};
 use super::{
     DeviceInfo, DiscoveryConfig, DiscoveryService, DiscoverySnapshot, DiscoveryStatus, WorkerSignal,
 };
-use crate::identity::DeviceIdentity;
+use crate::identity::{DeviceIdentity, Platform};
 use std::env;
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
@@ -59,7 +60,7 @@ fn peer_child() {
         DiscoveryStatus::Starting => {}
     });
 
-    println!("{PREFIX}WAITING {}", service.shared.local.instance_id);
+    println!("{PREFIX}WAITING {}", service.shared.instance_id);
     for command in io::stdin().lock().lines() {
         match command.unwrap().as_str() {
             "GO" => service.start(DiscoveryConfig::loopback(port)).unwrap(),
@@ -76,7 +77,6 @@ fn peer_child() {
                 let id = command
                     .strip_prefix("LAST_SEEN ")
                     .unwrap_or_else(|| panic!("unexpected child command: {command}"));
-                let id = Uuid::parse_str(id).unwrap();
                 let seen = service
                     .shared
                     .state
@@ -249,13 +249,13 @@ fn receive_packet(socket: &UdpSocket, deadline: Instant) -> (Instant, SocketAddr
         .expect("timed out receiving an IPv4 loopback multicast packet")
 }
 
-fn announcement(socket: &UdpSocket, deadline: Instant) -> (Instant, DeviceInfo) {
+fn announcement(socket: &UdpSocket, deadline: Instant) -> (Instant, Announcement) {
     let (received, source, bytes) = receive_packet(socket, deadline);
     assert_eq!(source.ip(), Ipv4Addr::LOCALHOST);
-    let Some(Message::Announce(device)) = decode_packet(&bytes) else {
+    let Some(Message::Announce(wire)) = decode_packet(&bytes) else {
         panic!("expected a valid announcement");
     };
-    (received, device)
+    (received, wire)
 }
 
 fn loopback_sender(source: Ipv4Addr) -> UdpSocket {
@@ -287,8 +287,10 @@ fn unavailable_interface_does_not_stop_other_multicast_interfaces() {
         events.recv_timeout(READY_TIMEOUT).unwrap().status,
         DiscoveryStatus::Running
     );
-    let (_, device) = announcement(&observer, Instant::now() + FIRST_PACKET_TIMEOUT);
-    assert_eq!(device, service.shared.local);
+    let (_, wire) = announcement(&observer, Instant::now() + FIRST_PACKET_TIMEOUT);
+    assert_eq!(wire.device, service.shared.local);
+    assert_eq!(wire.instance_id, service.shared.instance_id);
+    assert_eq!(wire.transfer_port, None);
 
     service.stop();
     let (_, source, packet) = receive_packet(&observer, Instant::now() + FIRST_PACKET_TIMEOUT);
@@ -296,7 +298,8 @@ fn unavailable_interface_does_not_stop_other_multicast_interfaces() {
     assert_eq!(
         decode_packet(&packet),
         Some(Message::Goodbye {
-            instance_id: device.instance_id
+            device_id: wire.device.device_id,
+            instance_id: wire.instance_id
         })
     );
 }
@@ -310,16 +313,8 @@ fn recover_network_replaces_socket_without_goodbye() {
     let sender = loopback_sender(Ipv4Addr::LOCALHOST);
     let old_network = (MULTICAST_GROUP, old_port);
     let new_network = (MULTICAST_GROUP, new_port);
-    let old_peer = DeviceInfo {
-        instance_id: Uuid::from_u128(1),
-        display_name: "Old network".into(),
-        platform: "Windows".into(),
-    };
-    let new_peer = DeviceInfo {
-        instance_id: Uuid::from_u128(2),
-        display_name: "New network".into(),
-        platform: "Windows".into(),
-    };
+    let old_peer = peer(1);
+    let new_peer = peer(2);
     let old_packet = encode_announce(&old_peer).unwrap();
     let new_packet = encode_announce(&new_peer).unwrap();
     let (mut service, events) = service_with_events();
@@ -332,7 +327,7 @@ fn recover_network_replaces_socket_without_goodbye() {
     );
     sender.send_to(&old_packet, old_network).unwrap();
     let before = events.recv_timeout(READY_TIMEOUT).unwrap();
-    assert_single_peer(&before, &old_peer);
+    assert_single_peer(&before, &old_peer.device);
     assert_eq!(service.snapshot(), before);
     assert_eq!(
         announcement(&old_observer, Instant::now() + FIRST_PACKET_TIMEOUT).1,
@@ -354,14 +349,14 @@ fn recover_network_replaces_socket_without_goodbye() {
     let (first_on_new_port, new_announcement) =
         announcement(&new_observer, switch_requested + FIRST_PACKET_TIMEOUT);
     assert_eq!(new_announcement.instance_id, old_announcement.instance_id);
-    assert_eq!(new_announcement.display_name, old_announcement.display_name);
+    assert_eq!(new_announcement.device, old_announcement.device);
     assert!(first_on_new_port.duration_since(switch_requested) <= FIRST_PACKET_TIMEOUT);
 
     sender.send_to(&new_packet, new_network).unwrap();
     let joined = events.recv_timeout(READY_TIMEOUT).unwrap();
     assert_eq!(joined.sequence, running_empty.sequence + 1);
-    assert_single_peer(&joined, &new_peer);
-    assert_single_peer(&service.snapshot(), &new_peer);
+    assert_single_peer(&joined, &new_peer.device);
+    assert_single_peer(&service.snapshot(), &new_peer.device);
 
     let quiet_until = Instant::now() + Duration::from_secs(4);
     let mut old_announcements = 0;
@@ -372,12 +367,12 @@ fn recover_network_replaces_socket_without_goodbye() {
         let next_replay = quiet_until.min(Instant::now() + Duration::from_millis(250));
         while let Some((_, _, packet)) = try_receive_packet(&old_observer, next_replay) {
             match decode_packet(&packet) {
-                Some(Message::Announce(device))
-                    if device.instance_id == old_announcement.instance_id =>
+                Some(Message::Announce(wire))
+                    if wire.instance_id == old_announcement.instance_id =>
                 {
                     old_announcements += 1;
                 }
-                Some(Message::Goodbye { instance_id })
+                Some(Message::Goodbye { instance_id, .. })
                     if instance_id == old_announcement.instance_id =>
                 {
                     old_goodbyes += 1;
@@ -411,11 +406,7 @@ fn recover_network_keeps_failure_retriable() {
         DiscoveryStatus::Running
     );
 
-    let old_peer = DeviceInfo {
-        instance_id: Uuid::from_u128(1),
-        display_name: "Old network".into(),
-        platform: "Windows".into(),
-    };
+    let old_peer = peer(1);
     loopback_sender(Ipv4Addr::LOCALHOST)
         .send_to(
             &encode_announce(&old_peer).unwrap(),
@@ -423,7 +414,7 @@ fn recover_network_keeps_failure_retriable() {
         )
         .unwrap();
     let before = events.recv_timeout(READY_TIMEOUT).unwrap();
-    assert_single_peer(&before, &old_peer);
+    assert_single_peer(&before, &old_peer.device);
 
     let offline = service.recover_network(None);
     assert_eq!(
@@ -431,6 +422,7 @@ fn recover_network_keeps_failure_retriable() {
         DiscoverySnapshot {
             sequence: before.sequence + 1,
             local_name: before.local_name.clone(),
+            local_platform: before.local_platform,
             status: DiscoveryStatus::Failed {
                 message: "无可用网络".into(),
             },
@@ -531,6 +523,7 @@ fn retry_keeps_failed_start_retriable() {
             DiscoverySnapshot {
                 sequence: previous.sequence + 1,
                 local_name: first.local_name.clone(),
+                local_platform: first.local_platform,
                 status: DiscoveryStatus::Starting,
                 peers: vec![],
             }
@@ -557,22 +550,19 @@ fn retry_reaps_failed_worker() {
     let (mut service, events) = service_with_events();
     let config = DiscoveryConfig::loopback(port);
     let original_local = service.shared.local.clone();
+    let original_instance = service.shared.instance_id;
 
     service.start(config).unwrap();
     let running = events.recv_timeout(READY_TIMEOUT).unwrap();
     assert_eq!(running.status, DiscoveryStatus::Running);
     assert!(running.peers.is_empty());
 
-    let peer = DeviceInfo {
-        instance_id: Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap(),
-        display_name: "T05 Peer".into(),
-        platform: "Windows".into(),
-    };
+    let peer = peer(2);
     service
         .shared
         .receive_datagram(&encode_announce(&peer).unwrap(), Instant::now());
     let joined = events.recv_timeout(READY_TIMEOUT).unwrap();
-    assert_single_peer(&joined, &peer);
+    assert_single_peer(&joined, &peer.device);
 
     let failure = DiscoveryStatus::Failed {
         message: "测试发现线程回收".into(),
@@ -580,7 +570,7 @@ fn retry_reaps_failed_worker() {
     service.shared.set_status(failure.clone());
     let failed = events.recv_timeout(READY_TIMEOUT).unwrap();
     assert_eq!(failed.status, failure);
-    assert_eq!(failed.peers, vec![peer]);
+    assert_eq!(failed.peers, vec![peer.device]);
     let old_worker = service.worker.as_ref().unwrap();
     assert!(!old_worker.thread.is_finished());
     let old_signal = Arc::clone(&old_worker.signal);
@@ -594,6 +584,7 @@ fn retry_reaps_failed_worker() {
     let new_thread_id = service.worker.as_ref().unwrap().thread.thread().id();
     assert_ne!(new_thread_id, old_thread_id);
     assert_eq!(service.shared.local, original_local);
+    assert_eq!(service.shared.instance_id, original_instance);
 
     let starting = events.recv_timeout(READY_TIMEOUT).unwrap();
     let running = events.recv_timeout(READY_TIMEOUT).unwrap();
@@ -602,6 +593,7 @@ fn retry_reaps_failed_worker() {
         DiscoverySnapshot {
             sequence: failed.sequence + 1,
             local_name: failed.local_name,
+            local_platform: failed.local_platform,
             status: DiscoveryStatus::Starting,
             peers: vec![],
         }
@@ -634,21 +626,24 @@ fn solo_announcement_cadence() {
 
     let go = Instant::now();
     a.send("GO");
-    let (first, device) = announcement(&socket, go + FIRST_PACKET_TIMEOUT);
+    let (first, wire) = announcement(&socket, go + FIRST_PACKET_TIMEOUT);
     let (second, repeated) = announcement(&socket, first + Duration::from_secs(4));
     assert!(second - first >= Duration::from_millis(2500));
-    assert_eq!(device, repeated);
-    assert_eq!(device.instance_id, a.instance_id);
-    assert_eq!(device.instance_id.get_version_num(), 4);
-    assert_eq!(device.platform, "Windows");
+    assert_eq!(wire, repeated);
+    assert_eq!(wire.instance_id, a.instance_id);
+    assert_eq!(wire.instance_id.get_version_num(), 4);
+    assert_eq!(wire.device.platform, Platform::Windows);
+    assert_eq!(wire.transfer_port, None);
     let identity = DeviceIdentity::load_or_create(a.identity_dir.path()).unwrap();
     assert_eq!(
-        device.display_name,
+        wire.device.display_name,
         format!("Windows · {}", &identity.device_id()[..4])
     );
 
     let snapshot = a.snapshot();
-    assert_eq!(snapshot.local_name, device.display_name);
+    assert_eq!(wire.device.device_id, identity.device_id());
+    assert_eq!(snapshot.local_name, wire.device.display_name);
+    assert_eq!(snapshot.local_platform, Platform::Windows);
     assert_eq!(snapshot.status, DiscoveryStatus::Running);
     assert!(snapshot.peers.is_empty());
     println!(
@@ -669,19 +664,32 @@ fn stop_sends_one_goodbye_and_releases_socket() {
     let (_, a_announcement) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
     assert_eq!(a_announcement.instance_id, a.instance_id);
 
+    assert_eq!(a_announcement.transfer_port, None);
     let mut b = DiscoveryService::new(&temporary_identity(), |_| {});
-    let b_id = b.shared.local.instance_id;
-    b.start(DiscoveryConfig::loopback(port)).unwrap();
+    let b_id = b.shared.instance_id;
+    b.start(DiscoveryConfig {
+        transfer_port: NonZeroU16::new(45679),
+        ..DiscoveryConfig::loopback(port)
+    })
+    .unwrap();
     let deadline = Instant::now() + FIRST_PACKET_TIMEOUT;
     let b_announcement = loop {
-        let (_, device) = announcement(&socket, deadline);
-        if device.instance_id == b_id {
-            break device;
+        let (_, wire) = announcement(&socket, deadline);
+        if wire.instance_id == b_id {
+            break wire;
         }
     };
     let payload = a.wait_for("EVENT", Instant::now() + DISCOVERY_TIMEOUT);
     let joined: DiscoverySnapshot = serde_json::from_str(&payload).unwrap();
-    assert_single_peer(&joined, &b_announcement);
+    assert_eq!(b_announcement.transfer_port, NonZeroU16::new(45679));
+    let b_row = &b_announcement.device;
+    assert_single_peer(&joined, b_row);
+    assert_eq!(
+        serde_json::to_value(&joined.peers[0]).unwrap(),
+        json!({
+            "deviceId": b_row.device_id, "displayName": b_row.display_name, "platform": "windows"
+        })
+    );
     assert_eq!(a.snapshot(), joined);
 
     let bind_address = (Ipv4Addr::UNSPECIFIED, port);
@@ -700,10 +708,10 @@ fn stop_sends_one_goodbye_and_releases_socket() {
         let packet: Value = serde_json::from_slice(&bytes).unwrap();
         if packet["type"] == "goodbye" && packet["instanceId"] == json!(b_id) {
             assert_eq!(source, SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
-            assert!(bytes.len() <= 256);
+            assert!(bytes.len() <= 512);
             assert_eq!(
                 packet,
-                json!({ "version": 1, "type": "goodbye", "instanceId": b_id })
+                json!({ "version": 2, "type": "goodbye", "deviceId": b_row.device_id, "instanceId": b_id })
             );
             break received;
         }
@@ -744,11 +752,7 @@ fn oversized_datagram_keeps_receiving() {
     let (_, a_announcement) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
     assert_eq!(a_announcement.instance_id, a.instance_id);
 
-    let oversized = DeviceInfo {
-        instance_id: Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap(),
-        display_name: "Oversized".into(),
-        platform: "Windows".into(),
-    };
+    let oversized = peer(3);
     let mut bytes = encode_announce(&oversized).unwrap();
     bytes.resize(600, b' ');
     let group = SocketAddr::from((MULTICAST_GROUP, port));
@@ -756,22 +760,23 @@ fn oversized_datagram_keeps_receiving() {
     assert_eq!(sender.send_to(&bytes, group).unwrap(), bytes.len());
     let (_, source, received) = receive_packet(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
     assert_eq!(source.ip(), Ipv4Addr::LOCALHOST);
+    assert_eq!(received.len(), 600);
     assert_eq!(received, bytes);
 
     let mut b = PeerProcess::spawn(port);
     b.send("GO");
-    let (_, device) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
-    assert_eq!(device.instance_id, b.instance_id);
+    let (_, b_wire) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+    assert_eq!(b_wire.instance_id, b.instance_id);
     let (_, found) = a.found(Instant::now() + DISCOVERY_TIMEOUT);
-    assert_single_peer(&found, &device);
-    assert_single_peer(&a.snapshot(), &device);
+    assert_single_peer(&found, &b_wire.device);
+    assert_single_peer(&a.snapshot(), &b_wire.device);
     println!("oversized: 600 bytes observed, following valid peer accepted");
     a.stop();
     b.stop();
 }
 
 #[test]
-fn replayed_announcements_keep_instance_order_across_sources() {
+fn replayed_announcements_keep_device_order_across_sources() {
     let (observer, port) = observer();
     let mut a = PeerProcess::spawn(port);
     a.send("GO");
@@ -811,27 +816,18 @@ fn replayed_announcements_keep_instance_order_across_sources() {
         event
     };
 
-    let p = DeviceInfo {
-        instance_id: Uuid::parse_str("550e8400-e29b-41d4-a716-446655440002").unwrap(),
-        display_name: "Shared".into(),
-        platform: "Windows".into(),
-    };
-    let q = DeviceInfo {
-        instance_id: Uuid::parse_str("550e8400-e29b-41d4-a716-446655440001").unwrap(),
-        ..p.clone()
-    };
-    let renamed = DeviceInfo {
-        display_name: "Zulu".into(),
-        ..p.clone()
-    };
-    let updated = DeviceInfo {
-        platform: "macOS".into(),
-        ..renamed.clone()
-    };
+    let (p, q) = (peer(2), peer(1));
+    assert_ne!(p.device.device_id, q.device.device_id);
+    assert_eq!(&p.device.device_id[..4], &q.device.device_id[..4]);
+    assert_eq!(p.device.display_name, q.device.display_name);
+    let mut renamed = p.clone();
+    renamed.device.display_name = "Zulu".into();
+    let mut updated = renamed.clone();
+    updated.device.platform = Platform::MacOs;
     let p_packet = encode_announce(&p).unwrap();
 
     let primary_source = send_and_observe(&primary, &p_packet);
-    let first = expect_change(&mut a, 1, std::slice::from_ref(&p));
+    let first = expect_change(&mut a, 1, std::slice::from_ref(&p.device));
 
     send_and_observe(&primary, &p_packet);
     let secondary_source = send_and_observe(&secondary, &p_packet);
@@ -839,8 +835,8 @@ fn replayed_announcements_keep_instance_order_across_sources() {
     assert_eq!(single_replay, first);
 
     send_and_observe(&secondary, &local_packet);
-    send_and_observe(&secondary, &encode_announce(&q).unwrap());
-    let together = expect_change(&mut a, 2, &[p, q.clone()]);
+    send_and_observe(&primary, &encode_announce(&q).unwrap());
+    let together = expect_change(&mut a, 2, &[p.device, q.device.clone()]);
 
     send_and_observe(&primary, &p_packet);
     send_and_observe(&secondary, &p_packet);
@@ -848,9 +844,9 @@ fn replayed_announcements_keep_instance_order_across_sources() {
     assert_eq!(double_replay, together);
 
     send_and_observe(&secondary, &encode_announce(&renamed).unwrap());
-    let after_rename = expect_change(&mut a, 3, &[renamed, q.clone()]);
+    let after_rename = expect_change(&mut a, 3, &[renamed.device, q.device.clone()]);
     send_and_observe(&primary, &encode_announce(&updated).unwrap());
-    let after_platform = expect_change(&mut a, 4, &[updated, q]);
+    let after_platform = expect_change(&mut a, 4, &[updated.device, q.device]);
 
     let row_counts = [
         &initial,
@@ -864,9 +860,54 @@ fn replayed_announcements_keep_instance_order_across_sources() {
     .map(|snapshot| snapshot.peers.len());
     println!(
         "sources {primary_source} and {secondary_source}, same-name IDs [{}, {}], row counts {row_counts:?}",
-        together.peers[0].instance_id, together.peers[1].instance_id
+        together.peers[0].device_id, together.peers[1].device_id
     );
     a.stop();
+}
+
+#[test]
+fn same_identity_is_filtered() {
+    let (socket, port) = observer();
+    let dir = tempfile::tempdir().unwrap();
+    let config = DiscoveryConfig::loopback(port);
+    let start = || {
+        let identity = DeviceIdentity::load_or_create(dir.path()).unwrap();
+        let (tx, events) = mpsc::channel();
+        let mut service = DiscoveryService::new(&identity, move |s| tx.send(s).unwrap());
+        service.start(config).unwrap();
+        assert_eq!(
+            events.recv_timeout(READY_TIMEOUT).unwrap().status,
+            DiscoveryStatus::Running
+        );
+        (service, events)
+    };
+    let (a, a_events) = start();
+    let (_, a_wire) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+    let (b, b_events) = start();
+    let (_, b_wire) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+    assert_eq!(a_wire.device, b_wire.device);
+    assert_ne!(a_wire.instance_id, b_wire.instance_id);
+    let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+    let mut repeats = [
+        announcement(&socket, deadline).1,
+        announcement(&socket, deadline).1,
+    ];
+    if repeats[0].instance_id == b_wire.instance_id {
+        repeats.swap(0, 1);
+    }
+    assert_eq!(repeats, [a_wire, b_wire]);
+    assert!(a.snapshot().peers.is_empty());
+    assert!(b.snapshot().peers.is_empty());
+
+    let mut c = DiscoveryService::new(&temporary_identity(), |_| {});
+    c.start(config).unwrap();
+    let (_, c_wire) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+    assert_eq!(c_wire.instance_id, c.shared.instance_id);
+    for (service, events) in [(&a, &a_events), (&b, &b_events)] {
+        let snapshot = events.recv_timeout(DISCOVERY_TIMEOUT).unwrap();
+        assert_single_peer(&snapshot, &c_wire.device);
+        assert_eq!(service.snapshot(), snapshot);
+    }
 }
 
 #[test]
@@ -880,17 +921,17 @@ fn discovers_in_all_start_orders() {
         let first_device = match order {
             "A first" => {
                 a.send("GO");
-                let (_, device) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
-                assert_eq!(device.instance_id, a.instance_id);
+                let (_, wire) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+                assert_eq!(wire.instance_id, a.instance_id);
                 b.send("GO");
-                device
+                wire
             }
             "B first" => {
                 b.send("GO");
-                let (_, device) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
-                assert_eq!(device.instance_id, b.instance_id);
+                let (_, wire) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+                assert_eq!(wire.instance_id, b.instance_id);
                 a.send("GO");
-                device
+                wire
             }
             _ => {
                 a.send("GO");
@@ -899,22 +940,23 @@ fn discovers_in_all_start_orders() {
             }
         };
         let (_, second_device) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
-        let (announcement_a, announcement_b) = if first_device.instance_id == a.instance_id {
+        let (a_wire, b_wire) = if first_device.instance_id == a.instance_id {
             (first_device, second_device)
         } else {
             (second_device, first_device)
         };
-        assert_eq!(announcement_a.instance_id, a.instance_id);
-        assert_eq!(announcement_b.instance_id, b.instance_id);
+        assert_eq!(a_wire.instance_id, a.instance_id);
+        assert_eq!(b_wire.instance_id, b.instance_id);
+        assert_ne!(a_wire.device.device_id, b_wire.device.device_id);
 
         let both_running = a.running().max(b.running());
         let deadline = Instant::now() + DISCOVERY_TIMEOUT;
         let (a_found, a_event) = a.found(deadline);
         let (b_found, b_event) = b.found(deadline);
-        assert_single_peer(&a_event, &announcement_b);
-        assert_single_peer(&b_event, &announcement_a);
-        assert_single_peer(&a.snapshot(), &announcement_b);
-        assert_single_peer(&b.snapshot(), &announcement_a);
+        assert_single_peer(&a_event, &b_wire.device);
+        assert_single_peer(&b_event, &a_wire.device);
+        assert_single_peer(&a.snapshot(), &b_wire.device);
+        assert_single_peer(&b.snapshot(), &a_wire.device);
         let a_elapsed = a_found.saturating_sub(both_running);
         let b_elapsed = b_found.saturating_sub(both_running);
         println!("{order}: A<-B={a_elapsed}ms, B<-A={b_elapsed}ms");
@@ -933,18 +975,18 @@ fn snapshot_and_event_use_real_announcements() {
         let mut b = PeerProcess::spawn(port);
         a.send("GO");
         a.running();
-        let (_, device) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
-        assert_eq!(device.instance_id, a.instance_id);
+        let (_, wire) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+        assert_eq!(wire.instance_id, a.instance_id);
 
         if already_discovered {
             b.send("GO");
-            let (_, device) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
-            assert_eq!(device.instance_id, b.instance_id);
+            let (_, wire) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+            assert_eq!(wire.instance_id, b.instance_id);
             let (_, before_watch) = a.found(Instant::now() + DISCOVERY_TIMEOUT);
-            assert_single_peer(&before_watch, &device);
+            assert_single_peer(&before_watch, &wire.device);
             a.watch();
             let snapshot = a.snapshot();
-            assert_single_peer(&snapshot, &device);
+            assert_single_peer(&snapshot, &wire.device);
             assert_eq!(snapshot.sequence, before_watch.sequence);
             println!("first snapshot: sequence={}, peers=1", snapshot.sequence);
         } else {
@@ -954,11 +996,11 @@ fn snapshot_and_event_use_real_announcements() {
             assert!(initial.peers.is_empty());
 
             b.send("GO");
-            let (_, device) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
-            assert_eq!(device.instance_id, b.instance_id);
+            let (_, wire) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
+            assert_eq!(wire.instance_id, b.instance_id);
             let payload = a.wait_for("EVENT", Instant::now() + DISCOVERY_TIMEOUT);
             let event = serde_json::from_str::<DiscoverySnapshot>(&payload).unwrap();
-            assert_single_peer(&event, &device);
+            assert_single_peer(&event, &wire.device);
             assert!(event.sequence > initial.sequence);
             println!(
                 "later event: sequence={} -> {}, peers=1",

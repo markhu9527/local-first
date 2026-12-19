@@ -76,20 +76,20 @@ pub(super) enum CancelReason { Protocol }
 pub(super) enum Control { Offer(Offer), Reject { reason: RejectReason }, Cancel { reason: CancelReason } }
 ```
 
-- [ ] **Step 1** 写 `offer_wire`。用 `id = Uuid::new_v4()` 和[平台表](../specs/communication-design.md#平台枚举)六组 `Windows/windows`、`MacOs/macos`、`Linux/linux`、`Android/android`、`Ios/ios`、`Unknown/unknown` 编解码。比较实际 JSON，`assert_eq!(decoded, msg)`。顶层、条目加未知字段且平台改为 `"future-os"` 后，`assert_eq!(offer.sender_platform, Platform::Unknown)`，清单不变。
+- [x] **Step 1** 写 `offer_wire`。用 `id = Uuid::new_v4()` 和[平台表](../specs/communication-design.md#平台枚举)六组 `Windows/windows`、`MacOs/macos`、`Linux/linux`、`Android/android`、`Ios/ios`、`Unknown/unknown` 编解码。比较实际 JSON，`assert_eq!(decoded, msg)`。顶层、条目加未知字段且平台改为 `"future-os"` 后，`assert_eq!(offer.sender_platform, Platform::Unknown)`，清单不变。
 
   ```rust
   assert_eq!(json, json!({"type":"offer","transferId":id,"senderName":"甲","senderPlatform":wire,
       "items":[{"index":0,"kind":"text","size":1048576},{"index":1,"kind":"file","size":4294967296u64,"name":"中.txt"}]}));
   ```
 
-- [ ] **Step 2** 写 `bad_control`。逐一注入坏 UTF-8、残缺 JSON、未知消息或条目类型、数字平台、非法 UUID、缺上例任一必填字段或 `reject/cancel` 缺 `reason`。均 `assert!(matches!(Control::decode(&body), Err(WireError::Protocol)))`。另用 `Uuid::nil()` 验 `assert!(matches!(offer.validate(), Err(WireError::Protocol)))`。
-- [ ] **Step 3** 写 `offer_limits`。上例改用 `"中".repeat(85)` 或 255 个 ASCII 字节作文件名，均 `assert!(offer.validate().is_ok())`。追加 `a`，或换为 `""`、`"."`、`".."`、`"a/b"`、`"a\\b"`、`"C:x"`、含 NUL、换行、U+007F 的名称，或仅将文字改为 `1_048_577` 字节，均 `assert!(matches!(offer.validate(), Err(WireError::Invalid)))`。以 `senderName` 补 ASCII 至 JSON 恰为 `1_048_575` 字节，`assert!(PendingFrame::control(&msg).is_ok())`。再加 1 字节，`assert_eq!(PendingFrame::control(&msg).err().unwrap().kind(), ErrorKind::InvalidInput)`。
-- [ ] **Step 4** 运行 `cargo test -p local-first-core --locked --lib transfer::protocol::`。**Expected** 因缺少 `Control` 和 `Offer` 编译失败。
-- [ ] **Step 5** 用 Serde 的 `type` 标签和 camelCase，展平 `kind` 标记的条目类型。只解析类型 0 的 UTF-8 JSON，忽略未知字段。T02 已合入则复用 `Platform` 的 Serde 实现，否则仅给 `sender_platform` 加 `#[serde(with = "platform")]` 按 Step 1 适配，避免重复全局实现。
-- [ ] **Step 6** `Offer::validate` 要求 UUID 为 RFC 4122 变体、版本 4。文字最多 1 MiB。文件 `name` 缺失属协议错误，值须为单个非空分量，最多 255 字节，禁止 `.`、`..`、`/`、`\`、`:` 和 `char::is_control`。任一非法名称整单 `invalid`，本计划将超限文字同样归入 `invalid`。条目数只受帧长约束。
-- [ ] **Step 7** 重跑 Step 4。**Expected** 三项通过。
-- [ ] **Step 8** 按调度交付 `feat: 编解码传输控制消息并校验请求清单`。
+- [x] **Step 2** 写 `bad_control`。逐一注入坏 UTF-8、残缺 JSON、未知消息或条目类型、数字平台、非法 UUID、缺上例任一必填字段或 `reject/cancel` 缺 `reason`。均 `assert!(matches!(Control::decode(&body), Err(WireError::Protocol)))`。另用 `Uuid::nil()` 验 `assert!(matches!(offer.validate(), Err(WireError::Protocol)))`。
+- [x] **Step 3** 写 `offer_limits`。上例改用 `"中".repeat(85)` 或 255 个 ASCII 字节作文件名，均 `assert!(offer.validate().is_ok())`。追加 `a`，或换为 `""`、`"."`、`".."`、`"a/b"`、`"a\\b"`、`"C:x"`、含 NUL、换行、U+007F 的名称，或仅将文字改为 `1_048_577` 字节，均 `assert!(matches!(offer.validate(), Err(WireError::Invalid)))`。以 `senderName` 补 ASCII 至 JSON 恰为 `1_048_575` 字节，`assert!(PendingFrame::control(&msg).is_ok())`。再加 1 字节，`assert_eq!(PendingFrame::control(&msg).err().unwrap().kind(), ErrorKind::InvalidInput)`。
+- [x] **Step 4** 运行 `cargo test -p local-first-core --locked --lib transfer::protocol::`。**Expected** 因缺少 `Control` 和 `Offer` 编译失败。
+- [x] **Step 5** 用 Serde 的 `type` 标签和 camelCase，展平 `kind` 标记的条目类型。只解析类型 0 的 UTF-8 JSON，忽略未知字段。T02 已合入则复用 `Platform` 的 Serde 实现，否则仅给 `sender_platform` 加 `#[serde(with = "platform")]` 按 Step 1 适配，避免重复全局实现。
+- [x] **Step 6** `Offer::validate` 要求 UUID 为 RFC 4122 变体、版本 4。文字最多 1 MiB。文件 `name` 缺失属协议错误，值须为单个非空分量，最多 255 字节，禁止 `.`、`..`、`/`、`\`、`:` 和 `char::is_control`。任一非法名称整单 `invalid`，本计划将超限文字同样归入 `invalid`。条目数只受帧长约束。
+- [x] **Step 7** 重跑 Step 4。**Expected** 三项通过。
+- [x] **Step 8** 按调度交付 `feat: 编解码传输控制消息并校验请求清单`。
 
 ### Task 3　发起请求、上报入站并拒绝
 

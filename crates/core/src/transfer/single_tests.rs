@@ -19,6 +19,7 @@ use uuid::Uuid;
 mod cancel_local;
 mod cancel_peer;
 mod connections;
+mod decisions;
 mod heartbeat;
 mod item;
 mod receive;

@@ -182,7 +182,7 @@ async fn three_way() {
     .await;
 }
 
-async fn wait_connections(limits: &Admission, expected: usize) {
+pub(super) async fn wait_connections(limits: &Admission, expected: usize) {
     time::timeout(Duration::from_secs(2), async {
         while limits.free_connections() != expected {
             yield_now().await;
@@ -218,7 +218,7 @@ async fn handshake_on(
     stream
 }
 
-async fn offer_text(
+pub(super) async fn offer_text(
     peer: &mut (impl AsyncWrite + Unpin),
     events: &mut Events,
     index: u32,
@@ -230,7 +230,7 @@ async fn offer_text(
     incoming(events, id).await
 }
 
-async fn accept_text(
+pub(super) async fn accept_text(
     peer: &mut (impl AsyncRead + Unpin),
     events: &mut Events,
     req: Incoming,
@@ -244,12 +244,12 @@ async fn accept_text(
     writes
 }
 
-async fn write_text(peer: &mut (impl AsyncWrite + Unpin), index: u32, input: &[u8; 3]) {
+pub(super) async fn write_text(peer: &mut (impl AsyncWrite + Unpin), index: u32, input: &[u8; 3]) {
     let body = data_body(index, input);
     write_bytes(peer, &[8u32.to_be_bytes().as_slice(), &body].concat()).await;
 }
 
-async fn finish_text(
+pub(super) async fn finish_text(
     peer: &mut (impl AsyncRead + AsyncWrite + Unpin),
     events: &mut Events,
     id: Uuid,

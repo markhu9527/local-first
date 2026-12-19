@@ -90,6 +90,7 @@ impl<'de> Deserialize<'de> for ItemKind {
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub enum RejectReason {
+    Busy,
     Declined,
     Invalid,
     Timeout,

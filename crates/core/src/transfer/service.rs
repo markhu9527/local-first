@@ -1,6 +1,6 @@
 use super::admission::Admission;
 use super::cancel::{Active, Lease};
-use super::frame::{PendingFrame, WireError};
+use super::frame::PendingFrame;
 use super::protocol::{Accepted, CancelReason, Control};
 use super::{
     ConnectError, Endpoint, IncomingItem, Item, ItemKind, ListenConfig, Offer, RejectReason,
@@ -48,14 +48,15 @@ impl Incoming {
     pub(super) fn new(
         peer_id: String,
         offer: Offer,
+        sizes: BTreeMap<u32, u64>,
         reply: oneshot::Sender<Decision>,
-    ) -> Result<Self, WireError> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             peer_id,
-            sizes: offer.checked_sizes()?,
+            sizes,
             offer: Arc::new(offer),
             reply,
-        })
+        }
     }
 
     /// 按原序号接受全部或部分条目，空选择等同拒绝。

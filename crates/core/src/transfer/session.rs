@@ -14,7 +14,7 @@ use std::future::{pending, ready};
 use std::io;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, split};
-use tokio::sync::oneshot;
+use tokio::sync::{SemaphorePermit, oneshot};
 use tokio::time::Instant;
 
 mod ending;
@@ -291,6 +291,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         &mut self,
         since: Instant,
         mut decision: oneshot::Receiver<Decision>,
+        deciding: SemaphorePermit<'_>,
     ) -> Result<Option<Decision>, SessionError> {
         let mut priority = Priority::Read;
         loop {
@@ -307,7 +308,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
                     self.received_ping();
                     priority = Priority::Work;
                 }
-                Step::Read(other) => return Err(self.unexpected(other).await),
+                Step::Read(other) => {
+                    drop(decision);
+                    drop(deciding);
+                    return Err(self.unexpected(other).await);
+                }
                 Step::Work(result) => {
                     return result
                         .map(Some)
@@ -814,11 +819,21 @@ pub(super) async fn inbound(
 ) {
     let (peer_id, stream) = conn.into_parts();
     let (rx, tx) = split(stream);
-    let mut session = DataSession::at(FrameReader::default(), rx, tx, established);
-    let (mut lease, request, decision) = tokio::select! {
+    let session = DataSession::at(FrameReader::default(), rx, tx, established);
+    receive(session, peer_id, &emit, active, slot).await;
+}
+
+async fn receive(
+    mut session: DataSession<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
+    peer_id: String,
+    emit: &Emit,
+    active: Active,
+    slot: Inbound,
+) {
+    let (mut lease, request, decision, deciding) = tokio::select! {
         biased;
         () = active.stopped() => return,
-        registration = register_offer(&mut session, peer_id, &active) => match registration {
+        registration = register_offer(&mut session, peer_id, &active, &slot) => match registration {
             Some(registration) => registration,
             None => {
                 tokio::select! {
@@ -837,7 +852,7 @@ pub(super) async fn inbound(
             let since = Instant::now();
             report(TransferState::Waiting);
             emit(TransferEvent::Incoming(request));
-            receive(&mut session, since, decision, &report).await
+            receive_after_offer(&mut session, since, decision, &report, deciding).await
         })
         .await;
     finish(
@@ -853,15 +868,20 @@ pub(super) async fn inbound(
     .await;
 }
 
-async fn register_offer(
+async fn register_offer<'a>(
     session: &mut DataSession<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
     peer_id: String,
     active: &Active,
-) -> Option<(Lease, Incoming, oneshot::Receiver<Decision>)> {
+    slot: &'a Inbound,
+) -> Option<(
+    Lease,
+    Incoming,
+    oneshot::Receiver<Decision>,
+    SemaphorePermit<'a>,
+)> {
     let offer = session.read_first().await?;
-    let (reply, decision) = oneshot::channel();
-    let request = match Incoming::new(peer_id, offer, reply) {
-        Ok(request) => request,
+    let sizes = match offer.checked_sizes() {
+        Ok(sizes) => sizes,
         Err(WireError::Invalid) => {
             if !active.is_stopped() {
                 let _ = session.defer_reject(RejectReason::Invalid);
@@ -873,24 +893,30 @@ async fn register_offer(
             return None;
         }
     };
-    let id = request.offer.transfer_id;
-    if let Some(lease) = active.register(id) {
-        return Some((lease, request, decision));
-    }
-    drop((request, decision));
-    if !active.is_stopped() {
-        let _ = session.defer_reject(RejectReason::Invalid);
-    }
-    None
+    let Some(lease) = active.register(offer.transfer_id) else {
+        if !active.is_stopped() {
+            let _ = session.defer_reject(RejectReason::Invalid);
+        }
+        return None;
+    };
+    let Some(deciding) = slot.try_decision() else {
+        drop(lease);
+        let _ = session.defer_reject(RejectReason::Busy);
+        return None;
+    };
+    let (reply, decision) = oneshot::channel();
+    let request = Incoming::new(peer_id, offer, sizes, reply);
+    Some((lease, request, decision, deciding))
 }
 
-async fn receive(
+async fn receive_after_offer(
     session: &mut DataSession<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
     since: Instant,
     decision: oneshot::Receiver<Decision>,
     report: impl Fn(TransferState),
+    deciding: SemaphorePermit<'_>,
 ) -> Outcome {
-    match session.wait_local(since, decision).await? {
+    match session.wait_local(since, decision, deciding).await? {
         Some(Decision::Decline) => {
             let reason = RejectReason::Declined;
             session.write_response(Control::Reject { reason }).await?;

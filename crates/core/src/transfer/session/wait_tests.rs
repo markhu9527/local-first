@@ -1,4 +1,5 @@
 use super::*;
+use crate::transfer::admission::Admission;
 use crate::transfer::request_tests::*;
 use crate::transfer::single_tests::{assert_pending, assert_quiet, data_body, receipt, sink};
 use crate::transfer::{ItemKind, TransferState::*};
@@ -39,39 +40,13 @@ fn memory() -> (
 }
 
 async fn receive_offer(
-    mut session: DataSession<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
+    session: DataSession<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
     events: mpsc::UnboundedSender<TransferEvent>,
+    limits: &Admission,
 ) {
-    let active = Active::new();
-    let Some((lease, request, decision)) =
-        register_offer(&mut session, "peer".into(), &active).await
-    else {
-        session.close().await;
-        return;
-    };
-    let id = request.offer.transfer_id;
-    let report = |state| {
-        events
-            .send(TransferEvent::State {
-                transfer_id: id,
-                state,
-            })
-            .unwrap()
-    };
-    let since = Instant::now();
-    report(Waiting);
-    events.send(TransferEvent::Incoming(request)).unwrap();
-    let result = receive(&mut session, since, decision, &report).await;
-    finish(
-        lease,
-        Ok(result),
-        TransferSide::Receiver,
-        report,
-        async |notice| {
-            session.end(notice).await;
-        },
-    )
-    .await;
+    let slot = limits.try_connection().unwrap();
+    let emit: Emit = Arc::new(move |event| events.send(event).unwrap());
+    receive(session, "peer".into(), &emit, Active::new(), slot).await;
 }
 
 async fn send_offer(
@@ -131,21 +106,24 @@ fn data() -> Vec<u8> {
 async fn first_frame() {
     let id = Uuid::new_v4();
     let offer = packet(&offer(id));
+    let limits = Admission::new();
     for cut in [0, 2, offer.len() - 1] {
         let (session, mut peer) = memory();
         let (events, mut observed) = mpsc::unbounded_channel();
         let start = Instant::now();
-        let flow = receive_offer(session, events);
+        let flow = receive_offer(session, events, &limits);
         tokio::pin!(flow);
         advance(s(4)).await;
         write_bytes(&mut peer, &offer[..cut]).await;
         assert_pending(&mut flow).await;
         advance(s(6) - MS).await;
         assert_pending(&mut flow).await;
+        assert_eq!(limits.free_decisions(), 8);
         assert_quiet(&mut peer).await;
         advance(MS).await;
         flow.await;
         assert_eq!(start.elapsed(), s(10));
+        assert_eq!(limits.free_decisions(), 8);
         assert_closed(&mut peer).await;
         assert!(observed.recv().await.is_none());
     }
@@ -153,7 +131,7 @@ async fn first_frame() {
     let (session, mut peer) = memory();
     let (events, mut observed) = mpsc::unbounded_channel();
     write_bytes(&mut peer, &packet(&ping())).await;
-    receive_offer(session, events).await;
+    receive_offer(session, events, &limits).await;
     assert_eq!(
         read_json(&mut peer).await,
         json!({"type":"cancel","reason":"protocol"})
@@ -163,7 +141,7 @@ async fn first_frame() {
 
     let (session, mut peer) = memory();
     let (events, mut observed) = mpsc::unbounded_channel();
-    let flow = receive_offer(session, events);
+    let flow = receive_offer(session, events, &limits);
     tokio::pin!(flow);
     assert_pending(&mut flow).await;
     advance(s(9)).await;
@@ -209,17 +187,21 @@ async fn waiting_limits() {
     let (session, mut peer) = memory();
     let (events, mut observed) = mpsc::unbounded_channel();
     let start = Instant::now();
-    let flow = receive_offer(session, events);
+    let limits = Admission::new();
+    let flow = receive_offer(session, events, &limits);
     tokio::pin!(flow);
     write_bytes(&mut peer, &packet(&offer(id))).await;
     assert_pending(&mut flow).await;
     let req = incoming(&mut observed, id).await;
-    expect_pings(flow.as_mut(), &mut peer, (5..60).step_by(5)).await;
+    expect_pings(flow.as_mut(), &mut peer, [5].into_iter()).await;
+    assert_eq!(limits.free_decisions(), 7);
+    expect_pings(flow.as_mut(), &mut peer, (5..55).step_by(5)).await;
     advance(s(5) - MS).await;
     assert_pending(&mut flow).await;
     advance(MS).await;
     assert_pending(&mut flow).await;
     assert_eq!(start.elapsed(), s(60));
+    assert_eq!(limits.free_decisions(), 8);
     assert_eq!(read_json(&mut peer).await, timeout_reject());
     assert_closed(&mut peer).await;
     assert!(!req.reject());
@@ -270,13 +252,14 @@ async fn waiting_limits() {
 #[tokio::test(start_paused = true)]
 async fn silence_wins() {
     let id = Uuid::new_v4();
+    let limits = Admission::new();
     for (local, last_ping, limit) in [(true, 0, 15), (true, 45, 60), (false, 50, 65)] {
         let (session, mut peer) = memory();
         let (events, mut observed) = mpsc::unbounded_channel();
         let start = Instant::now();
         let flow = async {
             if local {
-                receive_offer(session, events).await;
+                receive_offer(session, events, &limits).await;
             } else {
                 let (item, _) = tracked(ItemKind::Text);
                 send_offer(session, id, item, events).await;
@@ -288,7 +271,9 @@ async fn silence_wins() {
         }
         assert_pending(&mut flow).await;
         let _req = if local {
-            Some(incoming(&mut observed, id).await)
+            let req = incoming(&mut observed, id).await;
+            assert_eq!(limits.free_decisions(), 7);
+            Some(req)
         } else {
             assert!(matches!(state(&mut observed, id).await, Connecting));
             assert!(matches!(state(&mut observed, id).await, Waiting));
@@ -308,6 +293,7 @@ async fn silence_wins() {
         advance(MS).await;
         flow.await;
         assert_eq!(start.elapsed(), s(limit));
+        assert_eq!(limits.free_decisions(), 8);
         assert!(
             matches!(terminal(&mut observed, id).await, Failed(Failure::Io(e)) if e.kind() == ErrorKind::TimedOut)
         );
@@ -317,7 +303,7 @@ async fn silence_wins() {
     let (session, mut peer) = memory();
     let (events, mut observed) = mpsc::unbounded_channel();
     let start = Instant::now();
-    let flow = receive_offer(session, events);
+    let flow = receive_offer(session, events, &limits);
     tokio::pin!(flow);
     write_bytes(&mut peer, &packet(&offer(id))).await;
     assert_pending(&mut flow).await;
@@ -349,11 +335,12 @@ async fn silence_wins() {
 async fn ping_at_boundary() {
     let id = Uuid::new_v4();
     let heartbeat = packet(&ping());
+    let limits = Admission::new();
     for cut in [2, 6] {
         for early_data in [false, true] {
             let (session, mut peer) = memory();
             let (events, mut observed) = mpsc::unbounded_channel();
-            let flow = receive_offer(session, events);
+            let flow = receive_offer(session, events, &limits);
             tokio::pin!(flow);
             write_bytes(&mut peer, &packet(&offer(id))).await;
             assert_pending(&mut flow).await;
@@ -396,7 +383,7 @@ async fn ping_at_boundary() {
 
     let (session, mut peer) = memory();
     let (events, mut observed) = mpsc::unbounded_channel();
-    let flow = receive_offer(session, events);
+    let flow = receive_offer(session, events, &limits);
     tokio::pin!(flow);
     write_bytes(&mut peer, &packet(&offer(id))).await;
     assert_pending(&mut flow).await;
@@ -422,7 +409,7 @@ async fn ping_at_boundary() {
             BufWriter::with_capacity(128, tx),
         );
         let (events, mut observed) = mpsc::unbounded_channel();
-        let flow = receive_offer(session, events);
+        let flow = receive_offer(session, events, &limits);
         tokio::pin!(flow);
         write_bytes(&mut feed, &packet(&offer(id))).await;
         assert_pending(&mut flow).await;
@@ -480,7 +467,8 @@ async fn blocked_notices() {
     );
     let (events, mut observed) = mpsc::unbounded_channel();
     let start = Instant::now();
-    let flow = receive_offer(session, events);
+    let limits = Admission::new();
+    let flow = receive_offer(session, events, &limits);
     tokio::pin!(flow);
     write_bytes(&mut feed, &packet(&offer(id))).await;
     assert_pending(&mut flow).await;
@@ -499,12 +487,15 @@ async fn blocked_notices() {
     advance(s(5)).await;
     assert_pending(&mut flow).await;
     let terminal_at = start.elapsed();
+    assert_eq!(limits.free_decisions(), 8);
+    assert_eq!(limits.free_connections(), 15);
     assert!(matches!(
         terminal(&mut observed, id).await,
         Rejected(RejectReason::Timeout)
     ));
     assert!(!req.reject());
     flow.await;
+    assert_eq!(limits.free_connections(), 16);
     assert_eq!((terminal_at, start.elapsed()), (s(60), s(61)));
     let mut wire = Vec::new();
     read.read_to_end(&mut wire).await.unwrap();

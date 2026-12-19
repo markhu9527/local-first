@@ -203,7 +203,7 @@ async function assertSingleEndpoint(pid, port) {
   console.log("A UDP endpoint", { pid, endpoint: endpoints[0][1] });
 }
 
-function launchPeer(peerExe, port) {
+function launchPeer(peerExe, port, identityDir) {
   const proc = launch(
     peerExe,
     ["--exact", "discovery::loopback_tests::peer_child", "--ignored", "--nocapture"],
@@ -211,6 +211,7 @@ function launchPeer(peerExe, port) {
       [discoveryPort]: String(port),
       [faultDirectory]: undefined,
       [networkStateFile]: undefined,
+      LOCAL_FIRST_IDENTITY_DIR: identityDir,
     },
     "pipe",
   );
@@ -1541,6 +1542,7 @@ function launchDesktop(profile, debugPort, discoveryEnv = {}, variant = "debug-e
       [faultDirectory]: undefined,
       [networkStateFile]: undefined,
       ...discoveryEnv,
+      LOCAL_FIRST_IDENTITY_DIR: join(profile, "identity-a"),
       WEBVIEW2_USER_DATA_FOLDER: profile,
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=${loopback} --remote-debugging-port=${debugPort}`,
     },
@@ -1795,7 +1797,7 @@ async function withDiscoveryFixture(peerExe, verify, { fault, recovery = false, 
   let failure;
   const cleanupErrors = [];
   function launchFixturePeer(peerPort) {
-    const peer = launchPeer(resolve(peerExe), peerPort);
+    const peer = launchPeer(resolve(peerExe), peerPort, join(profile, `identity-b-${peerPort}`));
     peers.add(peer);
     return peer;
   }
@@ -1916,6 +1918,8 @@ async function withDiscoveryFixture(peerExe, verify, { fault, recovery = false, 
       startPeer,
       waiting,
     });
+    await access(join(profile, "identity-a", "ed25519.pk8"));
+    await access(join(profile, `identity-b-${port}`, "ed25519.pk8"));
   } catch (error) {
     failure = error;
   } finally {
@@ -2523,7 +2527,7 @@ async function assertDiscoverySync({
   }, "A running before B starts");
   const runningUrl = await cdp.evaluate("location.href");
   assert.equal(new URL(runningUrl).origin, devUrl, "Debug app uses Vite");
-  assert.match(initial.name, /^Windows · [A-F0-9]{4}$/u);
+  assert.match(initial.name, /^Windows · [A-Z2-7]{4}$/u);
   assert.equal(initial.count, 0);
   const { device: peerA } = await until(() => packets[0], "A first UDP announcement");
   assert.equal(peerA.displayName, initial.name);
@@ -2724,7 +2728,7 @@ async function assertOfflineLifecycle(fixture, variant) {
   });
   assertHealthyEmpty(initial.page, initialSnapshot);
   assert.ok(initial.page.nameVisible && initial.page.statusVisible && initial.page.countVisible);
-  assert.match(aDevice.displayName, /^Windows · [A-F0-9]{4}$/u);
+  assert.match(aDevice.displayName, /^Windows · [A-Z2-7]{4}$/u);
   assert.equal(aDevice.displayName, initialSnapshot.localName);
   assert.equal(aDevice.displayName, initial.page.name);
   assert.equal(aDevice.platform, "Windows");
@@ -2890,6 +2894,8 @@ async function assertOfflineLifecycle(fixture, variant) {
     b1.bDevice.instanceId,
     b2.bDevice.instanceId,
   ];
+  assert.equal(b1.bDevice.displayName, b0.bDevice.displayName);
+  assert.equal(b2.bDevice.displayName, b0.bDevice.displayName);
   assert.equal(new Set(ids).size, 4);
   logAcceptance("lifecycle", {
     variant,

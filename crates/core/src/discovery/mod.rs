@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::identity::DeviceIdentity;
 use peers::PeerTable;
 use protocol::{Message, decode_packet, encode_announce, encode_goodbye};
 use transport::{DiscoverySocket, SOCKET_TIMEOUT, open_socket};
@@ -170,19 +171,14 @@ pub struct DiscoveryService {
 }
 
 impl DiscoveryService {
-    pub fn new(on_change: impl Fn(DiscoverySnapshot) + Send + Sync + 'static) -> Self {
-        let instance_id = Uuid::new_v4();
-        let platform = match std::env::consts::OS {
-            "windows" => "Windows",
-            "macos" => "macOS",
-            "linux" => "Linux",
-            other => other,
-        };
-        let short_id = instance_id.simple().to_string()[..4].to_ascii_uppercase();
+    pub fn new(
+        identity: &DeviceIdentity,
+        on_change: impl Fn(DiscoverySnapshot) + Send + Sync + 'static,
+    ) -> Self {
         let local = DeviceInfo {
-            instance_id,
-            display_name: format!("{platform} · {short_id}"),
-            platform: platform.into(),
+            instance_id: Uuid::new_v4(),
+            display_name: identity.display_name(),
+            platform: identity.platform().label().to_owned(),
         };
         Self {
             shared: Arc::new(Shared {
@@ -396,4 +392,45 @@ fn run_discovery(
         let _ = socket.send(&packet);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DiscoveryService, DiscoverySnapshot};
+    use crate::identity::DeviceIdentity;
+    use std::sync::mpsc::{self, Receiver};
+
+    pub(super) fn temporary_identity() -> DeviceIdentity {
+        let dir = tempfile::tempdir().unwrap();
+        DeviceIdentity::load_or_create(dir.path()).unwrap()
+    }
+
+    pub(super) fn service_with_events() -> (DiscoveryService, Receiver<DiscoverySnapshot>) {
+        let (tx, events) = mpsc::channel();
+        let service = DiscoveryService::new(&temporary_identity(), move |snapshot| {
+            tx.send(snapshot).unwrap()
+        });
+        (service, events)
+    }
+
+    #[test]
+    fn restart_keeps_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let identity = DeviceIdentity::load_or_create(dir.path()).unwrap();
+        let a = DiscoveryService::new(&identity, |_| {});
+        let reloaded = DeviceIdentity::load_or_create(dir.path()).unwrap();
+        let b = DiscoveryService::new(&reloaded, |_| {});
+        let expected = format!(
+            "{} · {}",
+            identity.platform().label(),
+            &identity.device_id()[..4]
+        );
+
+        assert_eq!(a.snapshot().local_name, expected);
+        assert_eq!(b.snapshot().local_name, expected);
+        assert_eq!(b.shared.local.display_name, expected);
+        assert_eq!(b.shared.local.platform, identity.platform().label());
+        assert_ne!(a.shared.local.instance_id, b.shared.local.instance_id);
+        assert_eq!(b.shared.local.instance_id.get_version_num(), 4);
+    }
 }

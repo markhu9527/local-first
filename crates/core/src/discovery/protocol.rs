@@ -67,7 +67,7 @@ mod tests {
     fn announce_v1_wire_contract() {
         let device = DeviceInfo {
             instance_id: Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap(),
-            display_name: "Windows · 7A3F".into(),
+            display_name: "Windows · K7QD".into(),
             platform: "Windows".into(),
         };
 
@@ -79,7 +79,7 @@ mod tests {
                 "version": 1,
                 "type": "announce",
                 "instanceId": "550e8400-e29b-41d4-a716-446655440000",
-                "displayName": "Windows · 7A3F",
+                "displayName": "Windows · K7QD",
                 "platform": "Windows"
             })
         );

@@ -1,9 +1,11 @@
 use std::ffi::OsStr;
 use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use local_first_core::discovery::{DiscoveryConfig, DiscoveryService, DiscoverySnapshot};
+use local_first_core::identity::DeviceIdentity;
 use tauri::{Config, Manager, RunEvent, State};
 
 #[cfg(windows)]
@@ -13,6 +15,7 @@ mod network_monitor;
 use network_monitor::{NetworkMonitor, NetworkSource};
 
 const LOOPBACK_PORT_ENV: &str = "LOCAL_FIRST_DISCOVERY_LOOPBACK_PORT";
+const IDENTITY_DIR_ENV: &str = "LOCAL_FIRST_IDENTITY_DIR";
 const MAIN_WINDOW: &str = "main";
 
 pub(crate) struct DiscoveryState {
@@ -55,6 +58,17 @@ fn parse_discovery_config(value: Option<&OsStr>) -> Result<DiscoveryConfig, Stri
     Ok(DiscoveryConfig::loopback(port.get()))
 }
 
+fn identity_dir(
+    value: Option<&OsStr>,
+    app_local_data: impl FnOnce() -> tauri::Result<PathBuf>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    match value {
+        Some(dir) if dir.is_empty() => Err(format!("{IDENTITY_DIR_ENV} 不能为空").into()),
+        Some(dir) => Ok(PathBuf::from(dir)),
+        None => Ok(app_local_data()?.join("identity")),
+    }
+}
+
 fn main_origin(config: &Config) -> String {
     if tauri::is_dev()
         && let Some(url) = &config.build.dev_url
@@ -80,9 +94,14 @@ fn main_origin(config: &Config) -> String {
 pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let port = std::env::var_os(LOOPBACK_PORT_ENV);
     let config = parse_discovery_config(port.as_deref())?;
+    let dir = identity_dir(std::env::var_os(IDENTITY_DIR_ENV).as_deref(), || {
+        app.path().app_local_data_dir()
+    })?;
+    let identity = DeviceIdentity::load_or_create(&dir)
+        .map_err(|error| format!("无法加载设备身份（{}）：{error}", dir.display()))?;
     let origin = serde_json::to_string(&main_origin(app.config()))?;
     let app_handle = app.handle().clone();
-    let service = DiscoveryService::new(move |snapshot| {
+    let service = DiscoveryService::new(&identity, move |snapshot| {
         if let Some(window) = app_handle.get_webview_window(MAIN_WINDOW)
             && let Ok(detail) = serde_json::to_string(&snapshot)
         {
@@ -167,9 +186,25 @@ pub(crate) fn on_run_event(app: &tauri::AppHandle, event: RunEvent) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_discovery_config;
+    use super::{identity_dir, parse_discovery_config};
     use std::ffi::OsStr;
     use std::net::Ipv4Addr;
+    use std::path::PathBuf;
+
+    #[test]
+    fn identity_dir_precedence() {
+        let base = PathBuf::from("Local/com.voidxing.localfirst");
+        assert_eq!(
+            identity_dir(None, || Ok(base.clone())).unwrap(),
+            base.join("identity")
+        );
+        let value = OsStr::new("测试 设备/乙");
+        assert_eq!(
+            identity_dir(Some(value), || panic!()).unwrap(),
+            PathBuf::from(value)
+        );
+        assert!(identity_dir(Some(OsStr::new("")), || panic!()).is_err());
+    }
 
     #[test]
     fn discovery_config_respects_explicit_loopback() {

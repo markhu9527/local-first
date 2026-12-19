@@ -112,7 +112,7 @@
 - 消费 Task 1 的 `DeviceIdentity`，将构造函数改为 `DiscoveryService::new(identity: &DeviceIdentity, on_change: impl Fn(DiscoverySnapshot) + Send + Sync + 'static) -> Self`。其余生命周期和 IPC 签名不变。
 - 桌面私有 `fn identity_dir(value: Option<&OsStr>, app_local_data: impl FnOnce() -> tauri::Result<PathBuf>) -> Result<PathBuf, Box<dyn std::error::Error>>`。覆盖值是最终目录，默认目录追加 `identity`。
 
-- [ ] **Step 1** 在 Core `discovery/mod.rs` 用同一临时目录两次加载的身份分别构造服务 `a`、`b`，`identity` 为首次加载值。桌面 `discovery.rs` 注入假路径，不修改全局环境。
+- [x] **Step 1** 在 Core `discovery/mod.rs` 用同一临时目录两次加载的身份分别构造服务 `a`、`b`，`identity` 为首次加载值。桌面 `discovery.rs` 注入假路径，不修改全局环境。
 
   ```rust
   // restart_keeps_name
@@ -130,15 +130,15 @@
   assert!(identity_dir(Some(OsStr::new("")), || panic!()).is_err());
   ```
 
-- [ ] **Step 2** 分别运行 `cargo test -p local-first-core --locked restart_keeps_name`、`cargo test -p local-first --locked identity_dir_precedence`。**Expected** 分别因构造签名不符、缺少 `identity_dir` 而编译失败。
+- [x] **Step 2** 分别运行 `cargo test -p local-first-core --locked restart_keeps_name`、`cargo test -p local-first --locked identity_dir_precedence`。**Expected** 分别因构造签名不符、缺少 `identity_dir` 而编译失败。
 
-- [ ] **Step 3** 在 `new` 中保留 `Uuid::new_v4()`，`DeviceInfo` 取 `identity.display_name()` 和 `identity.platform().label().to_owned()`。快照和公告继续读 `shared.local`。`peers.rs`、`loopback_tests.rs` 中各服务传入临时身份。`announce_v1_wire_contract`、`announce_refreshes_only_last_seen` 样例改为 `Windows · K7QD`，保留其余 v1 断言。
+- [x] **Step 3** 在 `new` 中保留 `Uuid::new_v4()`，`DeviceInfo` 取 `identity.display_name()` 和 `identity.platform().label().to_owned()`。快照和公告继续读 `shared.local`。`peers.rs`、`loopback_tests.rs` 中各服务传入临时身份。`announce_v1_wire_contract`、`announce_refreshes_only_last_seen` 样例改为 `Windows · K7QD`，保留其余 v1 断言。
 
-- [ ] **Step 4** 在 `loopback_tests.rs` 让 `PeerProcess` 持有每次 `spawn` 创建的 `TempDir`，用 `Command::env` 传 `LOCAL_FIRST_IDENTITY_DIR`。`peer_child` 必须从该目录加载，保留 `WAITING <uuid>`。`solo_announcement_cadence` 从该目录重载身份并断言 `assert_eq!(device.display_name, format!("Windows · {}", &identity.device_id()[..4]))`。保留 `recover_network_replaces_socket_without_goodbye`、`recover_network_keeps_failure_retriable` 的同实例和同名检查。
+- [x] **Step 4** 在 `loopback_tests.rs` 让 `PeerProcess` 持有每次 `spawn` 创建的 `TempDir`，用 `Command::env` 传 `LOCAL_FIRST_IDENTITY_DIR`。`peer_child` 必须从该目录加载，保留 `WAITING <uuid>`。`solo_announcement_cadence` 从该目录重载身份并断言 `assert_eq!(device.display_name, format!("Windows · {}", &identity.device_id()[..4]))`。保留 `recover_network_replaces_socket_without_goodbye`、`recover_network_keeps_failure_retriable` 的同实例和同名检查。
 
-- [ ] **Step 5** 桌面 `setup` 调用 `identity_dir(std::env::var_os("LOCAL_FIRST_IDENTITY_DIR").as_deref(), || app.path().app_local_data_dir())`，两种构建共用。显式空值报错。[Tauri 本地应用目录](https://docs.rs/tauri/latest/tauri/path/struct.PathResolver.html#method.app_local_data_dir) 在 Windows 对应 `%LOCALAPPDATA%\com.voidxing.localfirst`。调用 `DeviceIdentity::load_or_create(&dir)`，失败时带身份加载上下文返回错误，成功才调用 `DiscoveryService::new(&identity, on_change)` 并进入原启动流程。
+- [x] **Step 5** 桌面 `setup` 调用 `identity_dir(std::env::var_os("LOCAL_FIRST_IDENTITY_DIR").as_deref(), || app.path().app_local_data_dir())`，两种构建共用。显式空值报错。[Tauri 本地应用目录](https://docs.rs/tauri/latest/tauri/path/struct.PathResolver.html#method.app_local_data_dir) 在 Windows 对应 `%LOCALAPPDATA%\com.voidxing.localfirst`。调用 `DeviceIdentity::load_or_create(&dir)`，失败时带身份加载上下文返回错误，成功才调用 `DiscoveryService::new(&identity, on_change)` 并进入原启动流程。
 
-- [ ] **Step 6** 在 `discovery-sync.mjs` 的 `launchDesktop` 覆盖子进程的 `LOCAL_FIRST_IDENTITY_DIR` 为 `join(profile, "identity-a")`。`launchFixturePeer` 给 `launchPeer(peerExe, port, identityDir)` 传 `join(profile, "identity-b-" + peerPort)` 并显式设置该变量。B0/B1/B2 重启复用目录，换网的另一台 B 独立，沿用 `finally` 清理。修改以下断言。
+- [x] **Step 6** 在 `discovery-sync.mjs` 的 `launchDesktop` 覆盖子进程的 `LOCAL_FIRST_IDENTITY_DIR` 为 `join(profile, "identity-a")`。`launchFixturePeer` 给 `launchPeer(peerExe, port, identityDir)` 传 `join(profile, "identity-b-" + peerPort)` 并显式设置该变量。B0/B1/B2 重启复用目录，换网的另一台 B 独立，沿用 `finally` 清理。修改以下断言。
 
   ```js
   // 分别替换 assertDiscoverySync 和 assertOfflineLifecycle 的十六进制断言
@@ -152,9 +152,9 @@
   await access(join(profile, "identity-b-" + port, "ed25519.pk8"));
   ```
 
-- [ ] **Step 7** 更新 `docs/device-discovery/README.md` 的“功能与操作”和“报文与实例标识”。说明默认密钥路径、用户权限、损坏时停止启动并保留原件，以及名称与实例 UUID 的区别。第二个 PowerShell 窗口先设 `$env:LOCAL_FIRST_IDENTITY_DIR = Join-Path $env:LOCALAPPDATA 'LocalFirst-Test\B'` 再运行 `.\target\release\local-first.exe`。同目录共用 ID 和名称，独立目录模拟不同设备，v1 仍按实例过滤。
+- [x] **Step 7** 更新 `docs/device-discovery/README.md` 的“功能与操作”和“报文与实例标识”。说明默认密钥路径、用户权限、损坏时停止启动并保留原件，以及名称与实例 UUID 的区别。第二个 PowerShell 窗口先设 `$env:LOCAL_FIRST_IDENTITY_DIR = Join-Path $env:LOCALAPPDATA 'LocalFirst-Test\B'` 再运行 `.\target\release\local-first.exe`。同目录共用 ID 和名称，独立目录模拟不同设备，v1 仍按实例过滤。
 
-- [ ] **Step 8** 运行回归。**Expected** 逐条退出 0，新增测试和现有 Windows 回环通过，`peer_child` 由夹具启动，Core 依赖树无 Tauri。
+- [x] **Step 8** 运行回归。**Expected** 逐条退出 0，新增测试和现有 Windows 回环通过，`peer_child` 由夹具启动，Core 依赖树无 Tauri。
 
   ```powershell
   cargo fmt --all --check
@@ -169,7 +169,7 @@
   git diff --check
   ```
 
-- [ ] **Step 9** 在 Windows 复跑[桌面夹具](../../device-discovery/plans/windows-acceptance.md#复跑与交付检查)。缺依赖时执行 `pnpm install --frozen-lockfile`。确认 1420 空闲，开发版退出后再构建 Release。
+- [x] **Step 9** 在 Windows 复跑[桌面夹具](../../device-discovery/plans/windows-acceptance.md#复跑与交付检查)。缺依赖时执行 `pnpm install --frozen-lockfile`。确认 1420 空闲，开发版退出后再构建 Release。
 
   ```powershell
   $artifacts = cargo test -p local-first-core --locked --lib --no-run --message-format=json
@@ -186,4 +186,4 @@
 
   另在专用终端运行 `pnpm dev`，从原终端执行 `node apps/desktop/tests/discovery-sync.mjs $peer[0]` 覆盖 `assertDiscoverySync`，随后停止本次 Vite。**Expected** 输出 `T04 WebView2 discovery sync passed`。重试、换网等完整模式留给 T13。
 
-- [ ] **Step 10** 核对第 2 组差异，按调度要求交付实现提交 `feat: 桌面发现使用持久身份展示名并隔离多实例测试`。向协调者返回变更、测试结果、未验证项及 T02/T04 接口。
+- [x] **Step 10** 核对第 2 组差异，按调度要求交付实现提交 `feat: 桌面发现使用持久身份展示名并隔离多实例测试`。向协调者返回变更、测试结果、未验证项及 T02/T04 接口。

@@ -90,15 +90,15 @@ impl PeerTable {
 mod tests {
     use super::PeerTable;
     use crate::discovery::protocol::{Message, decode_packet, encode_announce};
+    use crate::discovery::tests::{service_with_events, temporary_identity};
     use crate::discovery::{DeviceInfo, DiscoveryService, DiscoverySnapshot, DiscoveryStatus};
     use serde_json::{Value, json};
-    use std::sync::mpsc::{self, Receiver};
+    use std::sync::mpsc::Receiver;
     use std::time::{Duration, Instant};
     use uuid::Uuid;
 
     fn running_service() -> (DiscoveryService, Receiver<DiscoverySnapshot>) {
-        let (tx, events) = mpsc::channel();
-        let service = DiscoveryService::new(move |snapshot| tx.send(snapshot).unwrap());
+        let (service, events) = service_with_events();
         service.shared.set_status(DiscoveryStatus::Running);
         assert_eq!(events.try_recv().unwrap(), service.snapshot());
         (service, events)
@@ -116,7 +116,7 @@ mod tests {
     fn announce_refreshes_only_last_seen() {
         let device = DeviceInfo {
             instance_id: Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap(),
-            display_name: "Windows · 7A3F".into(),
+            display_name: "Windows · K7QD".into(),
             platform: "Windows".into(),
         };
         let mut table = PeerTable::default();
@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn invalid_datagrams_preserve_peer_and_last_seen() {
-        let service = DiscoveryService::new(|_| {});
+        let service = DiscoveryService::new(&temporary_identity(), |_| {});
         let shared = &service.shared;
         shared.set_status(DiscoveryStatus::Running);
         let empty = service.snapshot();

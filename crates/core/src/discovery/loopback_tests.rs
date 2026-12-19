@@ -1,11 +1,14 @@
 use super::protocol::{Message, decode_packet, encode_announce};
+use super::tests::{service_with_events, temporary_identity};
 use super::transport::{MULTICAST_GROUP, open_socket};
 use super::{
     DeviceInfo, DiscoveryConfig, DiscoveryService, DiscoverySnapshot, DiscoveryStatus, WorkerSignal,
 };
+use crate::identity::DeviceIdentity;
 use std::env;
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,9 +18,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use socket2::{Domain, Protocol, Socket, Type};
+use tempfile::TempDir;
 use uuid::Uuid;
 
 const PORT_ENV: &str = "LOCAL_FIRST_DISCOVERY_LOOPBACK_PORT";
+const IDENTITY_DIR_ENV: &str = "LOCAL_FIRST_IDENTITY_DIR";
 const CHILD_TEST: &str = "discovery::loopback_tests::peer_child";
 const PREFIX: &str = "DISCOVERY_TEST ";
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -28,10 +33,12 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 #[ignore = "started by the Windows UDP loopback tests"]
 fn peer_child() {
     let port = env::var(PORT_ENV).unwrap().parse().unwrap();
+    let dir = PathBuf::from(env::var_os(IDENTITY_DIR_ENV).unwrap());
+    let identity = DeviceIdentity::load_or_create(&dir).unwrap();
     let started = Instant::now();
     let watching = Arc::new(AtomicBool::new(false));
     let watch_events = Arc::clone(&watching);
-    let mut service = DiscoveryService::new(move |snapshot| match &snapshot.status {
+    let mut service = DiscoveryService::new(&identity, move |snapshot| match &snapshot.status {
         DiscoveryStatus::Running => {
             let observed = started.elapsed().as_micros();
             let watching = watch_events.load(Ordering::Acquire);
@@ -97,13 +104,16 @@ struct PeerProcess {
     input: ChildStdin,
     output: Receiver<String>,
     instance_id: Uuid,
+    identity_dir: TempDir,
 }
 
 impl PeerProcess {
     fn spawn(port: u16) -> Self {
+        let identity_dir = tempfile::tempdir().unwrap();
         let mut child = Command::new(env::current_exe().unwrap())
             .args(["--exact", CHILD_TEST, "--ignored", "--nocapture"])
             .env(PORT_ENV, port.to_string())
+            .env(IDENTITY_DIR_ENV, identity_dir.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -125,6 +135,7 @@ impl PeerProcess {
             input,
             output,
             instance_id: Uuid::nil(),
+            identity_dir,
         };
         peer.instance_id = peer
             .wait_for("WAITING", Instant::now() + READY_TIMEOUT)
@@ -264,8 +275,7 @@ fn assert_single_peer(snapshot: &DiscoverySnapshot, peer: &DeviceInfo) {
 #[test]
 fn unavailable_interface_does_not_stop_other_multicast_interfaces() {
     let (observer, port) = observer();
-    let (tx, events) = mpsc::channel();
-    let mut service = DiscoveryService::new(move |snapshot| tx.send(snapshot).unwrap());
+    let (mut service, events) = service_with_events();
     let config = DiscoveryConfig {
         port,
         ..DiscoveryConfig::default()
@@ -312,8 +322,7 @@ fn recover_network_replaces_socket_without_goodbye() {
     };
     let old_packet = encode_announce(&old_peer).unwrap();
     let new_packet = encode_announce(&new_peer).unwrap();
-    let (tx, events) = mpsc::channel();
-    let mut service = DiscoveryService::new(move |snapshot| tx.send(snapshot).unwrap());
+    let (mut service, events) = service_with_events();
 
     service.start(DiscoveryConfig::loopback(old_port)).unwrap();
     let (_, old_announcement) = announcement(&old_observer, Instant::now() + FIRST_PACKET_TIMEOUT);
@@ -394,8 +403,7 @@ fn recover_network_keeps_failure_retriable() {
     let (old_observer, old_port) = observer();
     let (new_observer, new_port) = observer();
     assert_ne!(old_port, new_port);
-    let (tx, events) = mpsc::channel();
-    let mut service = DiscoveryService::new(move |snapshot| tx.send(snapshot).unwrap());
+    let (mut service, events) = service_with_events();
     service.start(DiscoveryConfig::loopback(old_port)).unwrap();
     let (_, old_announcement) = announcement(&old_observer, Instant::now() + FIRST_PACKET_TIMEOUT);
     assert_eq!(
@@ -497,8 +505,7 @@ fn recover_network_keeps_failure_retriable() {
 
 #[test]
 fn retry_keeps_failed_start_retriable() {
-    let (tx, events) = mpsc::channel();
-    let mut service = DiscoveryService::new(move |snapshot| tx.send(snapshot).unwrap());
+    let (mut service, events) = service_with_events();
     let config = DiscoveryConfig::loopback(0);
 
     let start_error = service.start(config).unwrap_err();
@@ -547,8 +554,7 @@ fn retry_keeps_failed_start_retriable() {
 #[test]
 fn retry_reaps_failed_worker() {
     let (_observer, port) = observer();
-    let (tx, events) = mpsc::channel();
-    let mut service = DiscoveryService::new(move |snapshot| tx.send(snapshot).unwrap());
+    let (mut service, events) = service_with_events();
     let config = DiscoveryConfig::loopback(port);
     let original_local = service.shared.local.clone();
 
@@ -635,6 +641,11 @@ fn solo_announcement_cadence() {
     assert_eq!(device.instance_id, a.instance_id);
     assert_eq!(device.instance_id.get_version_num(), 4);
     assert_eq!(device.platform, "Windows");
+    let identity = DeviceIdentity::load_or_create(a.identity_dir.path()).unwrap();
+    assert_eq!(
+        device.display_name,
+        format!("Windows · {}", &identity.device_id()[..4])
+    );
 
     let snapshot = a.snapshot();
     assert_eq!(snapshot.local_name, device.display_name);
@@ -658,7 +669,7 @@ fn stop_sends_one_goodbye_and_releases_socket() {
     let (_, a_announcement) = announcement(&socket, Instant::now() + FIRST_PACKET_TIMEOUT);
     assert_eq!(a_announcement.instance_id, a.instance_id);
 
-    let mut b = DiscoveryService::new(|_| {});
+    let mut b = DiscoveryService::new(&temporary_identity(), |_| {});
     let b_id = b.shared.local.instance_id;
     b.start(DiscoveryConfig::loopback(port)).unwrap();
     let deadline = Instant::now() + FIRST_PACKET_TIMEOUT;

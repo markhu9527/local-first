@@ -18,6 +18,19 @@
 | 发现失败 | 本机无可用网络，或绑定端口、加入组播组、收发报文失败。页面隐藏设备与计数，显示原因，可在排除故障后重试。 |
 | 读取失败 | 页面尚未取得快照。重试会重新读取，单独运行前端时需改用桌面应用。 |
 
+### 设备身份与多实例
+
+首次启动时，应用在本地应用数据目录的 `identity` 子目录中创建 Ed25519 密钥。Windows 默认路径为 `%LOCALAPPDATA%\com.voidxing.localfirst\identity\ed25519.pk8`。重启会复用这把密钥，本机和对端看到的名称保持不变。私钥以普通文件保存，仅受操作系统用户权限保护，请勿共享。密钥损坏或无法读取时，应用会停止启动并保留原文件。
+
+开发版和 Release 版都可以用 `LOCAL_FIRST_IDENTITY_DIR` 指定密钥所在的目录。应用直接使用该目录，不再追加 `identity`，显式传入空值会报错。同一台电脑上的多个实例使用同一目录时，共用设备 ID 和展示名。
+
+要模拟两台设备，先用默认目录启动第一个实例，再在仓库根目录打开第二个 PowerShell 窗口，指定独立目录并运行[已构建的 Release 应用](../../README.md#release-构建)。
+
+```powershell
+$env:LOCAL_FIRST_IDENTITY_DIR = Join-Path $env:LOCALAPPDATA 'LocalFirst-Test\B'
+.\target\release\local-first.exe
+```
+
 ## 技术架构
 
 每个桌面进程只有一个发现服务，由 Tauri 在应用启动时创建、退出时停止。Rust Core 用一个线程收发报文、调度心跳和检查超时，独立维护在线设备表。React 根据快照显示设备，刷新页面只需重新订阅和读取快照。
@@ -67,7 +80,9 @@ sequenceDiagram
 | `announce` | `displayName`、`platform` | 忽略自身公告。新实例追加到列表，已有实例刷新接收时间，名称或平台变化时原位更新。 |
 | `goodbye` | 无 | 仅移除匹配的实例，忽略重复通知和未知实例。 |
 
-每次启动应用时生成随机 UUID v4 作为 `instanceId`，重试和换网保留该 ID。展示名由平台和 ID 的前四位大写十六进制字符组成，如 `Windows · 7A3F`。设备表按完整 ID 去重，同名或同 IP 的不同实例各占一行，同一实例通过多张网卡发送公告也只占一行。
+**设备 ID 决定展示名。** Core 对公钥的完整 SubjectPublicKeyInfo DER 计算 SHA-256，再用 RFC 4648 Base32 大写、无填充编码，得到 52 个字符的设备 ID。`displayName` 由平台显示名和设备 ID 前 4 位组成，如 `Windows · K7QD`。前缀可能重复。
+
+**实例 ID 决定设备表中的行。** 应用每次启动都生成新的随机 UUID v4 作为 `instanceId`，重试和换网时沿用。v1 报文不含完整设备 ID，接收方按 `instanceId` 过滤自身并去重。同名或同 IP 的不同实例各占一行，同一实例通过多张网卡发送公告也只占一行。
 
 ## 页面如何保持同步
 
@@ -107,13 +122,13 @@ flowchart TB
 
 ## 验证范围
 
-Windows 开发版和 Release 版均通过本机双进程回环组播测试，覆盖双向发现、页面刷新、正常退出、异常终止和重新上线。两版共测 6 次，从双方就绪到彼此可见最长约 1.94 秒。对端异常终止时，从最后一份有效公告到页面移除约 12.28 秒。
+Windows 开发版和 Release 版均通过本机双进程回环组播测试，覆盖双向发现、页面刷新、正常退出、异常终止和重新上线。每版测试中，对端复用同一身份目录启动 3 次，两端看到的对端名称保持不变，实例 UUID 各不相同。6 次测试从双方就绪到彼此可见最长约 2.01 秒。对端异常终止时，从最后一份有效公告到页面移除分别约为 12.31 秒和 12.35 秒。
 
 **尚未实机验证**的场景包括真实局域网双机互通、物理多网卡与换网、断网重连、休眠唤醒，以及 Windows 与 macOS、麒麟 V10 的互通。
 
 ## 实现入口
 
-- **Rust Core**　[服务调度](../../crates/core/src/discovery/mod.rs) · [组播收发](../../crates/core/src/discovery/transport.rs) · [报文编解码](../../crates/core/src/discovery/protocol.rs) · [设备表](../../crates/core/src/discovery/peers.rs)
+- **Rust Core**　[设备身份](../../crates/core/src/identity.rs) · [服务调度](../../crates/core/src/discovery/mod.rs) · [组播收发](../../crates/core/src/discovery/transport.rs) · [报文编解码](../../crates/core/src/discovery/protocol.rs) · [设备表](../../crates/core/src/discovery/peers.rs)
 - **Tauri**　[生命周期与命令](../../apps/desktop/src-tauri/src/discovery.rs) · [Windows 网络监视](../../apps/desktop/src-tauri/src/discovery/network_monitor.rs)
 - **React**　[快照订阅](../../apps/desktop/src/discovery.ts) · [扫描图与侧栏](../../apps/desktop/src/device-list.tsx)
 - **测试**　[Core 回环测试](../../crates/core/src/discovery/loopback_tests.rs) · [Windows 桌面端验收](../../apps/desktop/tests/discovery-sync.mjs)

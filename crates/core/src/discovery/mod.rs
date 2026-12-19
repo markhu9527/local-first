@@ -394,7 +394,7 @@ fn run_discovery(
             read_timeout = timeout;
         }
 
-        let received = socket.socket.recv_from(&mut buffer);
+        let received = transport::receive_datagram(&socket.socket, &mut buffer);
         if signal.load(Ordering::Acquire) != WorkerSignal::Run as u8 {
             break;
         }

@@ -1,6 +1,6 @@
 use super::protocol::{Announcement, Message, decode_packet, encode_announce};
 use super::tests::{peer, service_with_events, temporary_identity};
-use super::transport::{MULTICAST_GROUP, open_socket};
+use super::transport::{MULTICAST_GROUP, open_socket, receive_datagram};
 use super::{
     DeviceInfo, DiscoveryConfig, DiscoveryService, DiscoverySnapshot, DiscoveryStatus, WorkerSignal,
 };
@@ -229,7 +229,7 @@ fn try_receive_packet(
 ) -> Option<(Instant, SocketAddr, Vec<u8>)> {
     let mut bytes = [0; 65_535];
     while Instant::now() < deadline {
-        match socket.recv_from(&mut bytes) {
+        match receive_datagram(socket, &mut bytes) {
             Ok((length, source)) => {
                 let received = Instant::now();
                 return (received <= deadline)
@@ -942,6 +942,36 @@ fn same_identity_is_filtered() {
         assert_single_peer(&snapshot, &c_wire.device);
         assert_eq!(service.snapshot(), snapshot);
     }
+}
+
+#[test]
+fn datagrams_survive_receive_timeout_boundary() {
+    let (receiver, port) = observer();
+    let sender = loopback_sender(Ipv4Addr::LOCALHOST);
+    let destination = SocketAddrV4::new(MULTICAST_GROUP, port);
+    // 两端都用 Winsock 的接收超时计时，模拟心跳恰逢对端读超时。
+    let interval = Duration::from_millis(1);
+    receiver.set_read_timeout(Some(interval)).unwrap();
+    sender.set_read_timeout(Some(interval)).unwrap();
+
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for sequence in 0..32u8 {
+                let error = sender.recv_from(&mut [0]).unwrap_err();
+                assert!(matches!(
+                    error.kind(),
+                    ErrorKind::TimedOut | ErrorKind::WouldBlock
+                ));
+                sender.send_to(&[sequence], destination).unwrap();
+            }
+        });
+
+        let deadline = Instant::now() + FIRST_PACKET_TIMEOUT;
+        for sequence in 0..32u8 {
+            let (_, _, bytes) = receive_packet(&receiver, deadline);
+            assert_eq!(bytes, [sequence]);
+        }
+    });
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use std::io::{self, ErrorKind};
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
@@ -42,6 +42,17 @@ impl DiscoverySocket {
             Err(last_error.unwrap_or_else(|| ErrorKind::NetworkUnreachable.into()))
         }
     }
+}
+
+pub(super) fn receive_datagram(
+    socket: &UdpSocket,
+    buffer: &mut [u8],
+) -> io::Result<(usize, SocketAddr)> {
+    // Windows 上到包与接收超时重合时，recv_from 可能已取走报文却返回超时。
+    // 先用 MSG_PEEK 等待可读。每个套接字只有一个读者，超时也不会消耗报文。
+    #[cfg(windows)]
+    SockRef::from(socket).peek_sender()?;
+    socket.recv_from(buffer)
 }
 
 pub(super) fn open_socket(

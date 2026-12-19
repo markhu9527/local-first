@@ -15,6 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite, split};
 use tokio::sync::oneshot;
 
 mod ending;
+mod timing;
 use ending::FrameWriter;
 pub(super) use ending::SessionError;
 
@@ -142,6 +143,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
     }
 
     async fn end(self, notice: Option<CancelReason>) {
+        drop(self.rx);
         self.tx.end(notice).await;
     }
 
@@ -184,7 +186,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
     /// 远端取消和网络错误直接返回，本地发现违规才发取消帧。
     async fn unexpected(&mut self, message: Result<Control, WireError>) -> SessionError {
         match message {
-            Err(WireError::Io(e)) => Failure::Io(e).into(),
+            Err(WireError::Io(e)) => {
+                self.tx.abort();
+                Failure::Io(e).into()
+            }
             Ok(Control::Cancel { reason }) => SessionError::Peer(reason),
             _ => self.fail(Failure::Protocol).await,
         }

@@ -92,6 +92,7 @@ impl<'de> Deserialize<'de> for ItemKind {
 pub enum RejectReason {
     Declined,
     Invalid,
+    Timeout,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +129,7 @@ pub(super) enum Control {
         #[serde(deserialize_with = "reason_string")]
         reason: CancelReason,
     },
+    Ping,
 }
 
 // 与 offer 条目一样，只接受有字段名的对象，不能用 [index, offset] 代替。

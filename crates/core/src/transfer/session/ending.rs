@@ -1,12 +1,12 @@
 use super::super::frame::PendingFrame;
 use super::super::protocol::Control;
 use super::super::{CancelReason, Failure, TransferSide, TransferState};
+use super::timing::{IO_TIMEOUT, Timing, wait_until};
 use std::io;
 use std::time::Duration;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 
-const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
@@ -34,19 +34,27 @@ impl SessionError {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Ordinary,
+    Terminal,
+    Notice,
+}
+
 enum Closing {
     Idle,
     Writing {
         frame: PendingFrame,
-        resume_on_cancel: bool,
+        since: Instant,
+        purpose: Purpose,
     },
-    ResumeCancel(PendingFrame),
     Abort,
 }
 
 pub(super) struct FrameWriter<W> {
     tx: W,
     closing: Closing,
+    pub(super) timing: Timing,
 }
 
 impl<W: AsyncWrite + Unpin> FrameWriter<W> {
@@ -54,23 +62,33 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
         Self {
             tx,
             closing: Closing::Idle,
+            timing: Timing::new(Instant::now()),
         }
     }
 
     pub(super) fn begin(&mut self, frame: PendingFrame) {
-        self.begin_frame(frame, true);
+        debug_assert!(self.is_idle());
+        self.begin_frame(frame, Purpose::Ordinary);
     }
 
     pub(super) fn begin_terminal(&mut self, frame: PendingFrame) {
-        self.begin_frame(frame, false);
+        debug_assert!(self.is_idle());
+        self.begin_frame(frame, Purpose::Terminal);
     }
 
-    fn begin_frame(&mut self, frame: PendingFrame, resume_on_cancel: bool) {
-        debug_assert!(self.is_idle());
+    fn begin_frame(&mut self, frame: PendingFrame, purpose: Purpose) {
         self.closing = Closing::Writing {
             frame,
-            resume_on_cancel,
+            since: Instant::now(),
+            purpose,
         };
+    }
+
+    pub(super) fn writing_since(&self) -> Option<Instant> {
+        match self.closing {
+            Closing::Writing { since, .. } => Some(since),
+            Closing::Idle | Closing::Abort => None,
+        }
     }
 
     pub(super) fn is_idle(&self) -> bool {
@@ -83,11 +101,12 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
 
     pub(super) async fn flush_frame(&mut self) -> io::Result<()> {
         let frame = match &mut self.closing {
-            Closing::Writing { frame, .. } | Closing::ResumeCancel(frame) => frame,
+            Closing::Writing { frame, .. } => frame,
             Closing::Idle | Closing::Abort => unreachable!("没有可写入的帧"),
         };
         let result = frame.write_to(&mut self.tx).await;
         self.closing = if result.is_ok() {
+            self.timing.tx = Instant::now();
             Closing::Idle
         } else {
             Closing::Abort
@@ -96,18 +115,24 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
     }
 
     pub(super) async fn flush_with_timeout(&mut self) -> io::Result<()> {
-        match timeout(WRITE_TIMEOUT, self.flush_frame()).await {
-            Ok(result) => result,
-            Err(e) => {
+        let deadline = self.writing_since().expect("没有可写入的帧") + IO_TIMEOUT;
+        tokio::select! {
+            biased;
+            () = wait_until(deadline) => {
                 self.abort();
-                Err(e.into())
+                Err(io::ErrorKind::TimedOut.into())
             }
+            result = self.flush_frame() => result,
         }
     }
 
     pub(super) async fn try_notice(&mut self, reason: CancelReason) {
         match &self.closing {
-            Closing::Abort | Closing::ResumeCancel(_) => return,
+            Closing::Abort
+            | Closing::Writing {
+                purpose: Purpose::Notice,
+                ..
+            } => return,
             Closing::Writing { frame, .. } if frame.started() => {
                 self.abort();
                 return;
@@ -115,7 +140,7 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
             _ => {}
         }
         if let Ok(frame) = PendingFrame::control(&Control::Cancel { reason }) {
-            self.closing = Closing::ResumeCancel(frame);
+            self.begin_frame(frame, Purpose::Notice);
             // 只尝试立即可写的部分，使原始错误和资源释放无需等对端。
             tokio::select! {
                 biased;
@@ -126,19 +151,27 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
     }
 
     pub(super) async fn end(mut self, mut notice: Option<CancelReason>) {
-        let _ = timeout(CLOSE_TIMEOUT, async {
+        let start = Instant::now();
+        let limit = start + CLOSE_TIMEOUT;
+        let deadline = self
+            .writing_since()
+            .map_or(limit, |since| limit.min(since + IO_TIMEOUT));
+        if deadline <= start {
+            return;
+        }
+        let _ = timeout_at(deadline, async {
             match &self.closing {
                 Closing::Abort => return Ok(()),
-                Closing::ResumeCancel(_) => {
+                Closing::Writing {
+                    purpose: Purpose::Notice,
+                    ..
+                } => {
                     self.flush_frame().await?;
                     notice = None;
                 }
-                Closing::Writing {
-                    frame,
-                    resume_on_cancel,
-                } if frame.started() => {
+                Closing::Writing { frame, purpose, .. } if frame.started() => {
                     // 末条回执或拒绝一旦送达，对端可能先进入终态。
-                    if notice.is_none() || !resume_on_cancel {
+                    if notice.is_none() || *purpose == Purpose::Terminal {
                         return Ok(());
                     }
                     self.flush_frame().await?;
@@ -146,8 +179,8 @@ impl<W: AsyncWrite + Unpin> FrameWriter<W> {
                 _ => {}
             }
             if let Some(reason) = notice {
-                self.closing =
-                    Closing::ResumeCancel(PendingFrame::control(&Control::Cancel { reason })?);
+                let frame = PendingFrame::control(&Control::Cancel { reason })?;
+                self.begin_frame(frame, Purpose::Notice);
                 self.flush_frame().await?;
             }
             self.tx.shutdown().await

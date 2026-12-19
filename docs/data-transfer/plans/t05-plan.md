@@ -34,7 +34,7 @@ Rust 路径相对 `crates/core/src/transfer/`。每组修改 `mod.rs` 挂载模�
 | --- | --- |
 | 1 | 新建 `frame.rs` 实现有界分帧，单测放在 `frame/tests.rs` |
 | 2 | 新建 `protocol.rs` 实现控制消息和清单校验，单测放在 `protocol/tests.rs` |
-| 3 | 修改 `crates/core/Cargo.toml`，新建 `service.rs` 管理服务、`session.rs` 驱动会话、`request_tests.rs` 和 `request_tests/` 做回环测试。更新 `README.md` 和 `docs/init_design.md` |
+| 3 | 修改 `crates/core/Cargo.toml`，新建 `service.rs` 管理服务、`session.rs` 驱动会话，`session/tests.rs` 验证 I/O 时限，`request_tests.rs` 和 `request_tests/` 做回环测试。更新 `README.md` 和 `docs/init_design.md` |
 
 ### Task 1　可恢复的分帧读写
 
@@ -115,7 +115,7 @@ pub enum Failure { Connect(ConnectError), Protocol, Io(io::Error), DecisionDropp
 
 **夹具** 每例用 `#[tokio::test]` 自建运行时，限时 5 秒。两端各用独立 `TempDir` 和 `127.0.0.1:0`，回调将事件送入通道，按 ID 核对顺序。手写报文用 T04 `Endpoint` 替换一端，握手后独立按长度和类型读写 JSON。终结帧后读至 EOF，`assert!(tail.is_empty())`。
 
-- [ ] **Step 1** 写 `decline_roundtrip`。先用 T04 连入乙，保持静默。甲服务再向乙依次发文字和文件，内存源统计 `poll_read` 和释放次数。逐笔核对 `assert_eq!(req.offer.transfer_id, id)`、甲的 `display_name()`、`platform()` 和序号 0 的条目。两端均进入 `Waiting` 后 `assert!(req.reject())`。
+- [x] **Step 1** 写 `decline_roundtrip`。先用 T04 连入乙，保持静默。甲服务再向乙依次发文字和文件，内存源统计 `poll_read` 和释放次数。逐笔核对 `assert_eq!(req.offer.transfer_id, id)`、甲的 `display_name()`、`platform()` 和序号 0 的条目。两端均进入 `Waiting` 后 `assert!(req.reject())`。
 
   ```rust
   assert_ne!(first, second);
@@ -125,21 +125,21 @@ pub enum Failure { Connect(ConnectError), Protocol, Io(io::Error), DecisionDropp
   assert_eq!((polls, drops), (0, 1)); // 每笔终态后
   ```
 
-- [ ] **Step 2** 写 `handshake_sender`。甲直接写入合法清单，冒用乙的名称、`deviceId` 和 `senderId`，平台 `"future-os"`。`assert_eq!(req.peer_id, a.device_id())`、`assert_eq!(req.offer.sender_name, b.display_name())`、`assert_eq!(req.offer.sender_platform, Platform::Unknown)`。拒绝后 `assert_eq!(reply, json!({"type":"reject","reason":"declined"}))`。
-- [ ] **Step 3** 写 `invalid_offer`。本地提交超限文字、非法文件名或超帧清单（4096 个 255 字节文件名），均 `assert_eq!(err.kind(), ErrorKind::InvalidInput)`，无事件。手写首项合法、次项为 Task 2 各非法文件名或超限文字的请求，均 `assert_eq!(reply, json!({"type":"reject","reason":"invalid"}))`、`assert!(events.try_recv().is_err())`。
-- [ ] **Step 4** 写 `protocol_end`。逐次新连，首帧送 `reject`、类型 1、超限头、坏 JSON、缺文件名，均 `assert_eq!(reply, json!({"type":"cancel","reason":"protocol"}))`，无入站事件。再于合法请求待决定时重发 `offer`，验同一回包、`assert!(matches!(end, Failed(Failure::Protocol)))`、`assert!(!req.reject())`。
-- [ ] **Step 5** 写 `sender_terminal`。甲发三笔，乙逐笔 `accept().await`，按 Task 2 校验每条连接首帧为 `offer`，`assert_eq!(msg["transferId"], id.to_string())`。依次回 `reject(invalid)`、`cancel(protocol)`、错误方向的 `offer`。首笔 `assert!(matches!(end, Rejected(Invalid)))`，余下均 `assert!(matches!(end, Failed(Failure::Protocol)))`。仅第三笔收到 `cancel(protocol)`，三笔均无条目帧。
-- [ ] **Step 6** 运行 `cargo test -p local-first-core --locked --lib transfer::request_tests::`。**Expected** 缺少 `TransferService` 等类型，编译失败。
-- [ ] **Step 7** 普通 Tokio 依赖启用 `sync`、`macros`。在 `service.rs` 定义上述接口和 `type Emit = Arc<dyn Fn(TransferEvent) + Send + Sync>`。`start` 用同一身份调用 `Endpoint::start`、`display_name() -> String` 和 `platform() -> Platform`，保存实际端口。用传入的 `Handle` 启动 `async fn run(ep: Arc<Endpoint>, jobs: mpsc::Receiver<Job>, emit: Emit)`。
-- [ ] **Step 8** `send` 用 `Uuid::new_v4()`，从 0 顺序编号，分离清单和源。校验编码后将 `Job { target_id: String, addr: SocketAddrV4, offer: Offer, frame: PendingFrame, sources: Vec<Box<dyn AsyncRead + Unpin + Send>> }` 送入 `mpsc::channel(1)` 即返回 ID。输入错误拨号前返回 `InvalidInput`，队列关闭返回 `BrokenPipe`。
-- [ ] **Step 9** `run` 用 `JoinSet` 管理会话。跨轮保留已 pin 的 `ep.accept()`，只在它完成后重建，避免 `select!` 处理新任务或回收已结束会话时打断握手。单次失败继续接入，成功立即转给独立会话。服务丢弃时终止驱动，释放任务集。
-- [ ] **Step 10** 在 `session.rs` 实现 `async fn outbound(ep: Arc<Endpoint>, job: Job, emit: Emit)`。先报 `Connecting`，逐笔 `connect`，失败保留 `ConnectError`。仅成功后取流，写完并刷新 `offer` 才报 `Waiting`。保留源且不读取，收到 `reject` 按原原因报 `Rejected`。
-- [ ] **Step 11** 在 `session.rs` 实现 `async fn inbound(conn: Connection, emit: Emit)`。身份只取 `into_parts()` 的 `peer_id`。首帧限 `offer`，整单校验 `Invalid` 直接回 `reject(invalid)`。通过后报 `Waiting` 和一次 `Incoming`。`select!` 在同一 `FrameReader` 上读帧并等待该连接的 `oneshot::Receiver<Decision>`，帧就绪时优先处理。`reject` 消耗句柄发送 `Decline`，会话回 `reject(declined)`。丢弃句柄报 `DecisionDropped`。
-- [ ] **Step 12** 任一端发现格式或阶段违规时尽力发一次 `cancel(protocol)`，收到该帧不回送，均报 `Failed(Failure::Protocol)`。帧间断开报 `Failed(Failure::Io(_))`。终结帧写完刷新，双方均尝试 `shutdown`，失败也释放连接、答复通道和源。无效首帧不派发事件，已上报的会话清理后只报一次终态。
-- [ ] **Step 13** 重跑 Step 6 和 `cargo test -p local-first-core --locked --lib transfer::`。**Expected** 五项回环及全部传输测试通过。
-- [ ] **Step 14** 更新 `README.md` 简介、`docs/init_design.md` 版本目标和 v0.3.0 行。说明无需配对、不维护受信列表，接收方逐笔确认。握手核对所选 ID 和公钥，无法确认首次同名设备的真实归属，伪造公告可导致连接失败。桌面尚未启动传输。
-- [ ] **Step 15** 运行 `rg -n '配对记录|首次配对|逐笔确认' README.md docs/init_design.md`。**Expected** 两文件仅命中逐笔确认。
-- [ ] **Step 16** 运行以下回归。**Expected** 逐条退出 0，Core 独立编译，无新增警告。
+- [x] **Step 2** 写 `handshake_sender`。甲直接写入合法清单，冒用乙的名称、`deviceId` 和 `senderId`，平台 `"future-os"`。`assert_eq!(req.peer_id, a.device_id())`、`assert_eq!(req.offer.sender_name, b.display_name())`、`assert_eq!(req.offer.sender_platform, Platform::Unknown)`。拒绝后 `assert_eq!(reply, json!({"type":"reject","reason":"declined"}))`。
+- [x] **Step 3** 写 `invalid_offer`。本地提交超限文字、非法文件名或超帧清单（4096 个 255 字节文件名），均 `assert_eq!(err.kind(), ErrorKind::InvalidInput)`，无事件。手写首项合法、次项为 Task 2 各非法文件名或超限文字的请求，均 `assert_eq!(reply, json!({"type":"reject","reason":"invalid"}))`、`assert!(events.try_recv().is_err())`。
+- [x] **Step 4** 写 `protocol_end`。逐次新连，首帧送 `reject`、类型 1、超限头、坏 JSON、缺文件名，均 `assert_eq!(reply, json!({"type":"cancel","reason":"protocol"}))`，无入站事件。再于合法请求待决定时重发 `offer`，验同一回包、`assert!(matches!(end, Failed(Failure::Protocol)))`、`assert!(!req.reject())`。
+- [x] **Step 5** 写 `sender_terminal`。甲发三笔，乙逐笔 `accept().await`，按 Task 2 校验每条连接首帧为 `offer`，`assert_eq!(msg["transferId"], id.to_string())`。依次回 `reject(invalid)`、`cancel(protocol)`、错误方向的 `offer`。首笔 `assert!(matches!(end, Rejected(Invalid)))`，余下均 `assert!(matches!(end, Failed(Failure::Protocol)))`。仅第三笔收到 `cancel(protocol)`，三笔均无条目帧。
+- [x] **Step 6** 运行 `cargo test -p local-first-core --locked --lib transfer::request_tests::`。**Expected** 缺少 `TransferService` 等类型，编译失败。
+- [x] **Step 7** 普通 Tokio 依赖启用 `sync`、`macros`。在 `service.rs` 定义上述接口和 `type Emit = Arc<dyn Fn(TransferEvent) + Send + Sync>`。`start` 用同一身份调用 `Endpoint::start`、`display_name() -> String` 和 `platform() -> Platform`，保存实际端口。用传入的 `Handle` 启动 `async fn run(ep: Arc<Endpoint>, jobs: mpsc::Receiver<Job>, emit: Emit)`。
+- [x] **Step 8** `send` 用 `Uuid::new_v4()`，从 0 顺序编号，分离清单和源。校验编码后将 `Job { target_id: String, addr: SocketAddrV4, offer: Offer, frame: PendingFrame, sources: Vec<Box<dyn AsyncRead + Unpin + Send>> }` 送入 `mpsc::channel(1)` 即返回 ID。输入错误拨号前返回 `InvalidInput`，队列关闭返回 `BrokenPipe`。
+- [x] **Step 9** `run` 用 `JoinSet` 管理会话。跨轮保留已 pin 的 `ep.accept()`，只在它完成后重建，避免 `select!` 处理新任务或回收已结束会话时打断握手。单次失败继续接入，成功立即转给独立会话。服务丢弃时终止驱动，释放任务集。
+- [x] **Step 10** 在 `session.rs` 实现 `async fn outbound(ep: Arc<Endpoint>, job: Job, emit: Emit)`。先报 `Connecting`，逐笔 `connect`，失败保留 `ConnectError`。仅成功后取流，写完并刷新 `offer` 才报 `Waiting`。保留源且不读取，收到 `reject` 按原原因报 `Rejected`。
+- [x] **Step 11** 在 `session.rs` 实现 `async fn inbound(conn: Connection, emit: Emit)`。身份只取 `into_parts()` 的 `peer_id`。首帧限 `offer`，整单校验 `Invalid` 直接回 `reject(invalid)`。通过后报 `Waiting` 和一次 `Incoming`。`select!` 在同一 `FrameReader` 上读帧并等待该连接的 `oneshot::Receiver<Decision>`，帧就绪时优先处理。`reject` 消耗句柄发送 `Decline`，会话回 `reject(declined)`。丢弃句柄报 `DecisionDropped`。
+- [x] **Step 12** 任一端发现格式或阶段违规时尽力发一次 `cancel(protocol)`，收到该帧不回送，均报 `Failed(Failure::Protocol)`。帧间断开报 `Failed(Failure::Io(_))`。终结帧写完刷新，双方均尝试 `shutdown`，失败也释放连接、答复通道和源。无效首帧不派发事件，已上报的会话清理后只报一次终态。
+- [x] **Step 13** 重跑 Step 6 和 `cargo test -p local-first-core --locked --lib transfer::`。**Expected** 五项回环及全部传输测试通过。
+- [x] **Step 14** 更新 `README.md` 简介、`docs/init_design.md` 版本目标和 v0.3.0 行。说明无需配对、不维护受信列表，接收方逐笔确认。握手核对所选 ID 和公钥，无法确认首次同名设备的真实归属，伪造公告可导致连接失败。桌面尚未启动传输。
+- [x] **Step 15** 运行 `rg -n '配对记录|首次配对|逐笔确认' README.md docs/init_design.md`。**Expected** 两文件仅命中逐笔确认。
+- [x] **Step 16** 运行以下回归。**Expected** 逐条退出 0，Core 独立编译，无新增警告。
 
   ```powershell
   cargo check --locked --manifest-path crates/core/Cargo.toml
@@ -149,4 +149,4 @@ pub enum Failure { Connect(ConnectError), Protocol, Io(io::Error), DecisionDropp
   git diff --check
   ```
 
-- [ ] **Step 17** 按调度交付 `feat: 支持发起传输请求并逐笔拒绝`，回传实测结果、未验证项及 T06 可复用接口。
+- [x] **Step 17** 按调度交付 `feat: 支持发起传输请求并逐笔拒绝`，回传实测结果、未验证项及 T06 可复用接口。

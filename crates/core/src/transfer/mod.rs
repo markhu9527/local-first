@@ -1,4 +1,4 @@
-//! 基于设备身份的双向认证连接。
+//! 基于设备身份的双向认证连接与逐笔确认的传输请求。
 
 use crate::identity::DeviceIdentity;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -14,10 +14,17 @@ use tokio_rustls::TlsStream;
 
 mod frame;
 mod protocol;
+mod service;
+mod session;
 mod tls;
+
+pub use protocol::{Item, ItemKind, Offer, RejectReason};
+pub use service::{Failure, Incoming, OutgoingItem, TransferEvent, TransferService, TransferState};
 
 #[cfg(test)]
 mod loopback_tests;
+#[cfg(test)]
+mod request_tests;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 

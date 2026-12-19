@@ -1,0 +1,187 @@
+use super::frame::PendingFrame;
+use super::protocol::Control;
+use super::{ConnectError, Endpoint, Item, ItemKind, ListenConfig, Offer, RejectReason, session};
+use crate::identity::{DeviceIdentity, Platform};
+use std::io;
+use std::net::SocketAddrV4;
+use std::num::NonZeroU16;
+use std::sync::Arc;
+use tokio::io::AsyncRead;
+use tokio::runtime::Handle;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
+use uuid::Uuid;
+
+/// 数据源随请求移交给服务，等待确认期间不读取。
+pub struct OutgoingItem {
+    pub kind: ItemKind,
+    pub size: u64,
+    pub source: Box<dyn AsyncRead + Unpin + Send>,
+}
+
+/// 一次性答复句柄，只能回应本次握手对应的请求。
+#[derive(Debug)]
+pub struct Incoming {
+    /// 由 TLS 对端公钥派生的完整设备 ID。
+    pub peer_id: String,
+    pub offer: Arc<Offer>,
+    pub(super) reply: oneshot::Sender<Decision>,
+}
+
+impl Incoming {
+    /// 返回决定是否已递交给会话。实际结果由终态事件报告。
+    pub fn reject(self) -> bool {
+        self.reply.send(Decision::Decline).is_ok()
+    }
+}
+
+#[derive(Debug)]
+pub(super) enum Decision {
+    Decline,
+}
+
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum TransferEvent {
+    Incoming(Incoming),
+    State {
+        transfer_id: Uuid,
+        state: TransferState,
+    },
+}
+
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum TransferState {
+    Connecting,
+    Waiting,
+    Rejected(RejectReason),
+    Failed(Failure),
+}
+
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Failure {
+    Connect(ConnectError),
+    Protocol,
+    Io(io::Error),
+    /// 调用方丢弃了尚未答复的入站请求。
+    DecisionDropped,
+}
+
+pub(super) type Emit = Arc<dyn Fn(TransferEvent) + Send + Sync>;
+
+pub(super) struct Job {
+    pub(super) target_id: String,
+    pub(super) addr: SocketAddrV4,
+    pub(super) offer: Offer,
+    pub(super) frame: PendingFrame,
+    pub(super) sources: Vec<Box<dyn AsyncRead + Unpin + Send>>,
+}
+
+/// 在调用方的运行时上监听和发起传输。丢弃服务将中止驱动及其会话。
+pub struct TransferService {
+    port: NonZeroU16,
+    name: String,
+    platform: Platform,
+    jobs: mpsc::Sender<Job>,
+    driver: JoinHandle<()>,
+}
+
+impl TransferService {
+    /// 回调在会话任务中同步执行，可能来自多笔传输，请及时返回。
+    pub fn start(
+        runtime: &Handle,
+        identity: &DeviceIdentity,
+        config: ListenConfig,
+        on_event: impl Fn(TransferEvent) + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        let ep = Arc::new(Endpoint::start(runtime, identity, config)?);
+        let (jobs, receiver) = mpsc::channel(1);
+        Ok(Self {
+            port: ep.port(),
+            name: identity.display_name(),
+            platform: identity.platform(),
+            jobs,
+            driver: runtime.spawn(run(ep, receiver, Arc::new(on_event))),
+        })
+    }
+
+    pub fn port(&self) -> NonZeroU16 {
+        self.port
+    }
+
+    /// 校验整份清单，成功入队后返回 ID。建连和远端决定通过事件报告。
+    pub async fn send(
+        &self,
+        target_id: &str,
+        addr: SocketAddrV4,
+        items: Vec<OutgoingItem>,
+    ) -> io::Result<Uuid> {
+        let transfer_id = Uuid::new_v4();
+        let mut offer = Offer {
+            transfer_id,
+            sender_name: self.name.clone(),
+            sender_platform: self.platform,
+            items: Vec::with_capacity(items.len()),
+        };
+        let mut sources = Vec::with_capacity(items.len());
+        for (index, item) in items.into_iter().enumerate() {
+            offer.items.push(Item {
+                index: u32::try_from(index).map_err(|_| io::ErrorKind::InvalidInput)?,
+                kind: item.kind,
+                size: item.size,
+            });
+            sources.push(item.source);
+        }
+        offer
+            .validate()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "传输清单无效"))?;
+
+        // 用统一的控制消息格式编码，再把清单移入会话，避免复制所有文件名。
+        let message = Control::Offer(offer);
+        let frame = PendingFrame::control(&message)?;
+        let Control::Offer(offer) = message else {
+            unreachable!()
+        };
+        self.jobs
+            .send(Job {
+                target_id: target_id.to_owned(),
+                addr,
+                offer,
+                frame,
+                sources,
+            })
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        Ok(transfer_id)
+    }
+}
+
+impl Drop for TransferService {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+async fn run(ep: Arc<Endpoint>, mut jobs: mpsc::Receiver<Job>, emit: Emit) {
+    let mut sessions = JoinSet::new();
+    // accept 还包含 TLS 握手。出站入队、回收会话都不能打断它。
+    let accept = ep.accept();
+    tokio::pin!(accept);
+    loop {
+        tokio::select! {
+            result = &mut accept => {
+                if let Ok(conn) = result {
+                    sessions.spawn(session::inbound(conn, emit.clone()));
+                }
+                accept.set(ep.accept());
+            }
+            job = jobs.recv() => {
+                let Some(job) = job else { return };
+                sessions.spawn(session::outbound(ep.clone(), job, emit.clone()));
+            }
+            _ = sessions.join_next(), if !sessions.is_empty() => {}
+        }
+    }
+}

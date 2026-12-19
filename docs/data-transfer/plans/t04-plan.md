@@ -117,7 +117,7 @@
 
 - T05 在传入的运行时上驱动每次 `connect` 或 `accept`，成功后 `into_parts()` 得到完整对端 ID 和独占的双向流，接收方用此 ID 标识发送者。握手失败只结束本次调用，可继续 `accept`。`port()` 供 T08 发布。T04 不启动常驻会话任务。
 
-- [ ] **Step 1** 在 `mod.rs` 挂 `#[cfg(test)] mod loopback_tests;`。写 `listen_and_rebind`，用 `Builder::new_current_thread().enable_all().build()` 自建运行时，在 `block_on` 外把 `rt.handle()` 传给 `start`。先用 `ListenConfig { port: 0, ..Default::default() }` 验证 `assert!(ep.listener.local_addr().unwrap().ip().is_unspecified())` 并停止。再用回环端口 0 的 `cfg` 验证释放。
+- [x] **Step 1** 在 `mod.rs` 挂 `#[cfg(test)] mod loopback_tests;`。写 `listen_and_rebind`，用 `Builder::new_current_thread().enable_all().build()` 自建运行时，在 `block_on` 外把 `rt.handle()` 传给 `start`。先用 `ListenConfig { port: 0, ..Default::default() }` 验证 `assert!(ep.listener.local_addr().unwrap().ip().is_unspecified())` 并停止。再用回环端口 0 的 `cfg` 验证释放。
 
   ```rust
   let default = ListenConfig::default();
@@ -130,7 +130,7 @@
   assert!(std::net::TcpListener::bind(addr).is_ok());
   ```
 
-- [ ] **Step 2** 写 `occupied_port_is_reachable`。用回环 `std::net::TcpListener` 占住系统分配的端口 `busy`，乙首选该端口，甲用端口 0。`assert_ne!(b_ep.port().get(), busy)`。用 `tokio::join!` 运行 `a_ep.connect(b.device_id(), addr)` 与 `b_ep.accept()`，`addr` 用回环地址和乙实际端口。两端均检查 `assert!(conn.stream.get_ref().0.nodelay().unwrap())`，再按 T05 调用方式收发。全程限时 5 秒。
+- [x] **Step 2** 写 `occupied_port_is_reachable`。用回环 `std::net::TcpListener` 占住系统分配的端口 `busy`，乙首选该端口，甲用端口 0。`assert_ne!(b_ep.port().get(), busy)`。用 `tokio::join!` 运行 `a_ep.connect(b.device_id(), addr)` 与 `b_ep.accept()`，`addr` 用回环地址和乙实际端口。两端均检查 `assert!(conn.stream.get_ref().0.nodelay().unwrap())`，再按 T05 调用方式收发。全程限时 5 秒。
 
   ```rust
   let (peer_b, mut tx) = out.into_parts();
@@ -148,7 +148,7 @@
   assert_eq!(&buf, b"pong");
   ```
 
-- [ ] **Step 3** 写下列 `#[tokio::test]`。准备完夹具才 `tokio::time::pause()`，记下 `start = tokio::time::Instant::now()`。用 `timeout(Duration::from_secs(11), attempt).await.unwrap()` 驱动，停滞时让虚拟时间自动推进。每例断言 `assert!(matches!(result, Err(ConnectError::Timeout)))` 和 `assert!((Duration::from_secs(10)..Duration::from_secs(11)).contains(&start.elapsed()))`。
+- [x] **Step 3** 写下列 `#[tokio::test]`。准备完夹具才 `tokio::time::pause()`，记下 `start = tokio::time::Instant::now()`。用 `timeout(Duration::from_secs(11), attempt).await.unwrap()` 驱动，停滞时让虚拟时间自动推进。每例断言 `assert!(matches!(result, Err(ConnectError::Timeout)))` 和 `assert!((Duration::from_secs(10)..Duration::from_secs(11)).contains(&start.elapsed()))`。
 
   | 测试 | 安排与释放证据 |
   | --- | --- |
@@ -158,17 +158,17 @@
 
   检查关闭前 `tokio::time::resume()`。裸对端 `read_to_end(&mut wire)` 限时 2 秒，超时即失败。对读取结果断言 `assert!(eof.is_ok() || eof.is_err_and(|e| matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted)))`。
 
-- [ ] **Step 4** 运行 `cargo test -p local-first-core --locked --lib transfer::loopback_tests::`。**Expected** 新测试因缺少 `Endpoint`、`ListenConfig` 或 `connect_with` 编译失败。
+- [x] **Step 4** 运行 `cargo test -p local-first-core --locked --lib transfer::loopback_tests::`。**Expected** 新测试因缺少 `Endpoint`、`ListenConfig` 或 `connect_with` 编译失败。
 
-- [ ] **Step 5** 在 `mod.rs` 实现 `ListenConfig::default`、`Endpoint::start` 及 `port`。启动时创建一次 `Tls`，按配置用 `std::net::TcpListener::bind`。仅首选端口非零且 `AddrInUse` 时，保持接口不变改绑端口 0 一次。其他错误原样返回。由 `local_addr()` 取得实际端口，设为非阻塞，在 [runtime.enter()](https://docs.rs/tokio/latest/tokio/runtime/struct.Handle.html#method.enter) 作用域内用 `tokio::net::TcpListener::from_std` 注册。`Endpoint` 独占监听，`stop(self)` 释放它，直接丢弃等效。不得跨 `await` 持有 enter guard。
+- [x] **Step 5** 在 `mod.rs` 实现 `ListenConfig::default`、`Endpoint::start` 及 `port`。启动时创建一次 `Tls`，按配置用 `std::net::TcpListener::bind`。仅首选端口非零且 `AddrInUse` 时，保持接口不变改绑端口 0 一次。其他错误原样返回。由 `local_addr()` 取得实际端口，设为非阻塞，在 [runtime.enter()](https://docs.rs/tokio/latest/tokio/runtime/struct.Handle.html#method.enter) 作用域内用 `tokio::net::TcpListener::from_std` 注册。`Endpoint` 独占监听，`stop(self)` 释放它，直接丢弃等效。不得跨 `await` 持有 enter guard。
 
-- [ ] **Step 6** 在 `mod.rs` 定义 `const CONNECT_TIMEOUT: Duration = Duration::from_secs(10)`。`connect` 将 `TcpStream::connect(addr)` 直接交给私有 `async fn connect_with(&self, target_id: &str, addr: SocketAddrV4, dial: impl Future<Output = io::Result<TcpStream>>) -> Result<Connection, ConnectError>`。同一个 `tokio::time::timeout` 包住 `dial.await`、`set_nodelay(true)` 和 `self.tls.connect(tcp, *addr.ip(), target_id)`，禁止在两个阶段重新计时。
+- [x] **Step 6** 在 `mod.rs` 定义 `const CONNECT_TIMEOUT: Duration = Duration::from_secs(10)`。`connect` 将 `TcpStream::connect(addr)` 直接交给私有 `async fn connect_with(&self, target_id: &str, addr: SocketAddrV4, dial: impl Future<Output = io::Result<TcpStream>>) -> Result<Connection, ConnectError>`。同一个 `tokio::time::timeout` 包住 `dial.await`、`set_nodelay(true)` 和 `self.tls.connect(tcp, *addr.ip(), target_id)`，禁止在两个阶段重新计时。
 
-- [ ] **Step 7** 实现 `Endpoint::accept`。等待 `listener.accept()` 后调用私有 `async fn accept_tcp(&self, tcp: TcpStream) -> Result<Connection, ConnectError>`，从此处起限时 10 秒，设 `TCP_NODELAY` 并调用 `self.tls.accept(tcp)`。两条路径将 TCP 错误映射为 `Io`，到期映射为 `Timeout`，握手分类原样保留。超时直接丢弃持有套接字的 future，不分离任务。
+- [x] **Step 7** 实现 `Endpoint::accept`。等待 `listener.accept()` 后调用私有 `async fn accept_tcp(&self, tcp: TcpStream) -> Result<Connection, ConnectError>`，从此处起限时 10 秒，设 `TCP_NODELAY` 并调用 `self.tls.accept(tcp)`。两条路径将 TCP 错误映射为 `Io`，到期映射为 `Timeout`，握手分类原样保留。超时直接丢弃持有套接字的 future，不分离任务。
 
-- [ ] **Step 8** 运行 `cargo test -p local-first-core --locked --lib transfer::loopback_tests::` 和 `cargo test -p local-first-core --locked --lib transfer::`。**Expected** 分别通过 5 个和 13 个用例，无忽略，无需外网或实际等待 10 秒。
+- [x] **Step 8** 运行 `cargo test -p local-first-core --locked --lib transfer::loopback_tests::` 和 `cargo test -p local-first-core --locked --lib transfer::`。**Expected** 分别通过 5 个和 13 个用例，无忽略，无需外网或实际等待 10 秒。
 
-- [ ] **Step 9** 在隔离的 T04 工作区执行回归，逐条确认退出码。**Expected** 测试、格式、静态检查、Core 独立编译及差异检查通过，无新增警告，依赖树不含 Tauri 及插件。
+- [x] **Step 9** 在隔离的 T04 工作区执行回归，逐条确认退出码。**Expected** 测试、格式、静态检查、Core 独立编译及差异检查通过，无新增警告，依赖树不含 Tauri 及插件。
 
   ```powershell
   cargo fmt --all --check
@@ -180,4 +180,4 @@
   git diff --check
   ```
 
-- [ ] **Step 10** 只核对文件表第 2 组，按调度交付实现提交 `feat: 支持 IPv4 监听回退和单地址十秒连接时限`。向协调者返回 T05 可用接口、实际命令结果和未验证项。真实 `offer` 冒充复测归 T06，防火墙及其他实机验证沿用[待验证清单](tasks.md#实机待验证清单)。
+- [x] **Step 10** 只核对文件表第 2 组，按调度交付实现提交 `feat: 支持 IPv4 监听回退和单地址十秒连接时限`。向协调者返回 T05 可用接口、实际命令结果和未验证项。真实 `offer` 冒充复测归 T06，防火墙及其他实机验证沿用[待验证清单](tasks.md#实机待验证清单)。

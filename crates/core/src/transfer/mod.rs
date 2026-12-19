@@ -1,11 +1,127 @@
 //! 基于设备身份的双向认证连接。
 
+use crate::identity::DeviceIdentity;
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::num::NonZeroU16;
+use std::time::Duration;
 use std::{fmt, io};
+use tls::Tls;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::runtime::Handle;
+use tokio::time::timeout;
 use tokio_rustls::TlsStream;
 
 mod tls;
+
+#[cfg(test)]
+mod loopback_tests;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy)]
+pub struct ListenConfig {
+    pub interface: Ipv4Addr,
+    /// 首选端口。设为 0 或端口已被占用时由系统分配。
+    pub port: u16,
+}
+
+impl Default for ListenConfig {
+    fn default() -> Self {
+        Self {
+            interface: Ipv4Addr::UNSPECIFIED,
+            port: 45679,
+        }
+    }
+}
+
+/// 每个端点持有一个 IPv4 监听套接字，收发共用启动时生成的证书。
+pub struct Endpoint {
+    listener: TcpListener,
+    port: NonZeroU16,
+    tls: Tls,
+}
+
+impl Endpoint {
+    /// 在调用方启用了网络和时间驱动的 Tokio 运行时上注册监听。
+    /// 启动不创建后台任务，调用方在该运行时上驱动 connect 和 accept。
+    pub fn start(
+        runtime: &Handle,
+        identity: &DeviceIdentity,
+        config: ListenConfig,
+    ) -> io::Result<Self> {
+        let tls = Tls::new(identity)?;
+        let ListenConfig { interface, port } = config;
+        let socket = match std::net::TcpListener::bind((interface, port)) {
+            Err(err) if port != 0 && err.kind() == io::ErrorKind::AddrInUse => {
+                std::net::TcpListener::bind((interface, 0))?
+            }
+            result => result?,
+        };
+        let port = NonZeroU16::new(socket.local_addr()?.port())
+            .ok_or_else(|| io::Error::other("未获得有效的 TCP 监听端口"))?;
+        socket.set_nonblocking(true)?;
+        let listener = {
+            let _guard = runtime.enter();
+            TcpListener::from_std(socket)?
+        };
+        Ok(Self {
+            listener,
+            port,
+            tls,
+        })
+    }
+
+    /// 返回实际监听端口，供设备发现公告使用。
+    pub fn port(&self) -> NonZeroU16 {
+        self.port
+    }
+
+    /// 连接单个地址并核对完整设备 ID。TCP 建连与 TLS 握手共用十秒。
+    pub async fn connect(
+        &self,
+        target_id: &str,
+        addr: SocketAddrV4,
+    ) -> Result<Connection, ConnectError> {
+        self.connect_with(target_id, addr, TcpStream::connect(addr))
+            .await
+    }
+
+    async fn connect_with(
+        &self,
+        target_id: &str,
+        addr: SocketAddrV4,
+        dial: impl Future<Output = io::Result<TcpStream>>,
+    ) -> Result<Connection, ConnectError> {
+        timeout(CONNECT_TIMEOUT, async {
+            let tcp = dial.await.map_err(ConnectError::Io)?;
+            tcp.set_nodelay(true).map_err(ConnectError::Io)?;
+            self.tls.connect(tcp, *addr.ip(), target_id).await
+        })
+        .await
+        .map_err(|_| ConnectError::Timeout)?
+    }
+
+    /// 收到 TCP 连接后开始计时。握手失败后仍可继续接收下一条连接。
+    pub async fn accept(&self) -> Result<Connection, ConnectError> {
+        let (tcp, _) = self.listener.accept().await.map_err(ConnectError::Io)?;
+        self.accept_tcp(tcp).await
+    }
+
+    async fn accept_tcp(&self, tcp: TcpStream) -> Result<Connection, ConnectError> {
+        timeout(CONNECT_TIMEOUT, async {
+            tcp.set_nodelay(true).map_err(ConnectError::Io)?;
+            self.tls.accept(tcp).await
+        })
+        .await
+        .map_err(|_| ConnectError::Timeout)?
+    }
+
+    /// 释放监听。已交付的连接由各会话独立持有。
+    pub fn stop(self) {
+        drop(self);
+    }
+}
 
 #[derive(Debug)]
 pub enum ConnectError {

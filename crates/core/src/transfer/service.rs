@@ -1,5 +1,5 @@
 use super::frame::{PendingFrame, WireError};
-use super::protocol::{Accepted, Control};
+use super::protocol::{Accepted, CancelReason, Control};
 use super::{
     ConnectError, Endpoint, IncomingItem, Item, ItemKind, ListenConfig, Offer, RejectReason,
     session,
@@ -103,7 +103,17 @@ pub enum TransferState {
     Receiving,
     Completed,
     Rejected(RejectReason),
+    Cancelled {
+        by: TransferSide,
+        reason: CancelReason,
+    },
     Failed(Failure),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferSide {
+    Sender,
+    Receiver,
 }
 
 #[derive(Debug)]

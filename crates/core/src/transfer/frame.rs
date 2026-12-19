@@ -54,7 +54,7 @@ impl FrameReader {
         Ok(len)
     }
 
-    /// 写落地端挂起时只探测长度和类型，不预读下一块数据。
+    /// 先读取长度和类型，以便在读取载荷之前检查边界。
     pub(super) async fn read_kind(
         &mut self,
         r: &mut (impl AsyncRead + Unpin),

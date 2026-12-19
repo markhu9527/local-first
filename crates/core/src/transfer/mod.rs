@@ -21,8 +21,10 @@ mod session;
 mod tls;
 
 pub use item::IncomingItem;
-pub use protocol::{Item, ItemKind, Offer, RejectReason};
-pub use service::{Failure, Incoming, OutgoingItem, TransferEvent, TransferService, TransferState};
+pub use protocol::{CancelReason, Item, ItemKind, Offer, RejectReason};
+pub use service::{
+    Failure, Incoming, OutgoingItem, TransferEvent, TransferService, TransferSide, TransferState,
+};
 
 #[cfg(test)]
 mod loopback_tests;

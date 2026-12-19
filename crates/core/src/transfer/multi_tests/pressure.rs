@@ -3,6 +3,7 @@ use crate::identity::Platform;
 use crate::transfer::frame::PendingFrame;
 use crate::transfer::protocol::{Accepted, Control};
 use crate::transfer::service::select_sources;
+use crate::transfer::session::SessionError;
 use crate::transfer::{Item, Offer};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -107,7 +108,10 @@ async fn abort_partial_receipt() {
             session.send_items(vec![(3, item)]),
             write_bytes(&mut peer, &invalid)
         );
-        assert!(matches!(result, Err(Failure::Protocol)));
+        assert!(matches!(
+            result,
+            Err(SessionError::Local(Failure::Protocol))
+        ));
         session.close().await;
         let mut prefix = Vec::new();
         peer.read_to_end(&mut prefix).await.unwrap();
@@ -122,7 +126,7 @@ async fn abort_partial_receipt() {
         let items = targets.into_iter().zip([3, 65_539, 0, 4]).collect();
         assert!(matches!(
             session.receive_items(items).await,
-            Err(Failure::Protocol)
+            Err(SessionError::Local(Failure::Protocol))
         ));
         assert_eq!(check_outputs(&records, &[], &PARTIAL), 0);
         session.close().await;
@@ -152,7 +156,10 @@ async fn abort_partial_receipt() {
             write_bytes(&mut peer, &data(2, b"a")).await;
             write_bytes(&mut peer, &data(4, b"b")).await;
         });
-        assert!(matches!(result, Err(Failure::Protocol)));
+        assert!(matches!(
+            result,
+            Err(SessionError::Local(Failure::Protocol))
+        ));
         assert_eq!(check_outputs(&records, &[0], &[2, 3, 4]), 4);
         session.close().await;
         let mut observed = Vec::new();

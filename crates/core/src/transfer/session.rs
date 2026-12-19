@@ -5,7 +5,7 @@ use super::protocol::{Accepted, CancelReason, Control};
 use super::service::{Decision, Emit, Job, select_sources};
 use super::{
     Connection, Endpoint, Failure, Incoming, IncomingItem, OutgoingItem, RejectReason,
-    TransferEvent, TransferState,
+    TransferEvent, TransferSide, TransferState,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -15,6 +15,9 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, split};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use uuid::Uuid;
+
+mod ending;
+pub(super) use ending::SessionError;
 
 // 对端停止读取时，写帧或关闭流也必须能结束。超时后弃用整个连接。
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -173,14 +176,14 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         close(self.tx).await;
     }
 
-    async fn fail(&mut self, failure: Failure) -> Failure {
+    async fn fail(&mut self, failure: Failure) -> SessionError {
         if self.queue.started() {
             self.closing = Closing::Abort;
         }
         let reason = match failure {
             Failure::Storage(_) => CancelReason::Storage,
             Failure::Protocol => CancelReason::Protocol,
-            _ => return failure,
+            _ => return failure.into(),
         };
         if matches!(self.closing, Closing::Graceful)
             && let Ok(mut frame) = PendingFrame::control(&Control::Cancel { reason })
@@ -195,24 +198,19 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
                 _ = std::future::ready(()) => Closing::ResumeCancel(frame),
             };
         }
-        failure
+        failure.into()
     }
 
     /// 远端取消和网络错误直接返回，本地发现违规才发取消帧。
-    async fn unexpected(&mut self, message: Result<Control, WireError>) -> Failure {
+    async fn unexpected(&mut self, message: Result<Control, WireError>) -> SessionError {
         match message {
-            Err(WireError::Io(e)) => Failure::Io(e),
-            Ok(Control::Cancel {
-                reason: CancelReason::Protocol,
-            }) => Failure::Protocol,
-            Ok(Control::Cancel {
-                reason: CancelReason::Storage,
-            }) => Failure::PeerStorage,
+            Err(WireError::Io(e)) => Failure::Io(e).into(),
+            Ok(Control::Cancel { reason }) => SessionError::Peer(reason),
             _ => self.fail(Failure::Protocol).await,
         }
     }
 
-    async fn write_guarded(&mut self, mut frame: PendingFrame) -> Result<(), Failure> {
+    async fn write_guarded(&mut self, mut frame: PendingFrame) -> Result<(), SessionError> {
         tokio::select! {
             biased;
             message = self.receipts.read_until(&mut self.frames, &mut self.rx, None) => {
@@ -226,13 +224,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
                 if result.is_err() {
                     self.closing = Closing::Abort;
                 }
-                result.map_err(Failure::Io)
+                Ok(result.map_err(Failure::Io)?)
             }
         }
     }
 
     // 已在前一阶段开头的消息不能被下一阶段当作合法输入。
-    async fn check_partial(&mut self) -> Result<(), Failure> {
+    async fn check_partial(&mut self) -> Result<(), SessionError> {
         if self.frames.has_partial() {
             let message = read_control(&mut self.frames, &mut self.rx).await;
             return Err(self.unexpected(message).await);
@@ -243,12 +241,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
     pub(super) async fn send_items(
         &mut self,
         items: Vec<(u32, OutgoingItem)>,
-    ) -> Result<(), Failure> {
+    ) -> Result<(), SessionError> {
         let result = self.send_all(items).await;
         self.finish_batch(result).await
     }
 
-    async fn send_all(&mut self, items: Vec<(u32, OutgoingItem)>) -> Result<(), Failure> {
+    async fn send_all(&mut self, items: Vec<(u32, OutgoingItem)>) -> Result<(), SessionError> {
         self.receipts.pending = items.iter().map(|(i, item)| (*i, item.size == 0)).collect();
         for (index, item) in items {
             if item.size != 0 {
@@ -262,7 +260,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         Ok(())
     }
 
-    pub(super) async fn send_body(&mut self, mut source: ItemSource) -> Result<(), Failure> {
+    pub(super) async fn send_body(&mut self, mut source: ItemSource) -> Result<(), SessionError> {
         while source.remaining() != 0 {
             // 有效回执在读分支内部消化，短读中的 next_frame 始终是同一个 future。
             let next = tokio::select! {
@@ -281,7 +279,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         Ok(())
     }
 
-    pub(super) async fn expect_receipt(&mut self, index: u32) -> Result<(), Failure> {
+    pub(super) async fn expect_receipt(&mut self, index: u32) -> Result<(), SessionError> {
         match self
             .receipts
             .read_until(&mut self.frames, &mut self.rx, Some(index))
@@ -296,7 +294,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
     async fn guard_boundary(
         &mut self,
         operation: impl Future<Output = Result<(), Failure>>,
-    ) -> Result<(), Failure> {
+    ) -> Result<(), SessionError> {
         tokio::select! {
             biased;
             started = self.queue.drive(&mut self.tx, self.frames.wait_start(&mut self.rx)) => {
@@ -312,7 +310,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         }
     }
 
-    pub(super) async fn send_accept(&mut self, items: Vec<Accepted>) -> Result<(), Failure> {
+    pub(super) async fn send_accept(&mut self, items: Vec<Accepted>) -> Result<(), SessionError> {
         let frame = PendingFrame::control(&Control::Accept { items }).map_err(Failure::Io)?;
         self.guard_boundary(std::future::ready(Ok(()))).await?;
         self.write_guarded(frame).await?;
@@ -322,12 +320,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
     pub(super) async fn receive_items(
         &mut self,
         items: Vec<(IncomingItem, u64)>,
-    ) -> Result<(), Failure> {
+    ) -> Result<(), SessionError> {
         let result = self.receive_all(items).await;
         self.finish_batch(result).await
     }
 
-    async fn finish_batch(&mut self, result: Result<(), Failure>) -> Result<(), Failure> {
+    async fn finish_batch(&mut self, result: Result<(), SessionError>) -> Result<(), SessionError> {
         if result.is_err() {
             // 对端可能已停读。只在帧边界尝试关闭一次，不续写队列或受阻的取消帧。
             if !self.queue.started() && matches!(self.closing, Closing::Graceful) {
@@ -343,7 +341,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         result
     }
 
-    async fn receive_all(&mut self, items: Vec<(IncomingItem, u64)>) -> Result<(), Failure> {
+    async fn receive_all(&mut self, items: Vec<(IncomingItem, u64)>) -> Result<(), SessionError> {
         let next_data = |rest: &[(IncomingItem, u64)]| {
             rest.iter()
                 .find(|(_, size)| *size != 0)
@@ -372,7 +370,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         self.check_partial().await
     }
 
-    async fn read_data(&mut self) -> Result<Vec<u8>, Failure> {
+    async fn read_data(&mut self) -> Result<Vec<u8>, SessionError> {
         let read = self.frames.read(&mut self.rx);
         match self.queue.drive(&mut self.tx, read).await? {
             Ok(body) if body[0] == 1 => Ok(body),
@@ -381,19 +379,38 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         }
     }
 
-    // 上一项还没发布时，至多保留下一个非空条目的首帧。
-    async fn preview_next(&mut self, index: u32, size: u64) -> Result<(), Failure> {
-        if self.buffered.is_none() {
-            let body = self.read_data().await?;
-            if !data_parts(&body).is_ok_and(|(i, data)| i == index && data.len() as u64 <= size) {
-                return Err(self.fail(Failure::Protocol).await);
-            }
-            self.buffered = Some(body);
+    // 落地端挂起时最多暂存一帧，先校验帧头以免等待违规帧的载荷。
+    async fn preview_next(&mut self, next: Option<(u32, u64)>) -> Result<(), SessionError> {
+        if self.buffered.is_some() {
+            return Ok(());
         }
+        let kind = self
+            .queue
+            .drive(&mut self.tx, self.frames.read_kind(&mut self.rx))
+            .await?;
+        let (index, size) = match kind {
+            Ok(FrameKind::Data { payload_len }) => match next {
+                Some((index, size)) if payload_len as u64 <= size => (index, size),
+                _ => return Err(self.fail(Failure::Protocol).await),
+            },
+            Ok(FrameKind::Control) => {
+                let message = self
+                    .queue
+                    .drive(&mut self.tx, read_control(&mut self.frames, &mut self.rx))
+                    .await?;
+                return Err(self.unexpected(message).await);
+            }
+            Err(e) => return Err(self.unexpected(Err(e)).await),
+        };
+        let body = self.read_data().await?;
+        if !data_parts(&body).is_ok_and(|(i, data)| i == index && data.len() as u64 <= size) {
+            return Err(self.fail(Failure::Protocol).await);
+        }
+        self.buffered = Some(body);
         Ok(())
     }
 
-    pub(super) async fn receive_body(&mut self, mut sink: ItemSink) -> Result<(), Failure> {
+    pub(super) async fn receive_body(&mut self, mut sink: ItemSink) -> Result<(), SessionError> {
         while sink.remaining() != 0 {
             let body = match self.buffered.take() {
                 Some(body) => body,
@@ -407,25 +424,17 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
             let result = tokio::select! {
                 biased;
                 result = &mut write => result,
-                kind = self.queue.drive(&mut self.tx, self.frames.read_kind(&mut self.rx)) => match kind? {
-                    Ok(FrameKind::Data { payload_len }) => {
-                        if data_parts(&body).is_ok_and(|(_, current)| {
-                            let limit = match remaining - current.len() as u64 {
-                                0 => self.next_data.map_or(0, |(_, size)| size),
-                                rest => rest,
-                            };
-                            payload_len as u64 <= limit
-                        }) {
-                            self.queue.drive(&mut self.tx, write).await?
-                        } else {
-                            Err(Failure::Protocol)
+                preview = async {
+                    let next = match data_parts(&body) {
+                        Ok((index, bytes)) if (bytes.len() as u64) < remaining => {
+                            Some((index, remaining - bytes.len() as u64))
                         }
-                    }
-                    Ok(FrameKind::Control) => {
-                        let message = read_control(&mut self.frames, &mut self.rx).await;
-                        return Err(self.unexpected(message).await);
-                    }
-                    Err(e) => return Err(self.unexpected(Err(e)).await),
+                        _ => self.next_data,
+                    };
+                    self.preview_next(next).await
+                } => {
+                    preview?;
+                    self.queue.drive(&mut self.tx, write).await?
                 }
             };
             if let Err(e) = result {
@@ -433,15 +442,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
             }
         }
 
-        let Some((index, size)) = self.next_data else {
+        if self.next_data.is_none() {
             return self.guard_boundary(sink.finish()).await;
-        };
+        }
         // 半帧由 reader 保留，不妨碍发布和回执。
         let finish = sink.finish();
         tokio::pin!(finish);
         let result = tokio::select! {
             biased;
-            preview = self.preview_next(index, size) => {
+            preview = self.preview_next(self.next_data) => {
                 preview?;
                 self.queue.drive(&mut self.tx, finish).await?
             }
@@ -453,11 +462,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> DataSession<R, W> {
         }
     }
 
-    pub(super) async fn send_receipt(&mut self, index: u32) -> Result<(), Failure> {
+    pub(super) async fn send_receipt(&mut self, index: u32) -> Result<(), SessionError> {
         self.queue.push(index);
         tokio::select! {
             biased;
-            result = self.queue.write_one(&mut self.tx) => result.map_err(Failure::Io),
+            result = self.queue.write_one(&mut self.tx) => Ok(result.map_err(Failure::Io)?),
             _ = std::future::ready(()) => Ok(()),
         }
     }
@@ -480,7 +489,7 @@ pub(super) async fn outbound(ep: Arc<Endpoint>, job: Job, emit: Emit) {
     let (rx, tx) = split(conn.into_parts().1);
     let mut session = DataSession::new(FrameReader::default(), rx, tx);
     let result = send_offer(&mut session, job, report).await;
-    report(result.unwrap_or_else(TransferState::Failed));
+    report(result.unwrap_or_else(|e| e.into_state(TransferSide::Receiver)));
     session.close().await;
 }
 
@@ -488,7 +497,7 @@ async fn send_offer(
     session: &mut DataSession<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
     job: Job,
     report: impl Fn(TransferState),
-) -> Result<TransferState, Failure> {
+) -> Result<TransferState, SessionError> {
     write_frame(&mut session.tx, job.frame)
         .await
         .map_err(Failure::Io)?;
@@ -563,7 +572,7 @@ async fn receive(
     let decision = tokio::select! {
         biased;
         message = read_control(&mut session.frames, &mut session.rx) => {
-            return Some((transfer_id, TransferState::Failed(session.unexpected(message).await)));
+            return Some((transfer_id, session.unexpected(message).await.into_state(TransferSide::Sender)));
         }
         result = decision => result,
     };
@@ -593,7 +602,7 @@ async fn receive(
                 Ok(TransferState::Completed)
             }
             .await;
-            result.unwrap_or_else(TransferState::Failed)
+            result.unwrap_or_else(|e: SessionError| e.into_state(TransferSide::Sender))
         }
         Err(_) => TransferState::Failed(Failure::DecisionDropped),
     };

@@ -1,4 +1,5 @@
 use super::*;
+use crate::transfer::session::SessionError;
 
 async fn offered(
     items: Vec<OutgoingItem>,
@@ -198,7 +199,10 @@ async fn split_receipt() {
             if index == 0 {
                 assert!(result.is_ok());
             } else {
-                assert!(matches!(result, Err(Failure::Protocol)));
+                assert!(matches!(
+                    result,
+                    Err(SessionError::Local(Failure::Protocol))
+                ));
             }
         }
     })

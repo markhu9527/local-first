@@ -1,5 +1,7 @@
 use super::*;
+use crate::transfer::CancelReason;
 use crate::transfer::protocol::Accepted;
+use crate::transfer::session::SessionError;
 use crate::transfer::{Incoming, TransferEvent};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -54,7 +56,7 @@ async fn accepted(
     (rx, events, peer, id)
 }
 
-fn assert_discarded(counts: &Mutex<Writes>, written: usize) {
+pub(super) fn assert_discarded(counts: &Mutex<Writes>, written: usize) {
     let writes = counts.lock().unwrap();
     assert_eq!(writes.written, written);
     assert_eq!(writes.discarded, 1);
@@ -179,7 +181,10 @@ async fn early_frame_stays_early() {
                 write_bytes(&mut peer, &frame[cut..]).await;
                 receive.await
             };
-            assert!(matches!(result, Err(Failure::Protocol)));
+            assert!(matches!(
+                result,
+                Err(SessionError::Local(Failure::Protocol))
+            ));
             session.close().await;
             assert_cancel(&mut peer, "protocol").await;
             assert_discarded(&counts, 0);
@@ -216,7 +221,10 @@ async fn partial_cancel_during_accept_flush() {
             });
             result
         };
-        assert!(matches!(result, Err(Failure::PeerStorage)));
+        assert!(matches!(
+            result,
+            Err(SessionError::Peer(CancelReason::Storage))
+        ));
         session.close().await;
         assert_closed(&mut peer).await;
     })
@@ -265,7 +273,10 @@ async fn extra_frame_before_receipt() {
                 }
                 receive.await
             };
-            assert!(matches!(result, Err(Failure::Protocol)));
+            assert!(matches!(
+                result,
+                Err(SessionError::Local(Failure::Protocol))
+            ));
             session.close().await;
             assert_cancel(&mut peer, "protocol").await;
             assert_discarded(&counts, 5);
@@ -469,32 +480,6 @@ async fn overrun_interrupts_a_blocked_last_write() {
             [Failed(Failure::Protocol)]
         ));
         assert_discarded(&counts, 2);
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn blocked_sink_does_not_prefetch_next_payload() {
-    within_limit(async {
-        let (sock, mut peer) = duplex(256);
-        let (rx, tx) = split(sock);
-        let consumed = Arc::new(AtomicUsize::new(0));
-        let mut session =
-            DataSession::new(FrameReader::default(), ReadProbe(rx, consumed.clone()), tx);
-        let (pause, reached, release) = gate();
-        let (item, counts) = sink(7, None, VecDeque::from([(Stage::Write, pause)]));
-        let first = data(7, b"abc");
-        write_bytes(&mut peer, &[first.clone(), data(7, b"def")].concat()).await;
-        let receive = session.receive_body(ItemSink::new(item, 6));
-        tokio::pin!(receive);
-        assert_pending(&mut receive).await;
-        reached.await.unwrap();
-        // 至多探测下一帧的长度与类型，用于辨别断开或反向取消。
-        assert!(consumed.load(Ordering::SeqCst) <= first.len() + 5);
-        assert_eq!(counts.lock().unwrap().written, 2);
-        release.send(()).unwrap();
-        receive.await.unwrap();
-        assert_eq!(counts.lock().unwrap().published, b"abcdef");
     })
     .await;
 }

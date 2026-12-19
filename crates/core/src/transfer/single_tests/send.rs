@@ -1,7 +1,9 @@
 use super::*;
+use crate::transfer::CancelReason;
 use crate::transfer::ConnectError;
+use crate::transfer::session::SessionError;
 
-async fn offered(
+pub(super) async fn offered(
     item: OutgoingItem,
 ) -> (
     TransferService,
@@ -27,7 +29,11 @@ async fn offered(
     (tx, events, stream, id, index)
 }
 
-async fn read_data(peer: &mut (impl AsyncRead + Unpin), index: u32, len: usize) -> Vec<u8> {
+pub(super) async fn read_data(
+    peer: &mut (impl AsyncRead + Unpin),
+    index: u32,
+    len: usize,
+) -> Vec<u8> {
     assert_eq!(peer.read_u32().await.unwrap() as usize, 5 + len);
     assert_eq!(peer.read_u8().await.unwrap(), 1);
     assert_eq!(peer.read_u32().await.unwrap(), index);
@@ -122,7 +128,10 @@ async fn receipt_must_match_and_follow_data() {
             assert_pending(&mut transfer).await;
             assert_eq!(read_data(&mut peer, 7, 3).await, b"abc");
             write_bytes(&mut peer, &ack[cut..]).await;
-            assert!(matches!(transfer.await, Err(Failure::Protocol)));
+            assert!(matches!(
+                transfer.await,
+                Err(SessionError::Local(Failure::Protocol))
+            ));
             assert_eq!(read_json(&mut peer).await, cancel("protocol"));
         }
 
@@ -177,7 +186,10 @@ async fn partial_receipt_during_last_short_write() {
             });
             result
         };
-        assert!(matches!(result, Err(Failure::Protocol)));
+        assert!(matches!(
+            result,
+            Err(SessionError::Local(Failure::Protocol))
+        ));
         tokio::join!(session.close(), assert_cancel(&mut peer, "protocol"));
     })
     .await;
@@ -195,7 +207,10 @@ async fn backpressure_and_reverse_cancel() {
             reached.await.unwrap();
             write_bytes(&mut peer, &packet(&cancel("storage"))).await;
         });
-        assert!(matches!(result, Err(Failure::PeerStorage)));
+        assert!(matches!(
+            result,
+            Err(SessionError::Peer(CancelReason::Storage))
+        ));
         session.close().await;
         assert_closed(&mut peer).await;
 
@@ -214,9 +229,15 @@ async fn backpressure_and_reverse_cancel() {
                 sending.await
             };
             if reverse["type"] == "cancel" {
-                assert!(matches!(result, Err(Failure::PeerStorage)));
+                assert!(matches!(
+                    result,
+                    Err(SessionError::Peer(CancelReason::Storage))
+                ));
             } else {
-                assert!(matches!(result, Err(Failure::Protocol)));
+                assert!(matches!(
+                    result,
+                    Err(SessionError::Local(Failure::Protocol))
+                ));
             }
             session.close().await;
             let mut prefix = Vec::new();
@@ -252,7 +273,7 @@ async fn full_transport_does_not_delay_storage_error() {
         let (item, _) = source(io::Read::take(io::repeat(9), 65_536), 65_537, None);
         let result = session.send_body(ItemSource::new(7, item)).await;
         assert!(
-            matches!(result, Err(Failure::Storage(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+            matches!(result, Err(SessionError::Local(Failure::Storage(e))) if e.kind() == io::ErrorKind::UnexpectedEof)
         );
         tokio::join!(session.close(), async {
             assert_eq!(read_data(&mut peer, 7, 65_536).await, vec![9; 65_536]);

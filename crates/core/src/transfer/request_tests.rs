@@ -151,7 +151,7 @@ pub(super) async fn connect(
         .1
 }
 
-fn offer(id: Uuid) -> Value {
+pub(super) fn offer(id: Uuid) -> Value {
     json!({
         "type":"offer","transferId":id,"senderName":"甲","senderPlatform":"linux",
         "items":[{"index":0,"kind":"text","size":3}]

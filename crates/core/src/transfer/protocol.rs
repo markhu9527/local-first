@@ -94,9 +94,11 @@ pub enum RejectReason {
     Invalid,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) enum CancelReason {
+pub enum CancelReason {
+    User,
+    Shutdown,
     Protocol,
     Storage,
 }

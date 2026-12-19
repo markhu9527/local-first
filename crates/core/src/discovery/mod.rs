@@ -8,7 +8,7 @@ mod transport;
 mod loopback_tests;
 
 use std::io::{self, ErrorKind};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -135,7 +135,7 @@ impl Shared {
         });
     }
 
-    fn receive_datagram(&self, packet: &[u8], received: Instant) {
+    fn receive_datagram(&self, packet: &[u8], source: Ipv4Addr, received: Instant) {
         let Some(message) = decode_packet(packet) else {
             return;
         };
@@ -143,7 +143,7 @@ impl Shared {
             Message::Announce(a) => {
                 state
                     .peers
-                    .receive_announcement(&self.local.device_id, a, received)
+                    .receive_announcement(&self.local.device_id, a, source, received)
             }
             Message::Goodbye {
                 device_id,
@@ -286,6 +286,13 @@ impl DiscoveryService {
         self.shared.snapshot(&state)
     }
 
+    /// 按完整设备 ID 查询当前实例未过期的传输地址，最近收到公告的来源在前。
+    /// 仅返回公告中带 TCP 端口的来源，连接时仍需核对对端身份。
+    pub fn transfer_candidates(&self, device_id: &str) -> Vec<SocketAddrV4> {
+        let state = self.shared.state.lock().expect("设备发现状态锁已损坏");
+        state.peers.transfer_candidates(device_id, Instant::now())
+    }
+
     pub fn stop(&mut self) {
         self.stop_worker(WorkerSignal::Exit);
     }
@@ -387,15 +394,15 @@ fn run_discovery(
             read_timeout = timeout;
         }
 
-        let received = socket.socket.recv(&mut buffer);
+        let received = socket.socket.recv_from(&mut buffer);
         if signal.load(Ordering::Acquire) != WorkerSignal::Run as u8 {
             break;
         }
         match received {
-            Ok(length) => {
-                let received = Instant::now();
-                shared.receive_datagram(&buffer[..length], received);
+            Ok((length, SocketAddr::V4(source))) => {
+                shared.receive_datagram(&buffer[..length], *source.ip(), Instant::now());
             }
+            Ok((_, SocketAddr::V6(_))) => {}
             Err(error)
                 if matches!(
                     error.kind(),

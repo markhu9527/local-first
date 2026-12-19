@@ -1,3 +1,5 @@
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
 
 use uuid::Uuid;
@@ -7,9 +9,38 @@ use super::protocol::Announcement;
 
 const PEER_TIMEOUT: Duration = Duration::from_secs(12);
 
-struct PeerEntry {
-    announcement: Announcement,
+struct SeenAddress {
+    ip: Ipv4Addr,
     last_seen: Instant,
+    transfer_port: Option<NonZeroU16>,
+}
+
+impl SeenAddress {
+    fn is_live(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_seen) < PEER_TIMEOUT
+    }
+}
+
+struct PeerEntry {
+    device: DeviceInfo,
+    instance_id: Uuid,
+    addresses: Vec<SeenAddress>,
+}
+
+impl PeerEntry {
+    fn record(&mut self, address: SeenAddress) {
+        if let Some(index) = self.addresses.iter().position(|old| old.ip == address.ip) {
+            if self.addresses[index].last_seen > address.last_seen {
+                return;
+            }
+            self.addresses.remove(index);
+        }
+        // 最新来源在前，接收时刻相同时后处理的公告优先。
+        let index = self
+            .addresses
+            .partition_point(|old| old.last_seen > address.last_seen);
+        self.addresses.insert(index, address);
+    }
 }
 
 #[derive(Default)]
@@ -22,40 +53,68 @@ impl PeerTable {
         &mut self,
         local_id: &str,
         announcement: Announcement,
+        source: Ipv4Addr,
         now: Instant,
     ) -> bool {
         let id = &announcement.device.device_id;
         if id == local_id {
             return false;
         }
+        let address = SeenAddress {
+            ip: source,
+            last_seen: now,
+            transfer_port: announcement.transfer_port,
+        };
         if let Some(entry) = self
             .entries
             .iter_mut()
-            .find(|entry| entry.announcement.device.device_id == *id)
+            .find(|entry| entry.device.device_id == *id)
         {
-            let changed = entry.announcement.device != announcement.device;
-            entry.announcement = announcement;
-            entry.last_seen = entry.last_seen.max(now);
+            let changed = entry.device != announcement.device;
+            entry.device = announcement.device;
+            if entry.instance_id != announcement.instance_id {
+                entry.instance_id = announcement.instance_id;
+                entry.addresses.clear();
+            }
+            entry.record(address);
             return changed;
         }
         self.entries.push(PeerEntry {
-            announcement,
-            last_seen: now,
+            device: announcement.device,
+            instance_id: announcement.instance_id,
+            addresses: vec![address],
         });
         true
     }
 
     pub(super) fn expire(&mut self, now: Instant) -> bool {
         let before = self.entries.len();
-        self.entries
-            .retain(|entry| now.saturating_duration_since(entry.last_seen) < PEER_TIMEOUT);
+        self.entries.retain_mut(|entry| {
+            entry.addresses.retain(|address| address.is_live(now));
+            !entry.addresses.is_empty()
+        });
         self.entries.len() != before
+    }
+
+    pub(super) fn transfer_candidates(&self, device_id: &str, now: Instant) -> Vec<SocketAddrV4> {
+        let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| entry.device.device_id == device_id)
+        else {
+            return Vec::new();
+        };
+        entry
+            .addresses
+            .iter()
+            .filter(|address| address.is_live(now))
+            .filter_map(|address| Some(SocketAddrV4::new(address.ip, address.transfer_port?.get())))
+            .collect()
     }
 
     pub(super) fn remove(&mut self, device_id: &str, instance_id: Uuid) -> bool {
         let Some(index) = self.entries.iter().position(|entry| {
-            entry.announcement.device.device_id == device_id
-                && entry.announcement.instance_id == instance_id
+            entry.device.device_id == device_id && entry.instance_id == instance_id
         }) else {
             return false;
         };
@@ -73,14 +132,15 @@ impl PeerTable {
     pub(super) fn last_seen(&self, device_id: &str) -> Option<Instant> {
         self.entries
             .iter()
-            .find(|entry| entry.announcement.device.device_id == device_id)
-            .map(|entry| entry.last_seen)
+            .find(|entry| entry.device.device_id == device_id)
+            .and_then(|entry| entry.addresses.first())
+            .map(|address| address.last_seen)
     }
 
     pub(super) fn devices(&self) -> Vec<DeviceInfo> {
         self.entries
             .iter()
-            .map(|entry| entry.announcement.device.clone())
+            .map(|entry| entry.device.clone())
             .collect()
     }
 }
@@ -88,20 +148,169 @@ impl PeerTable {
 #[cfg(test)]
 mod tests {
     use super::PeerTable;
-    use crate::discovery::protocol::{decode_packet, encode_announce, encode_goodbye};
+    use crate::discovery::protocol::{
+        Announcement, decode_packet, encode_announce, encode_goodbye,
+    };
     use crate::discovery::tests::{peer, service_with_events};
-    use crate::discovery::{DiscoveryService, DiscoverySnapshot, DiscoveryStatus};
+    use crate::discovery::{DiscoveryService, DiscoverySnapshot, DiscoveryStatus, Shared};
     use serde_json::{Value, json};
+    use std::net::{Ipv4Addr, SocketAddrV4};
     use std::num::NonZeroU16;
     use std::sync::mpsc::Receiver;
     use std::time::{Duration, Instant};
     use uuid::Uuid;
+
+    const A: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 45679);
+    const B: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 45680);
+
+    fn clock() -> impl Fn(u64) -> Instant {
+        let start = Instant::now();
+        move |ms| start + Duration::from_millis(ms)
+    }
+
+    fn candidates_at(shared: &Shared, id: &str, now: Instant) -> Vec<SocketAddrV4> {
+        shared
+            .state
+            .lock()
+            .unwrap()
+            .peers
+            .transfer_candidates(id, now)
+    }
+
+    fn packet_for(peer: &Announcement, address: SocketAddrV4) -> Vec<u8> {
+        encode_announce(&Announcement {
+            transfer_port: NonZeroU16::new(address.port()),
+            ..peer.clone()
+        })
+        .unwrap()
+    }
 
     fn running_service() -> (DiscoveryService, Receiver<DiscoverySnapshot>) {
         let (service, events) = service_with_events();
         service.shared.set_status(DiscoveryStatus::Running);
         assert_eq!(events.try_recv().unwrap(), service.snapshot());
         (service, events)
+    }
+
+    #[test]
+    fn candidates_expire_independently() {
+        let (service, events) = running_service();
+        let shared = &service.shared;
+        let p = peer(1);
+        let id = &p.device.device_id;
+        let at = clock();
+        let c = |ms| candidates_at(shared, id, at(ms));
+        let packet_a = packet_for(&p, A);
+        let packet_b = packet_for(&p, B);
+
+        shared.receive_datagram(&packet_a, *A.ip(), at(0));
+        let online = events.try_recv().unwrap();
+        assert_eq!(online.peers, [p.device.clone()]);
+        assert_eq!(c(0), [A]);
+        assert!(service.transfer_candidates(&id[..4]).is_empty());
+        shared.receive_datagram(&packet_b, *B.ip(), at(3000));
+        assert_eq!(c(3000), [B, A]);
+        shared.receive_datagram(&packet_a, *A.ip(), at(6000));
+        assert_eq!(c(6000), [A, B]);
+        assert_eq!(
+            serde_json::to_value(service.snapshot()).unwrap(),
+            json!({
+                "sequence": online.sequence, "localName": online.local_name,
+                "localPlatform": online.local_platform, "status": {"kind":"running"},
+                "peers": [{"deviceId":id, "displayName":p.device.display_name,
+                    "platform":p.device.platform}]
+            })
+        );
+
+        let mut invalid: Value = serde_json::from_slice(&packet_b).unwrap();
+        invalid["transferPort"] = json!(0);
+        shared.receive_datagram(&serde_json::to_vec(&invalid).unwrap(), *B.ip(), at(14_000));
+        assert_eq!(c(14_999), [A, B]);
+        assert_eq!(c(15_000), [A]);
+
+        let mut next = at(1000);
+        shared.check_expiry(at(15_000), &mut next);
+        assert_eq!(
+            shared.state.lock().unwrap().peers.entries[0]
+                .addresses
+                .len(),
+            1
+        );
+        assert_eq!(service.snapshot(), online);
+        assert_eq!(events.try_iter().count(), 0);
+        assert_eq!(c(17_999), [A]);
+        shared.check_expiry(at(18_000), &mut next);
+        let gone = service.snapshot();
+        assert!(c(18_000).is_empty());
+        assert!(gone.peers.is_empty());
+        assert_eq!(gone.sequence, online.sequence + 1);
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), [gone]);
+    }
+
+    #[test]
+    fn ports_follow_each_source() {
+        let (service, events) = running_service();
+        let shared = &service.shared;
+        let p = peer(1);
+        let id = &p.device.device_id;
+        let at = clock();
+        let c = |ms| candidates_at(shared, id, at(ms));
+        let no_port = encode_announce(&p).unwrap();
+
+        shared.receive_datagram(&no_port, *A.ip(), at(0));
+        let online = events.try_recv().unwrap();
+        assert_eq!(online.peers, [p.device.clone()]);
+        assert!(c(0).is_empty());
+        let changed = SocketAddrV4::new(*A.ip(), 45681);
+        for source in [A, B, changed] {
+            shared.receive_datagram(&packet_for(&p, source), *source.ip(), at(0));
+        }
+        assert_eq!(c(0), [changed, B]);
+        shared.receive_datagram(&no_port, *A.ip(), at(1000));
+        assert_eq!(c(1000), [B]);
+        let mut next = at(1000);
+        shared.check_expiry(at(12_000), &mut next);
+        assert!(c(12_000).is_empty());
+        assert_eq!(service.snapshot(), online);
+        assert_eq!(events.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn restart_discards_old_sources() {
+        let (service, events) = running_service();
+        let shared = &service.shared;
+        let p = peer(1);
+        let id = &p.device.device_id;
+        let at = clock();
+        let c = |ms| candidates_at(shared, id, at(ms));
+        for source in [A, B] {
+            shared.receive_datagram(&packet_for(&p, source), *source.ip(), at(0));
+        }
+        let online = events.try_recv().unwrap();
+        assert_eq!(c(0), [B, A]);
+
+        let restarted = Announcement {
+            instance_id: Uuid::new_v4(),
+            ..p.clone()
+        };
+        shared.receive_datagram(&packet_for(&restarted, B), *B.ip(), at(1000));
+        shared.receive_datagram(
+            &encode_goodbye(id, p.instance_id).unwrap(),
+            *B.ip(),
+            at(1000),
+        );
+        assert_eq!(c(1000), [B]);
+        assert_eq!(service.snapshot(), online);
+        shared.receive_datagram(&packet_for(&restarted, A), *A.ip(), at(2000));
+        assert_eq!(c(2000), [A, B]);
+        assert_eq!(events.try_iter().count(), 0);
+
+        let goodbye = encode_goodbye(id, restarted.instance_id).unwrap();
+        shared.receive_datagram(&goodbye, *B.ip(), at(3000));
+        shared.receive_datagram(&goodbye, *B.ip(), at(3000));
+        assert!(c(3000).is_empty());
+        assert!(service.snapshot().peers.is_empty());
+        assert_eq!(events.try_iter().count(), 1);
     }
 
     #[test]
@@ -112,10 +321,10 @@ mod tests {
         let first = Instant::now();
         let next = first + Duration::from_secs(3);
 
-        assert!(table.receive_announcement(&local, p.clone(), first));
+        assert!(table.receive_announcement(&local, p.clone(), *A.ip(), first));
         assert_eq!(table.last_seen(&p.device.device_id), Some(first));
-        assert!(!table.receive_announcement(&local, p.clone(), next));
-        assert!(!table.receive_announcement(&local, p.clone(), first));
+        assert!(!table.receive_announcement(&local, p.clone(), *A.ip(), next));
+        assert!(!table.receive_announcement(&local, p.clone(), *A.ip(), first));
         assert_eq!(table.last_seen(&p.device.device_id), Some(next));
         assert_eq!(table.devices(), vec![p.device]);
     }
@@ -125,7 +334,7 @@ mod tests {
         let (service, events) = running_service();
         let shared = &service.shared;
         let device = peer(1);
-        shared.receive_datagram(&encode_announce(&device).unwrap(), Instant::now());
+        shared.receive_datagram(&encode_announce(&device).unwrap(), *A.ip(), Instant::now());
         let online = service.snapshot();
         assert_eq!(online.peers, vec![device.device]);
         assert_eq!(events.try_iter().collect::<Vec<_>>(), vec![online.clone()]);
@@ -224,14 +433,14 @@ mod tests {
                     "{}",
                     String::from_utf8_lossy(bytes)
                 );
-                shared.receive_datagram(bytes, now);
+                shared.receive_datagram(bytes, *A.ip(), now);
                 assert_eq!(service.snapshot(), before);
                 assert_eq!(events.try_iter().count(), 0);
                 assert_eq!(last_seen(), expected_seen);
             }
         };
         reject_all(t0, None);
-        shared.receive_datagram(&packet, t0);
+        shared.receive_datagram(&packet, *A.ip(), t0);
         let online = service.snapshot();
         assert_eq!(online.peers, vec![p.device.clone()]);
         assert_eq!(events.try_recv().unwrap(), online);
@@ -252,7 +461,7 @@ mod tests {
         let mut next_check = t0 + Duration::from_secs(1);
         let (p, q, r) = (peer(1), peer(2), peer(3));
         for (device, received) in [(&p, t0), (&q, t0 + Duration::from_millis(1)), (&r, t0)] {
-            shared.receive_datagram(&encode_announce(device).unwrap(), received);
+            shared.receive_datagram(&encode_announce(device).unwrap(), *A.ip(), received);
         }
         let online = service.snapshot();
         assert_eq!(events.try_iter().count(), 3);
@@ -297,17 +506,17 @@ mod tests {
         invalid["version"] = 1.into();
         let invalid = serde_json::to_vec(&invalid).unwrap();
 
-        shared.receive_datagram(&packet, t0);
+        shared.receive_datagram(&packet, *A.ip(), t0);
         let online = service.snapshot();
         assert_eq!(events.try_recv().unwrap(), online);
 
         for second in 1..=20 {
             let now = t0 + Duration::from_secs(second);
             if second == 9 {
-                shared.receive_datagram(&packet, now);
+                shared.receive_datagram(&packet, *A.ip(), now);
             }
             if second == 20 {
-                shared.receive_datagram(&invalid, now);
+                shared.receive_datagram(&invalid, *A.ip(), now);
             }
             shared.check_expiry(now, &mut next_check);
             assert_eq!(service.snapshot(), online, "at {second} seconds");
@@ -320,7 +529,7 @@ mod tests {
         assert_eq!(expired.sequence, online.sequence + 1);
         assert_eq!(events.try_iter().collect::<Vec<_>>(), vec![expired]);
 
-        shared.receive_datagram(&packet, t0 + Duration::from_millis(21_001));
+        shared.receive_datagram(&packet, *A.ip(), t0 + Duration::from_millis(21_001));
         let returned = service.snapshot();
         assert_eq!(returned.peers, vec![p.device]);
         assert_eq!(returned.sequence, online.sequence + 2);
@@ -334,13 +543,18 @@ mod tests {
         let t0 = Instant::now();
         let mut local = peer(0);
         local.device.device_id = shared.local.device_id.clone();
-        shared.receive_datagram(&encode_announce(&local).unwrap(), t0);
+        shared.receive_datagram(&packet_for(&local, A), *A.ip(), t0);
         assert!(service.snapshot().peers.is_empty());
+        assert!(
+            service
+                .transfer_candidates(&shared.local.device_id)
+                .is_empty()
+        );
         assert_eq!(events.try_iter().count(), 0);
 
         let (p, q) = (peer(1), peer(2));
         for a in [&p, &q] {
-            shared.receive_datagram(&encode_announce(a).unwrap(), t0);
+            shared.receive_datagram(&encode_announce(a).unwrap(), *A.ip(), t0);
             assert_eq!(events.try_recv().unwrap(), service.snapshot());
         }
         let before = service.snapshot();
@@ -361,32 +575,36 @@ mod tests {
             &wrong_device,
             &port_change,
         ] {
-            shared.receive_datagram(packet, now);
+            shared.receive_datagram(packet, *A.ip(), now);
             assert_eq!(service.snapshot(), before);
             assert_eq!(events.try_iter().count(), 0);
         }
         {
             let state = shared.state.lock().unwrap();
-            assert_eq!(state.peers.entries[0].announcement, new_p);
+            assert_eq!(state.peers.entries[0].instance_id, new_p.instance_id);
+            assert_eq!(
+                state.peers.transfer_candidates(&p.device.device_id, now),
+                [A]
+            );
             assert_eq!(state.peers.last_seen(&p.device.device_id), Some(now));
         }
 
         new_p.device.display_name = "Renamed".into();
-        shared.receive_datagram(&encode_announce(&new_p).unwrap(), now);
+        shared.receive_datagram(&encode_announce(&new_p).unwrap(), *A.ip(), now);
         let renamed = service.snapshot();
         assert_eq!(renamed.peers, vec![new_p.device.clone(), q.device.clone()]);
         assert_eq!(renamed.sequence, before.sequence + 1);
         assert_eq!(events.try_recv().unwrap(), renamed);
 
         let goodbye = encode_goodbye(&p.device.device_id, new_p.instance_id).unwrap();
-        shared.receive_datagram(&goodbye, now);
-        shared.receive_datagram(&goodbye, now);
+        shared.receive_datagram(&goodbye, *A.ip(), now);
+        shared.receive_datagram(&goodbye, *A.ip(), now);
         let removed = service.snapshot();
         assert_eq!(removed.peers, vec![q.device.clone()]);
         assert_eq!(removed.sequence, before.sequence + 2);
         assert_eq!(events.try_iter().collect::<Vec<_>>(), vec![removed]);
 
-        shared.receive_datagram(&encode_announce(&new_p).unwrap(), now);
+        shared.receive_datagram(&encode_announce(&new_p).unwrap(), *A.ip(), now);
         let returned = service.snapshot();
         assert_eq!(returned.peers, vec![q.device, new_p.device]);
         assert_eq!(returned.sequence, before.sequence + 3);

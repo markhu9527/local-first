@@ -7,7 +7,7 @@ use super::{
 use crate::identity::{DeviceIdentity, Platform};
 use std::env;
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -310,12 +310,28 @@ fn recover_network_replaces_socket_without_goodbye() {
     let (new_observer, new_port) = observer();
     assert_ne!(old_port, new_port);
 
-    let sender = loopback_sender(Ipv4Addr::LOCALHOST);
+    let a = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 45679);
+    let b = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 45680);
+    let sender = loopback_sender(*a.ip());
+    let secondary = loopback_sender(*b.ip());
     let old_network = (MULTICAST_GROUP, old_port);
     let new_network = (MULTICAST_GROUP, new_port);
-    let old_peer = peer(1);
-    let new_peer = peer(2);
+    let old_peer = Announcement {
+        transfer_port: NonZeroU16::new(a.port()),
+        ..peer(1)
+    };
+    let new_peer = Announcement {
+        transfer_port: NonZeroU16::new(a.port()),
+        ..peer(2)
+    };
+    let id = &old_peer.device.device_id;
+    let new_id = &new_peer.device.device_id;
     let old_packet = encode_announce(&old_peer).unwrap();
+    let secondary_packet = encode_announce(&Announcement {
+        transfer_port: NonZeroU16::new(b.port()),
+        ..old_peer.clone()
+    })
+    .unwrap();
     let new_packet = encode_announce(&new_peer).unwrap();
     let (mut service, events) = service_with_events();
 
@@ -329,10 +345,20 @@ fn recover_network_replaces_socket_without_goodbye() {
     let before = events.recv_timeout(READY_TIMEOUT).unwrap();
     assert_single_peer(&before, &old_peer.device);
     assert_eq!(service.snapshot(), before);
+    assert_eq!(service.transfer_candidates(id), [a]);
     assert_eq!(
         announcement(&old_observer, Instant::now() + FIRST_PACKET_TIMEOUT).1,
         old_peer
     );
+
+    secondary.send_to(&secondary_packet, old_network).unwrap();
+    let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+    while service.transfer_candidates(id).len() < 2 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(service.transfer_candidates(id), [b, a]);
+    assert_eq!(service.snapshot(), before);
+    assert_eq!(events.try_iter().count(), 0);
 
     let switch_requested = Instant::now();
     service.recover_network(Some(DiscoveryConfig::loopback(new_port)));
@@ -345,6 +371,7 @@ fn recover_network_replaces_socket_without_goodbye() {
     assert_eq!(running_empty.status, DiscoveryStatus::Running);
     assert!(running_empty.peers.is_empty());
     assert_eq!(running_empty.local_name, before.local_name);
+    assert!(service.transfer_candidates(id).is_empty());
 
     let (first_on_new_port, new_announcement) =
         announcement(&new_observer, switch_requested + FIRST_PACKET_TIMEOUT);
@@ -357,6 +384,7 @@ fn recover_network_replaces_socket_without_goodbye() {
     assert_eq!(joined.sequence, running_empty.sequence + 1);
     assert_single_peer(&joined, &new_peer.device);
     assert_single_peer(&service.snapshot(), &new_peer.device);
+    assert_eq!(service.transfer_candidates(new_id), [a]);
 
     let quiet_until = Instant::now() + Duration::from_secs(4);
     let mut old_announcements = 0;
@@ -384,6 +412,8 @@ fn recover_network_replaces_socket_without_goodbye() {
     assert_eq!(old_announcements, 0);
     assert_eq!(old_goodbyes, 0);
     assert_eq!(service.snapshot(), joined);
+    assert!(service.transfer_candidates(id).is_empty());
+    assert_eq!(service.transfer_candidates(new_id), [a]);
     assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
     println!(
         "Core switch {old_port}->{new_port}, sequences {}->{}, first packet {:?}, old announcements {old_announcements}, old goodbyes {old_goodbyes}",
@@ -558,9 +588,11 @@ fn retry_reaps_failed_worker() {
     assert!(running.peers.is_empty());
 
     let peer = peer(2);
-    service
-        .shared
-        .receive_datagram(&encode_announce(&peer).unwrap(), Instant::now());
+    service.shared.receive_datagram(
+        &encode_announce(&peer).unwrap(),
+        Ipv4Addr::LOCALHOST,
+        Instant::now(),
+    );
     let joined = events.recv_timeout(READY_TIMEOUT).unwrap();
     assert_single_peer(&joined, &peer.device);
 

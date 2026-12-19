@@ -21,6 +21,7 @@ mod cancel_peer;
 mod item;
 mod receive;
 mod send;
+mod shutdown;
 
 pub(super) async fn states(events: &mut Events, id: Uuid, count: usize) -> Vec<TransferState> {
     let mut result = Vec::new();

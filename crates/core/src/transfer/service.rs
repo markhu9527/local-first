@@ -166,14 +166,15 @@ pub(super) fn select_sources(
         .collect()
 }
 
-/// 在调用方的运行时上监听和发起传输。丢弃服务将中止驱动及其会话。
+/// 在调用方的运行时上监听和发起传输。调用 shutdown 可等待监听和会话全部回收。
+/// 直接丢弃服务会中止驱动及其会话。
 pub struct TransferService {
     port: NonZeroU16,
     name: String,
     platform: Platform,
     jobs: mpsc::Sender<Job>,
     active: Active,
-    driver: JoinHandle<()>,
+    driver: JoinHandle<io::Result<()>>,
 }
 
 impl TransferService {
@@ -273,36 +274,78 @@ impl TransferService {
     }
 
     /// 按 ID 请求用户取消。返回 true 表示本端已取消并完成清理。
+    /// 未知 ID、重复请求或会话已有终态时，返回 false。
     /// 对端收到完整取消帧后，才会报告取消。
     pub async fn cancel(&self, transfer_id: Uuid) -> bool {
         self.active.cancel(transfer_id).await
+    }
+
+    /// 停止监听和接入，尽力通知对端，等待所有会话释放资源。
+    pub async fn shutdown(mut self) -> io::Result<()> {
+        self.active.stop();
+        (&mut self.driver).await.map_err(io::Error::other)?
     }
 }
 
 impl Drop for TransferService {
     fn drop(&mut self) {
-        self.driver.abort();
+        if !self.driver.is_finished() {
+            self.driver.abort();
+        }
     }
 }
 
-async fn run(ep: Arc<Endpoint>, mut jobs: mpsc::Receiver<Job>, emit: Emit, active: Active) {
+async fn run(
+    ep: Arc<Endpoint>,
+    mut jobs: mpsc::Receiver<Job>,
+    emit: Emit,
+    active: Active,
+) -> io::Result<()> {
     let mut sessions = JoinSet::new();
-    // accept 还包含 TLS 握手。出站入队、回收会话都不能打断它。
-    let accept = ep.accept();
-    tokio::pin!(accept);
-    loop {
-        tokio::select! {
-            result = &mut accept => {
-                if let Ok(conn) = result {
-                    sessions.spawn(session::inbound(conn, emit.clone(), active.clone()));
-                }
-                accept.set(ep.accept());
+    let mut error = None;
+    {
+        // accept 还包含 TLS 握手。只有退出可以放弃正在处理的握手。
+        let accept = ep.accept();
+        let stopped = active.stopped();
+        tokio::pin!(accept, stopped);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut stopped => break,
+                () = async {
+                    tokio::select! {
+                        result = &mut accept => {
+                            if let Ok(conn) = result {
+                                sessions.spawn(session::inbound(conn, emit.clone(), active.clone()));
+                            }
+                            accept.set(ep.accept());
+                        }
+                        job = jobs.recv() => {
+                            if let Some(job) = job {
+                                sessions.spawn(session::outbound(ep.clone(), job, emit.clone()));
+                            } else {
+                                active.stop();
+                            }
+                        }
+                        result = sessions.join_next(), if !sessions.is_empty() => {
+                            if let Some(Err(e)) = result {
+                                error.get_or_insert(e);
+                            }
+                        }
+                    }
+                } => {}
             }
-            job = jobs.recv() => {
-                let Some(job) = job else { return };
-                sessions.spawn(session::outbound(ep.clone(), job, emit.clone()));
-            }
-            _ = sessions.join_next(), if !sessions.is_empty() => {}
         }
     }
+    jobs.close();
+    while let Some(job) = jobs.recv().await {
+        sessions.spawn(session::outbound(ep.clone(), job, emit.clone()));
+    }
+    drop(ep);
+    while let Some(result) = sessions.join_next().await {
+        if let Err(e) = result {
+            error.get_or_insert(e);
+        }
+    }
+    error.map_or(Ok(()), |e| Err(io::Error::other(e)))
 }

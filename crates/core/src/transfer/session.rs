@@ -499,21 +499,30 @@ pub(super) async fn inbound(conn: Connection, emit: Emit, active: Active) {
     let (peer_id, stream) = conn.into_parts();
     let (rx, tx) = split(stream);
     let mut session = DataSession::new(FrameReader::default(), rx, tx);
-    let Some((request, decision)) = read_offer(&mut session, peer_id).await else {
-        session.close().await;
-        return;
+    let (mut lease, request, decision) = tokio::select! {
+        biased;
+        () = active.stopped() => return,
+        registration = register_offer(&mut session, peer_id, &active) => match registration {
+            Some(registration) => registration,
+            None => {
+                tokio::select! {
+                    biased;
+                    () = active.stopped() => {}
+                    () = session.close() => {}
+                }
+                return;
+            }
+        },
     };
     let transfer_id = request.offer.transfer_id;
-    let Some(mut lease) = active.register(transfer_id) else {
-        drop((request, decision));
-        session.reject_invalid().await;
-        session.close().await;
-        return;
-    };
     let report = |state| emit(TransferEvent::State { transfer_id, state });
-    report(TransferState::Waiting);
-    emit(TransferEvent::Incoming(request));
-    let result = lease.race(receive(&mut session, decision, &report)).await;
+    let result = lease
+        .race(async {
+            report(TransferState::Waiting);
+            emit(TransferEvent::Incoming(request));
+            receive(&mut session, decision, &report).await
+        })
+        .await;
     finish(
         lease,
         result,
@@ -526,10 +535,11 @@ pub(super) async fn inbound(conn: Connection, emit: Emit, active: Active) {
     .await;
 }
 
-async fn read_offer(
+async fn register_offer(
     session: &mut DataSession<impl AsyncRead + Unpin, impl AsyncWrite + Unpin>,
     peer_id: String,
-) -> Option<(Incoming, oneshot::Receiver<Decision>)> {
+    active: &Active,
+) -> Option<(Lease, Incoming, oneshot::Receiver<Decision>)> {
     let offer = match read_control(&mut session.frames, &mut session.rx).await {
         Ok(Control::Offer(offer)) => offer,
         other => {
@@ -538,17 +548,28 @@ async fn read_offer(
         }
     };
     let (reply, decision) = oneshot::channel();
-    match Incoming::new(peer_id, offer, reply) {
-        Ok(request) => Some((request, decision)),
+    let request = match Incoming::new(peer_id, offer, reply) {
+        Ok(request) => request,
         Err(WireError::Invalid) => {
-            session.reject_invalid().await;
-            None
+            if !active.is_stopped() {
+                session.reject_invalid().await;
+            }
+            return None;
         }
         Err(e) => {
             session.unexpected(Err(e)).await;
-            None
+            return None;
         }
+    };
+    let id = request.offer.transfer_id;
+    if let Some(lease) = active.register(id) {
+        return Some((lease, request, decision));
     }
+    drop((request, decision));
+    if !active.is_stopped() {
+        session.reject_invalid().await;
+    }
+    None
 }
 
 async fn receive(
@@ -601,12 +622,15 @@ async fn finish(
     };
     let (state, notice, ack) = match result {
         Ok(result) => (result.unwrap_or_else(|e| e.into_state(peer)), None, None),
-        Err(Stop::User(ack)) => {
-            let reason = CancelReason::User;
+        Err(stop) => {
+            let (reason, ack) = match stop {
+                Stop::User(ack) => (CancelReason::User, Some(ack)),
+                Stop::Shutdown => (CancelReason::Shutdown, None),
+            };
             (
                 TransferState::Cancelled { by: side, reason },
                 Some(reason),
-                Some(ack),
+                ack,
             )
         }
     };

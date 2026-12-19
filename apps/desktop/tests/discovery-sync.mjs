@@ -2,7 +2,16 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
+import {
+  access,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -179,6 +188,31 @@ async function tcpListeners(port) {
     .map((parts) => ({ address: parts[1], pid: Number(parts[4]) }));
 }
 
+async function ipv4ListenersFor(pid) {
+  return (await netstat("tcp"))
+    .filter((parts) => parts[3] === "LISTENING" && Number(parts[4]) === pid)
+    .map((parts) => parts[1]);
+}
+
+async function assertNoTransferListener(pid) {
+  const listeners = await ipv4ListenersFor(pid);
+  console.log("T13 desktop listeners", JSON.stringify({ pid, listeners }));
+  assert.deepEqual(listeners, [], `native desktop ${pid} TCP listeners`);
+}
+
+async function assertCdpListener(app, listener) {
+  const { pid, address } = listener;
+  assert.notEqual(pid, app.desktop.pid);
+  const owner = (await ownedProcesses(app)).find((entry) => entry.pid === pid);
+  assert.equal(basename(owner?.path ?? "").toLowerCase(), "msedgewebview2.exe");
+  const endpoints = await ipv4ListenersFor(pid);
+  assert.ok(endpoints.includes(address), `dynamic listener ${address} for WebView2 ${pid}`);
+  console.log(
+    "T13 listener probe",
+    JSON.stringify({ desktopPid: app.desktop.pid, pid, endpoints }),
+  );
+}
+
 async function assertDesktopAndLoopback(pid, debugPort) {
   const { stdout } = await exec(
     "powershell.exe",
@@ -198,6 +232,7 @@ async function assertDesktopAndLoopback(pid, debugPort) {
     [`${loopback}:${debugPort}`],
   );
   console.log("native window and DevTools", { pid, title, endpoint: listeners[0].address });
+  return listeners[0];
 }
 
 function udpEndpoints(entries, pid, port) {
@@ -206,10 +241,10 @@ function udpEndpoints(entries, pid, port) {
   );
 }
 
-async function assertSingleEndpoint(pid, port) {
+async function assertSingleEndpoint(pid, port, label = "A") {
   const endpoints = udpEndpoints(await netstat("udp"), pid, port);
-  assert.equal(endpoints.length, 1, `A UDP endpoints at ${port}`);
-  console.log("A UDP endpoint", { pid, endpoint: endpoints[0][1] });
+  assert.equal(endpoints.length, 1, `${label} UDP endpoints at ${port}`);
+  console.log(`${label} UDP endpoint`, { pid, endpoint: endpoints[0][1] });
 }
 
 function launchPeer(peerExe, port, identityDir) {
@@ -304,7 +339,7 @@ function recordAnnouncements(observer, port, goodbyes) {
 
 // CDP installs this before React. The Tauri event probe also sees stale native IDs even
 // when no JS callback for them exists in this document.
-function installProbe(gateResponses) {
+function installProbe(gateResponses, snapshotError) {
   if (window !== window.top) return;
   const event = "discovery-changed";
   const requests = [];
@@ -418,6 +453,11 @@ function installProbe(gateResponses) {
       return nativeFetch(input, init);
     const command = decodeURIComponent(url.pathname.slice(1));
     const isSnapshot = command === "discovery_snapshot";
+    if (isSnapshot && snapshotError) {
+      return new Response(JSON.stringify(snapshotError), {
+        headers: { "Content-Type": "application/json", "Tauri-Response": "error" },
+      });
+    }
     const isRetry = command === "discovery_retry";
     const isListen = command === "plugin:event|listen";
     if (!isSnapshot && !isRetry && !isListen && command !== "plugin:event|unlisten")
@@ -1196,6 +1236,36 @@ async function assertStatusSnapshotRenders(cdp, snapshot, timeOrigin) {
   await assertDeviceControls(cdp, { ...snapshot, sequence: failed.sequence });
 }
 
+async function assertDiscoveryReadFailure(cdp, initial) {
+  const message = "T13 模拟设备快照读取失败";
+  const { identifier } = await cdp.command("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(${installProbe.toString()})(false, ${JSON.stringify(message)})`,
+  });
+  let failed;
+  try {
+    await cdp.command("Page.reload");
+    ({ page: failed } = await observePage(
+      cdp,
+      (page) => page.timeOrigin !== initial.timeOrigin && page.status === "读取失败",
+      "readable discovery IPC failure",
+    ));
+    assert.ok(failed.alertVisible);
+    assert.equal(failed.alert, message);
+    assert.equal(failed.message, "无法读取设备信息");
+  } finally {
+    await cdp.command("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+  }
+  await cdp.command("Page.reload");
+  const { page } = await observePage(
+    cdp,
+    (page) => page.timeOrigin !== failed.timeOrigin && page.status === "发现中",
+    "discovery IPC restored after reload",
+  );
+  assertHealthyEmpty(page, await readSnapshot(cdp));
+  console.log("T13 discovery IPC read failure", JSON.stringify({ failed, restored: page }));
+  return page;
+}
+
 function assertHealthyEmpty(page, snapshot) {
   assert.deepEqual(snapshot.status, { kind: "running" });
   assert.deepEqual(snapshot.peers, []);
@@ -1722,7 +1792,7 @@ ConvertTo-Json -Compress -InputObject $actions`);
   return actions;
 }
 
-async function stopAcceptanceDesktop(app) {
+async function stopAcceptanceDesktop(app, label = "A") {
   if (!app?.child.pid) return;
   let graceful;
   let failure;
@@ -1731,13 +1801,13 @@ async function stopAcceptanceDesktop(app) {
     const native = app.desktop ?? live.find((entry) => isDesktopProcess(app, entry));
     if (native && live.some((entry) => sameProcess(native, entry))) {
       graceful = await updateOwnedProcesses([native], "close");
-      assert.ok(graceful[0]?.changed, `close native A window ${native.pid}`);
+      assert.ok(graceful[0]?.changed, `close native ${label} window ${native.pid}`);
       await until(
         async () => {
           const current = await ownedProcesses(app);
           return !current.some((entry) => sameProcess(native, entry));
         },
-        "native A window exit",
+        `native ${label} window exit`,
         4000,
       );
     }
@@ -1758,12 +1828,16 @@ async function stopAcceptanceDesktop(app) {
   } finally {
     if (!exited(app)) {
       app.child.kill();
-      await until(() => exited(app), "A launcher termination", 4000);
+      await until(() => exited(app), `${label} launcher termination`, 4000);
     }
   }
-  await until(async () => !(await ownedProcesses(app)).length, "owned A process tree exit", 5000);
+  await until(
+    async () => !(await ownedProcesses(app)).length,
+    `owned ${label} process tree exit`,
+    5000,
+  );
   console.log(
-    "T07 desktop cleanup",
+    label === "A" ? "T07 desktop cleanup" : `T13 desktop ${label} cleanup`,
     JSON.stringify({
       launcherPid: app.child.pid,
       launcherExit: app.exit,
@@ -2635,9 +2709,10 @@ async function assertDiscoverySync({
   await assertSingleEndpoint(pid, port);
 
   await cdp.command("Page.enable");
+  const restored = await assertDiscoveryReadFailure(cdp, initial);
   const { joined, peerB, timeOrigin } = await assertSubscriptionOrderAndLateSnapshot(
     cdp,
-    initial,
+    restored,
     peer,
     instanceId,
     packets,
@@ -2802,6 +2877,160 @@ async function assertLifecycleChange(cdp, before, page, peers, label) {
   return { snapshot, probe };
 }
 
+function watchEmptyDeviceDom() {
+  const peers = () =>
+    document.querySelector('ul[aria-label="在线设备"] > li > button, .peers button');
+  if (!peers()) throw new Error("expected a visible peer before watching its removal");
+  window.__t13EmptyDeviceDomAt = null;
+  const observer = new MutationObserver(() => {
+    if (peers()) return;
+    window.__t13EmptyDeviceDomAt = performance.now();
+    observer.disconnect();
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+  return performance.now();
+}
+
+async function assertDesktopPair(fixture, variant, aDevice, timeOrigin) {
+  const { cdp: aCdp, desktopPid: aPid, packets, port } = fixture;
+  const temp = await realpath(tmpdir());
+  const prefix = "local-first-t13-";
+  const profile = await mkdtemp(join(temp, prefix));
+  const source = variant === "release" ? releaseOrigin : devUrl;
+  const cVariant = variant === "dev" ? "debug-exe" : variant;
+  const runs = [];
+  try {
+    for (const label of ["C0", "C1"]) {
+      const debugPort = await freeDebugPort();
+      const instances = new Set(packets.map(({ device }) => device.instanceId));
+      const app = launchDesktop(profile, debugPort, { [discoveryPort]: String(port) }, cVariant);
+      const pid = app.child.pid;
+      const deadline = app.launchedAt + 30_000;
+      let cdp;
+      let proof;
+      let cleanup;
+      console.log(
+        "T13 desktop C launch",
+        JSON.stringify({
+          label,
+          pid,
+          debugPort,
+          port,
+          path: app.desktopPath,
+          launchedAt: app.launchedAt,
+        }),
+      );
+      try {
+        cdp = await attach(app, debugPort, {
+          timeout: Math.max(0, deadline - performance.now()),
+          inspect: async () => {
+            if (!app.owned.size) await ownedProcesses(app);
+          },
+        });
+        const [first, running] = await Promise.all([
+          until(
+            () =>
+              packets.find(
+                ({ device, receivedAt }) =>
+                  receivedAt >= app.launchedAt && !instances.has(device.instanceId),
+              ),
+            `${label} first announcement`,
+            Math.max(0, deadline - performance.now()),
+          ),
+          observePage(
+            cdp,
+            (page) => page.status === "发现中" && new URL(page.url).origin === source,
+            `${label} running document`,
+            Math.max(0, deadline - performance.now()),
+          ),
+        ]);
+        const ready = Math.max(first.receivedAt, running.observedAt);
+        assert.ok(ready <= deadline, `${label} exceeded the startup deadline`);
+        const cDevice = first.device;
+        assert.notEqual(cDevice.deviceId, aDevice.deviceId);
+        assert.equal(Object.hasOwn(JSON.parse(first.wire), "transferPort"), false);
+        const remaining = Math.max(0, ready + 5000 - performance.now());
+        const [onA, onC] = await Promise.all([
+          observeRendered(aCdp, timeOrigin, [cDevice], "发现中", remaining),
+          observeRendered(cdp, running.page.timeOrigin, [aDevice], "发现中", remaining),
+        ]);
+        const aMs = onA.observedAt - ready;
+        const cMs = onC.observedAt - ready;
+        assert.ok(aMs <= 5000 && cMs <= 5000, `${label}: A <- C ${aMs} ms, C <- A ${cMs} ms`);
+        const [aSnapshot, cSnapshot] = await Promise.all([readSnapshot(aCdp), readSnapshot(cdp)]);
+        assert.deepEqual(aSnapshot.peers, [rowOf(cDevice)]);
+        assert.deepEqual(cSnapshot.peers, [rowOf(aDevice)]);
+        for (const [device, page, snapshot] of [
+          [aDevice, onA.page, aSnapshot],
+          [cDevice, onC.page, cSnapshot],
+        ]) {
+          const name = `Windows · ${device.deviceId.slice(0, 4)}`;
+          assert.equal(device.displayName, name);
+          assert.equal(page.name, name);
+          assert.equal(snapshot.localName, name);
+          assert.equal(device.platform, "windows");
+          assert.equal(snapshot.localPlatform, device.platform);
+          assert.deepEqual(snapshot.status, { kind: "running" });
+        }
+        const owned = await ownedProcesses(app);
+        app.desktop = owned.find((entry) => isDesktopProcess(app, entry));
+        assert.equal(app.desktop?.pid, pid, `${label} direct desktop executable`);
+        const cdpListener = await assertDesktopAndLoopback(pid, debugPort);
+        await assertCdpListener(app, cdpListener);
+        await assertSingleEndpoint(pid, port, label);
+        await assertNoTransferListener(aPid);
+        await assertNoTransferListener(pid);
+        proof = {
+          label,
+          desktop: app.desktop,
+          source,
+          debugPort,
+          cdpListener,
+          first,
+          running,
+          startupMs: ready - app.launchedAt,
+          aMs,
+          cMs,
+          onA,
+          onC,
+          aSnapshot,
+          cSnapshot,
+          nativeListeners: [],
+        };
+      } catch (error) {
+        console.error(`T13 desktop ${label} pid=${pid}`, error);
+        throw error;
+      } finally {
+        cdp?.close();
+        await stopAcceptanceDesktop(app, label);
+        const [cdpListeners, udp, empty] = await Promise.all([
+          tcpListeners(debugPort),
+          netstat("udp"),
+          observeRendered(aCdp, timeOrigin, [], "发现中", 5000),
+        ]);
+        const udpLeft = udpEndpoints(udp, pid, port);
+        assert.deepEqual(cdpListeners, []);
+        assert.deepEqual(udpLeft, []);
+        assertHealthyEmpty(empty.page, await readSnapshot(aCdp));
+        cleanup = { exit: app.exit, cdpListeners, udpLeft, aEmptyAt: empty.observedAt };
+        assert.equal(cleanup.exit?.code, 0, `${label} should shut down normally`);
+      }
+      runs.push({ ...proof, cleanup });
+    }
+    const [c0, c1] = runs.map(({ first }) => first.device);
+    assert.deepEqual(rowOf(c1), rowOf(c0));
+    assert.notEqual(c1.instanceId, c0.instanceId);
+    await access(join(profile, "identity-a", "ed25519.pk8"));
+  } finally {
+    await removeProfile(profile, temp, prefix);
+  }
+  await assert.rejects(access(profile), { code: "ENOENT" });
+  console.log(
+    "T13 desktop pair",
+    JSON.stringify({ variant, aPid, aDevice, port, runs, profileRemoved: true }),
+  );
+}
+
 async function assertOfflineLifecycle(fixture, variant) {
   const {
     app,
@@ -2832,6 +3061,12 @@ async function assertOfflineLifecycle(fixture, variant) {
   ]);
   const aDevice = firstA.device;
   const readyA = Math.max(initial.observedAt, firstA.receivedAt);
+  assert.ok(readyA <= desktopDeadline, "A first announcement exceeded the startup deadline");
+  const workspaceManifest = await readFile("Cargo.toml", "utf8");
+  const expectedCoreVersion = /^version = "([^"]+)"$/mu.exec(workspaceManifest)?.[1];
+  assert.ok(expectedCoreVersion, "workspace Core version");
+  const coreVersion = await cdp.evaluate("window.__TAURI_INTERNALS__.invoke('core_version')");
+  assert.equal(coreVersion, expectedCoreVersion);
   const viteOwners = owned.filter(({ pid }) => vite.some((listener) => listener.pid === pid));
   logAcceptance("native A ready", {
     variant,
@@ -2842,6 +3077,8 @@ async function assertOfflineLifecycle(fixture, variant) {
     initialSnapshot,
     firstA,
     readyA,
+    startupMs: readyA - app.launchedAt,
+    coreVersion,
     udpPort: port,
     group,
     debugPort,
@@ -2863,7 +3100,9 @@ async function assertOfflineLifecycle(fixture, variant) {
     );
     if (variant === "dev") assert.equal(viteOwners.length, 1, "Vite belongs to this dev launch");
   }
-  await assertDesktopAndLoopback(desktopPid, debugPort);
+  const cdpListener = await assertDesktopAndLoopback(desktopPid, debugPort);
+  await assertCdpListener(app, cdpListener);
+  await assertNoTransferListener(desktopPid);
   await assertSingleEndpoint(desktopPid, port);
 
   const b0 = await discoverLifecyclePeer(fixture, {
@@ -2964,6 +3203,9 @@ async function assertOfflineLifecycle(fixture, variant) {
     "B1 new UDP heartbeat",
     5000,
   );
+  const clockRequestedAt = performance.now();
+  const pageClock = await cdp.evaluate(`(${watchEmptyDeviceDom.toString()})()`);
+  const clockObservedAt = performance.now();
   await until(() => performance.now() >= heartbeat.receivedAt + 1500, "B1 termination phase", 2500);
   const crashPage = observeRendered(cdp, timeOrigin, [], "发现中", 15_000);
   const killAt = performance.now();
@@ -2975,6 +3217,12 @@ async function assertOfflineLifecycle(fixture, variant) {
   const lastB1 = packets.findLast(({ device }) => device.instanceId === b1.bDevice.instanceId);
   const killAfterMs = killAt - lastB1.receivedAt;
   const crashMs = crash.observedAt - lastB1.receivedAt;
+  const emptyPageClock = await cdp.evaluate("window.__t13EmptyDeviceDomAt");
+  assert.ok(Number.isFinite(emptyPageClock) && emptyPageClock >= pageClock);
+  // The WebView clock sample occurred between sending the CDP request and receiving its reply.
+  const pageElapsedMs = emptyPageClock - pageClock;
+  const emptyDomMinMs = clockRequestedAt + pageElapsedMs - lastB1.receivedAt;
+  const emptyDomMaxMs = clockObservedAt + pageElapsedMs - lastB1.receivedAt;
   const b1Goodbyes = peerGoodbyes(b1.bDevice.instanceId);
   logAcceptance("forced offline", {
     heartbeat,
@@ -2985,6 +3233,12 @@ async function assertOfflineLifecycle(fixture, variant) {
     goodbyeCount: b1Goodbyes.length,
     crash,
     crashMs,
+    clockRequestedAt,
+    pageClock,
+    clockObservedAt,
+    emptyPageClock,
+    emptyDomMinMs,
+    emptyDomMaxMs,
   });
   assert.equal(crashExit.code, null);
   assert.equal(crashExit.signal, "SIGTERM");
@@ -2994,8 +3248,8 @@ async function assertOfflineLifecycle(fixture, variant) {
   );
   assert.deepEqual(b1Goodbyes, []);
   assert.ok(
-    crashMs >= 12_000 && crashMs <= 13_000,
-    `B1 last announcement to empty DOM: ${crashMs} ms`,
+    emptyDomMinMs >= 12_000 && emptyDomMaxMs <= 13_000,
+    `B1 last announcement to empty DOM: ${emptyDomMinMs}–${emptyDomMaxMs} ms (polled at ${crashMs} ms)`,
   );
   const crashChange = await assertLifecycleChange(cdp, b1Change, crash.page, [], "B1 offline");
 
@@ -3030,6 +3284,10 @@ async function assertOfflineLifecycle(fixture, variant) {
     ids,
     timeOrigin,
   });
+  await stopProcess(peer2, "B2", () => peer2.send("STOP"));
+  const b2Empty = await observeRendered(cdp, timeOrigin, [], "发现中", 5000);
+  assertHealthyEmpty(b2Empty.page, await readSnapshot(cdp));
+  await assertDesktopPair(fixture, variant, aDevice, timeOrigin);
 }
 
 async function main() {

@@ -20,6 +20,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual, promisify } from "node:util";
+import { assertDeviceMenu } from "./device-menu.mjs";
 import { assertFileDrag } from "./file-drag.mjs";
 import { preparePairFiles, verifyFilePair } from "./transfer-pair.mjs";
 
@@ -4881,7 +4882,7 @@ async function main() {
       !extra.length &&
       (mode === "--acceptance"
         ? ["dev", "release", "debug-exe"].includes(variant)
-        : mode === "--pair" || (mode === "--cancel" && variant !== undefined)
+        : mode === "--pair" || mode === "--menu" || (mode === "--cancel" && variant !== undefined)
           ? ["debug-exe", "release"].includes(variant)
           : variant === undefined &&
             [
@@ -4895,7 +4896,7 @@ async function main() {
               "--drop",
               "--resend",
             ].includes(mode)),
-    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--drop|--resend|--retry|--recovery|--cancel [debug-exe|release]|--pair <debug-exe|release>|--acceptance <dev|release|debug-exe>]",
+    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--drop|--resend|--retry|--recovery|--cancel [debug-exe|release]|--pair <debug-exe|release>|--menu <debug-exe|release>|--acceptance <dev|release|debug-exe>]",
   );
   await access(peerExe);
   if (variant !== "dev") await access(variant === "release" ? releaseExecutable : executable);
@@ -4903,6 +4904,34 @@ async function main() {
   if (mode === "--pair") {
     await withTransferPair(variant, preparePairFiles, verifyFilePair);
     console.log(`T04 desktop pair passed (${variant})`);
+  } else if (mode === "--menu") {
+    const tools = {
+      installProbe,
+      reload,
+      readProbe,
+      readSnapshot,
+      readTransferSnapshot,
+      twoFrames,
+      until,
+      peerFound,
+      transferPortOf,
+      startSend,
+      startReceive,
+      waitCancelEnd,
+      waitDownloads,
+    };
+    for (const [scenario, pick] of [
+      ["ui", "cancel"],
+      ["delivery", "files"],
+      ["duplex", "cancel-transfer"],
+    ]) {
+      await withDiscoveryFixture(peerExe, (fixture) => assertDeviceMenu(fixture, tools, scenario), {
+        acceptance: variant,
+        pick,
+        receive: true,
+      });
+    }
+    console.log(`T09 desktop menu passed (${variant})`);
   } else if (mode === "--acceptance") {
     await withDiscoveryFixture(peerExe, (fixture) => assertOfflineLifecycle(fixture, variant), {
       acceptance: variant,

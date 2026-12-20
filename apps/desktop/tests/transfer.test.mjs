@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  canCancel,
+  cancelActionsByPeer,
+  cancelTransfer,
+  cancelTransfers,
   canRetry,
   latestByPeer,
   mergeTransfer,
@@ -394,4 +398,146 @@ test("receiveLabels", () => {
     ["peer", "shutdown", "对方已退出"],
   ])
     assert.equal(label({ kind: "cancelled", by, reason }), text);
+});
+
+test("cancelScopeByDevice", () => {
+  const base = snapshot(1, "42").records[0];
+  const table = [
+    ["send", { kind: "connecting" }, true],
+    ["send", { kind: "waiting" }, true],
+    ["send", { kind: "sending" }, true],
+    ["send", { kind: "receiving" }, false],
+    ["send", { kind: "completed" }, false],
+    ["send", { kind: "rejected", reason: "declined" }, false],
+    ["send", { kind: "cancelled", by: "local", reason: "user" }, false],
+    ["send", { kind: "failed", reason: "io" }, false],
+    ["receive", { kind: "connecting" }, false],
+    ["receive", { kind: "waiting" }, false],
+    ["receive", { kind: "sending" }, false],
+    ["receive", { kind: "receiving" }, true],
+    ["receive", { kind: "completed" }, false],
+    ["receive", { kind: "rejected", reason: "declined" }, false],
+    ["receive", { kind: "cancelled", by: "local", reason: "user" }, false],
+    ["receive", { kind: "failed", reason: "io" }, false],
+  ];
+  for (const [direction, state, allowed] of table) {
+    assert.equal(canCancel({ ...base, direction, state }), allowed);
+  }
+  const a = `${"A".repeat(4)}${"B".repeat(47)}A`;
+  const b = `${"A".repeat(4)}${"C".repeat(47)}Q`;
+  const named = (deviceId) => ({
+    deviceId,
+    displayName: "Windows · AAAA",
+    platform: "windows",
+  });
+  const records = [
+    {
+      ...base,
+      transferId: "connect",
+      direction: "send",
+      peer: named(a),
+      state: { kind: "connecting" },
+    },
+    { ...base, transferId: "wait", direction: "send", peer: named(a), state: { kind: "waiting" } },
+    {
+      ...base,
+      transferId: "send",
+      direction: "send",
+      peer: named(a),
+      transferredBytes: "100",
+      totalBytes: "100",
+      state: { kind: "sending" },
+    },
+    {
+      ...base,
+      transferId: "receive",
+      direction: "receive",
+      peer: named(a),
+      state: { kind: "receiving" },
+    },
+    {
+      ...base,
+      transferId: "pending",
+      direction: "receive",
+      peer: named(a),
+      state: { kind: "waiting" },
+      pending: { files: [{ index: 0, name: "样本.bin", size: "42" }], expiresAt: 60_000 },
+    },
+    {
+      ...base,
+      transferId: "cancelled",
+      direction: "send",
+      peer: named(a),
+      state: { kind: "cancelled", by: "local", reason: "user" },
+    },
+    {
+      ...base,
+      transferId: "done",
+      direction: "send",
+      peer: named(a),
+      state: { kind: "completed" },
+    },
+    {
+      ...base,
+      transferId: "other",
+      direction: "receive",
+      peer: named(b),
+      state: { kind: "receiving" },
+    },
+  ];
+  assert.deepEqual(
+    cancelActionsByPeer(records),
+    new Map([
+      [a, { ids: ["connect", "wait", "send", "receive"], label: "取消收发" }],
+      [b, { ids: ["other"], label: "取消接收" }],
+    ]),
+  );
+  assert.deepEqual(cancelActionsByPeer(records.slice(0, 3)).get(a), {
+    ids: ["connect", "wait", "send"],
+    label: "取消发送",
+  });
+  assert.equal(cancelActionsByPeer(records.slice(4)).has(a), false);
+});
+
+test("cancelBatchIsBounded", async () => {
+  const originalWindow = globalThis.window;
+  const calls = [];
+  let release;
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke(command, args) {
+        calls.push([command, args]);
+        if (args.transferId === "one")
+          return new Promise((resolve) => {
+            release = resolve;
+          });
+        if (args.transferId === "two") return Promise.reject("该记录无法取消");
+        return Promise.resolve();
+      },
+    },
+  };
+  try {
+    const ids = ["one", "two", "three"];
+    const result = cancelTransfers(ids);
+    ids.push("late");
+    assert.deepEqual(
+      calls,
+      ["one", "two", "three"].map((transferId) => ["transfer_cancel", { transferId }]),
+    );
+    release();
+    assert.deepEqual(await result, ["该记录无法取消"]);
+    assert.equal(calls.length, 3);
+    await cancelTransfer("solo");
+    assert.deepEqual(calls.at(-1), ["transfer_cancel", { transferId: "solo" }]);
+  } finally {
+    globalThis.window = originalWindow;
+  }
+});
+
+test("cancelTerminalWins", () => {
+  const ended = snapshot(2, "42");
+  ended.records[0].state = { kind: "cancelled", by: "peer", reason: "user" };
+  assert.equal(mergeTransfer(ended, progress("99")), ended);
+  assert.equal(mergeTransfer(ended, snapshot(1, "50")), ended);
+  assert.equal(transferStatus(ended.records[0]), "对方已取消");
 });

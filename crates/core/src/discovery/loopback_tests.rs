@@ -22,6 +22,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tempfile::TempDir;
 use uuid::Uuid;
 
+mod cancel_peer;
 mod transfer_process;
 
 const PORT_ENV: &str = "LOCAL_FIRST_DISCOVERY_LOOPBACK_PORT";
@@ -64,6 +65,7 @@ fn peer_child() {
 
     println!("{PREFIX}WAITING {}", service.shared.instance_id);
     let mut receiver = None;
+    let mut cancel = None;
     for command in io::stdin().lock().lines() {
         match command.unwrap().as_str() {
             "GO" => service.start(DiscoveryConfig::loopback(port)).unwrap(),
@@ -74,6 +76,17 @@ fn peer_child() {
                     port,
                 ));
             }
+            "CANCEL_LISTEN" => {
+                cancel = Some(cancel_peer::CancelPeer::start(
+                    &identity,
+                    &mut service,
+                    port,
+                ));
+            }
+            command if command.starts_with("CANCEL_") => cancel
+                .as_mut()
+                .expect("CANCEL_LISTEN first")
+                .step(command, &mut service),
             command @ ("NEXT" | "ACCEPT" | "DRAIN" | "DECLINE") => receiver
                 .as_mut()
                 .expect("LISTEN first")
@@ -105,6 +118,9 @@ fn peer_child() {
                 println!("{PREFIX}SEEN {}", json!({ "lastSeenUs": seen }));
             }
         }
+    }
+    if let Some(cancel) = cancel {
+        cancel.shutdown(&mut service);
     }
     if let Some(receiver) = receiver {
         receiver.shutdown();

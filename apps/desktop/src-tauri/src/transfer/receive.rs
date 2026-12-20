@@ -166,11 +166,11 @@ mod tests {
     use super::{Inbox, prepare, select};
     use crate::transfer::download::Cleanups;
     use crate::transfer::queue::{Job, drive};
-    use crate::transfer::records::{Direction, RecordState, TransferSnapshot};
+    use crate::transfer::records::{CancelBy, Direction, RecordState, TransferSnapshot};
     use local_first_core::identity::{DeviceIdentity, Platform};
     use local_first_core::transfer::{
-        Failure, Item, ItemKind, ListenConfig, Offer, OutgoingItem, RejectReason, TransferEvent,
-        TransferService, TransferState,
+        CancelReason, Failure, Item, ItemKind, ListenConfig, Offer, OutgoingItem, RejectReason,
+        TransferEvent, TransferService, TransferSide, TransferState,
     };
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::sync::{Arc, Mutex};
@@ -326,6 +326,7 @@ mod tests {
                 |_| {},
                 &mut inbox,
                 || {},
+                |_| std::future::ready(false),
             )
             .await;
         });
@@ -358,7 +359,8 @@ mod tests {
         let snapshot = snapshot.lock().unwrap().clone();
         assert_eq!(snapshot.records.len(), 1);
         assert!(duplicate.is_err());
-        assert!(late_result.is_err());
+        assert_eq!(late_result.unwrap_err(), "请求已失效");
+        assert!(snapshot.records[0].pending.is_none());
         assert_eq!(snapshot.records[0].state, expected);
         assert_eq!(snapshot.records[0].accepted_count, None);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -383,6 +385,19 @@ mod tests {
             ),
         )
         .await;
+        for reason in [CancelReason::User, CancelReason::Shutdown] {
+            late_prepare_case(
+                TransferState::Cancelled {
+                    by: TransferSide::Sender,
+                    reason,
+                },
+                RecordState::Cancelled {
+                    by: CancelBy::Peer,
+                    reason,
+                },
+            )
+            .await;
+        }
     }
 
     #[tokio::test]
@@ -403,6 +418,7 @@ mod tests {
                 |_| {},
                 &mut inbox,
                 || {},
+                |_| std::future::ready(false),
             )
             .await;
         });
@@ -448,6 +464,7 @@ mod tests {
                 |_| {},
                 &mut inbox,
                 || {},
+                |_| std::future::ready(false),
             )
             .await;
         });

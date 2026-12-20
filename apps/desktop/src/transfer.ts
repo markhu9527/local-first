@@ -143,6 +143,52 @@ export function receiveChoice(
   };
 }
 
+export function canCancel(record: TransferRecord): boolean {
+  if (record.direction === "send") {
+    return (
+      record.state.kind === "connecting" ||
+      record.state.kind === "waiting" ||
+      record.state.kind === "sending"
+    );
+  }
+  return record.direction === "receive" && record.state.kind === "receiving";
+}
+
+export type CancelAction = {
+  ids: string[];
+  label: "取消发送" | "取消接收" | "取消收发";
+};
+
+export function cancelActionsByPeer(records: readonly TransferRecord[]): Map<string, CancelAction> {
+  const grouped = new Map<string, { ids: string[]; send: boolean; receive: boolean }>();
+  for (const record of records) {
+    if (!canCancel(record)) continue;
+    const current = grouped.get(record.peer.deviceId) ?? { ids: [], send: false, receive: false };
+    current.ids.push(record.transferId);
+    if (record.direction === "send") current.send = true;
+    else current.receive = true;
+    grouped.set(record.peer.deviceId, current);
+  }
+  const actions = new Map<string, CancelAction>();
+  for (const [deviceId, current] of grouped) {
+    actions.set(deviceId, {
+      ids: current.ids,
+      label: current.send && current.receive ? "取消收发" : current.send ? "取消发送" : "取消接收",
+    });
+  }
+  return actions;
+}
+
+export function cancelTransfer(transferId: string): Promise<void> {
+  return invoke("transfer_cancel", { transferId });
+}
+
+export async function cancelTransfers(ids: readonly string[]): Promise<string[]> {
+  const snapshot = [...ids];
+  const results = await Promise.allSettled(snapshot.map(cancelTransfer));
+  return results.flatMap((result) => (result.status === "rejected" ? [String(result.reason)] : []));
+}
+
 export function pendingReceives(records: readonly TransferRecord[]): PendingReceive[] {
   return records.filter(
     (record): record is PendingReceive =>

@@ -25,7 +25,7 @@ mod records;
 mod send;
 
 use download::Cleanups;
-use queue::{Job, drive};
+use queue::{Job, cancel_one, drive};
 use receive::Inbox;
 use records::TransferSnapshot;
 use send::{enqueue, prepare};
@@ -78,23 +78,35 @@ impl TransferRuntime {
         let task = tauri::async_runtime::handle().inner().spawn(async move {
             let mut inbox = Inbox::default();
             let attention_app = app_handle.clone();
+            let service = Arc::new(service);
+            let submit_service = Arc::clone(&service);
+            let cancel_service = Arc::clone(&service);
             drive(
                 rx,
                 &drive_snapshot,
-                |batch| enqueue(&service, batch),
+                move |batch| {
+                    let service = Arc::clone(&submit_service);
+                    async move { enqueue(&service, batch).await }
+                },
                 |update| {
                     crate::page_events::dispatch(&app_handle, update.name(), &update);
                 },
                 &mut inbox,
                 || request_attention(&attention_app),
+                move |id| {
+                    let service = Arc::clone(&cancel_service);
+                    async move { service.cancel(id).await }
+                },
             )
             .await;
+            let service = Arc::into_inner(service).expect("传输服务仍被取消任务占用");
             let shutdown = service.shutdown().await;
             let mut tasks = {
                 let mut held = drive_cleanups.lock().expect("清理集合锁已损坏");
                 std::mem::take(&mut *held)
             };
             while tasks.join_next().await.is_some() {}
+            drop(inbox);
             shutdown
         });
         app.manage(Self {
@@ -239,6 +251,14 @@ fn download_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
             .download_dir()
             .map_err(|_| SAVE_FAILED.to_string()),
     }
+}
+
+#[tauri::command]
+pub(crate) async fn transfer_cancel(
+    state: State<'_, TransferRuntime>,
+    transfer_id: Uuid,
+) -> Result<(), String> {
+    cancel_one(&state.jobs, transfer_id).await
 }
 
 #[tauri::command]

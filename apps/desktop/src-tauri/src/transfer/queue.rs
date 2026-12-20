@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use local_first_core::transfer::{Incoming, IncomingItem, ItemKind, TransferEvent};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -35,20 +35,35 @@ pub(super) enum Job {
         oneshot::Sender<Result<(), String>>,
     ),
     Event(TransferEvent),
+    Cancel(Uuid, oneshot::Sender<bool>),
     Stop,
 }
 
-pub(super) async fn drive<Fut>(
+pub(super) async fn cancel_one(jobs: &UnboundedSender<Job>, id: Uuid) -> Result<(), String> {
+    let (reply, result) = oneshot::channel();
+    jobs.send(Job::Cancel(id, reply))
+        .map_err(|_| "无法取消传输".to_string())?;
+    match result.await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("该记录无法取消".into()),
+        Err(_) => Err("无法取消传输".into()),
+    }
+}
+
+pub(super) async fn drive<Fut, C>(
     mut rx: UnboundedReceiver<Job>,
     snapshot: &Mutex<TransferSnapshot>,
     submit: impl Fn(Batch) -> Fut,
     mut publish: impl FnMut(Update),
     inbox: &mut Inbox,
     mut attention: impl FnMut(),
+    cancel: impl Fn(Uuid) -> C,
 ) where
     Fut: Future<Output = Result<Uuid, String>>,
+    C: Future<Output = bool> + Send + 'static,
 {
     let mut sources = HashMap::<Uuid, Vec<PathBuf>>::new();
+    let mut cancels = tokio::task::JoinSet::new();
     while let Some(job) = rx.recv().await {
         match job {
             Job::Start {
@@ -222,31 +237,52 @@ pub(super) async fn drive<Fut>(
                     publish(update);
                 }
             }
+            Job::Cancel(id, reply) => {
+                while cancels.try_join_next().is_some() {}
+                let allowed = snapshot
+                    .lock()
+                    .expect("传输记录锁已损坏")
+                    .records
+                    .iter()
+                    .find(|record| record.transfer_id == id)
+                    .is_some_and(TransferRecord::can_cancel);
+                if !allowed {
+                    let _ = reply.send(false);
+                    continue;
+                }
+                let fut = cancel(id);
+                cancels.spawn(async move {
+                    let ok = fut.await;
+                    let _ = reply.send(ok);
+                });
+            }
             Job::Stop => break,
         }
     }
+    while cancels.join_next().await.is_some() {}
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Job, drive};
+    use super::{Job, cancel_one, drive};
     use crate::transfer::receive::Inbox;
-    use crate::transfer::records::{Direction, TransferRecord, TransferSnapshot};
+    use crate::transfer::records::{Direction, RecordState, TransferRecord, TransferSnapshot};
     use crate::transfer::send::Batch;
     use crate::transfer::{retry_source, start_paths};
     use local_first_core::discovery::DeviceInfo;
     use local_first_core::identity::Platform;
     use local_first_core::transfer::{
-        Failure, ItemKind, OutgoingItem, RejectReason, TransferEvent, TransferState,
+        CancelReason, Failure, ItemKind, OutgoingItem, RejectReason, TransferEvent, TransferSide,
+        TransferState,
     };
     use serde_json::json;
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::path::PathBuf;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
-    use tokio::sync::{mpsc, oneshot};
+    use tokio::sync::{Notify, mpsc, oneshot};
     use uuid::Uuid;
 
     fn peer() -> DeviceInfo {
@@ -350,6 +386,7 @@ mod tests {
                 },
                 &mut inbox,
                 || {},
+                |_| std::future::ready(false),
             ),
         )
         .await
@@ -410,6 +447,7 @@ mod tests {
                 },
                 &mut inbox,
                 || {},
+                |_| std::future::ready(false),
             ),
         )
         .await
@@ -525,6 +563,7 @@ mod tests {
                     },
                     &mut inbox,
                     || {},
+                    |_| std::future::ready(false),
                 ),
                 caller
             );
@@ -666,11 +705,191 @@ mod tests {
                     },
                     &mut inbox,
                     || {},
+                    |_| std::future::ready(false),
                 ),
                 caller
             );
         })
         .await
         .unwrap();
+    }
+
+    async fn register(tx: &mpsc::UnboundedSender<Job>, id: Uuid) -> Result<Uuid, String> {
+        let (reply, result) = oneshot::channel();
+        tx.send(Job::Start {
+            batch: batch(),
+            paths: Vec::new(),
+            replaces: None,
+            reply,
+        })
+        .unwrap();
+        let got = result.await.unwrap()?;
+        assert_eq!(got, id);
+        Ok(got)
+    }
+
+    #[tokio::test]
+    async fn cancel_does_not_block_events() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let snapshot = Mutex::new(TransferSnapshot::default());
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        let next = Mutex::new([a, b].into_iter());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let mut inbox = Inbox::default();
+        let caller_tx = tx.clone();
+        let cancel_calls = Arc::clone(&calls);
+        let cancel_entered = Arc::clone(&entered);
+        let cancel_release = Arc::clone(&release);
+        let publish_out = Arc::clone(&published);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                drive(
+                    rx,
+                    &snapshot,
+                    |_: Batch| {
+                        let id = next.lock().unwrap().next().unwrap();
+                        async move { Ok(id) }
+                    },
+                    |update| {
+                        assert!(snapshot.try_lock().is_ok());
+                        publish_out.lock().unwrap().push(json!(update));
+                    },
+                    &mut inbox,
+                    || {},
+                    |id| {
+                        assert!(snapshot.try_lock().is_ok());
+                        cancel_calls.lock().unwrap().push(id);
+                        let entered = Arc::clone(&cancel_entered);
+                        let release = Arc::clone(&cancel_release);
+                        async move {
+                            if id == a {
+                                entered.notify_one();
+                                release.notified().await;
+                            }
+                            true
+                        }
+                    },
+                ),
+                async {
+                    register(&caller_tx, a).await.unwrap();
+                    register(&caller_tx, b).await.unwrap();
+                    let first = tokio::spawn({
+                        let tx = caller_tx.clone();
+                        async move { cancel_one(&tx, a).await }
+                    });
+                    entered.notified().await;
+                    let second = tokio::spawn({
+                        let tx = caller_tx.clone();
+                        async move { cancel_one(&tx, b).await }
+                    });
+                    assert_eq!(second.await.unwrap(), Ok(()));
+                    caller_tx
+                        .send(Job::Event(TransferEvent::State {
+                            transfer_id: a,
+                            state: TransferState::Cancelled {
+                                by: TransferSide::Sender,
+                                reason: CancelReason::User,
+                            },
+                        }))
+                        .unwrap();
+                    loop {
+                        if published.lock().unwrap().len() == 3 {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    assert_eq!(
+                        cancel_one(&caller_tx, a).await.unwrap_err(),
+                        "该记录无法取消"
+                    );
+                    assert_eq!(
+                        cancel_one(&caller_tx, Uuid::nil()).await.unwrap_err(),
+                        "该记录无法取消"
+                    );
+                    assert_eq!(*calls.lock().unwrap(), [a, b]);
+                    let published = published.lock().unwrap().clone();
+                    assert_eq!(published.len(), 3);
+                    assert_eq!(published[2]["sequence"], 3);
+                    assert_eq!(
+                        published[2]["records"][0]["state"],
+                        json!({"kind":"cancelled","by":"local","reason":"user"})
+                    );
+                    release.notify_one();
+                    assert_eq!(first.await.unwrap(), Ok(()));
+                    caller_tx.send(Job::Stop).unwrap();
+                }
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_loses_to_completion() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let snapshot = Mutex::new(TransferSnapshot::default());
+        let a = Uuid::from_u128(1);
+        let mut inbox = Inbox::default();
+        let caller_tx = tx.clone();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                drive(
+                    rx,
+                    &snapshot,
+                    |_: Batch| async move { Ok(a) },
+                    |_| {},
+                    &mut inbox,
+                    || {},
+                    |_| async { false },
+                ),
+                async {
+                    register(&caller_tx, a).await.unwrap();
+                    caller_tx
+                        .send(Job::Event(TransferEvent::State {
+                            transfer_id: a,
+                            state: TransferState::Sending {
+                                accepted_indices: vec![0],
+                                total_bytes: 100,
+                            },
+                        }))
+                        .unwrap();
+                    loop {
+                        if snapshot.lock().unwrap().records[0].state == RecordState::Sending {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    let before = snapshot.lock().unwrap().clone();
+                    assert_eq!(
+                        cancel_one(&caller_tx, a).await.unwrap_err(),
+                        "该记录无法取消"
+                    );
+                    assert_eq!(*snapshot.lock().unwrap(), before);
+                    caller_tx
+                        .send(Job::Event(TransferEvent::State {
+                            transfer_id: a,
+                            state: TransferState::Completed,
+                        }))
+                        .unwrap();
+                    loop {
+                        if snapshot.lock().unwrap().records[0].state == RecordState::Completed {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    let ended = snapshot.lock().unwrap().clone();
+                    assert_eq!(ended.records[0].state, RecordState::Completed);
+                    assert_eq!(ended.sequence, before.sequence + 1);
+                    caller_tx.send(Job::Stop).unwrap();
+                }
+            );
+        })
+        .await
+        .unwrap();
+        assert_eq!(cancel_one(&tx, a).await.unwrap_err(), "无法取消传输");
     }
 }

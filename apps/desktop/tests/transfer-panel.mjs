@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFile, readdir } from "node:fs/promises";
+import { join } from "node:path";
 
 const deviceA = {
   deviceId: "A".repeat(52),
@@ -489,10 +491,404 @@ async function panelFocusAndBounds(fixture, tools) {
   );
 }
 
+async function panelUiActions(fixture, tools) {
+  const { cdp } = fixture;
+  const { readSnapshot, readProbe, twoFrames, until } = tools;
+  const discovery = await readSnapshot(cdp);
+  let sequence = 3_000_000;
+  await publishDiscovery(cdp, discovery, ++sequence, [deviceA, deviceB]);
+  const aReceived = "00000000-0000-4000-8000-000000000031";
+  const bReceived = "00000000-0000-4000-8000-000000000032";
+  const invalid = "00000000-0000-4000-8000-000000000033";
+  const inbound = "00000000-0000-4000-8000-000000000034";
+  await publishTransfers(cdp, ++sequence, [
+    record({
+      id: aReceived,
+      peer: deviceA,
+      direction: "receive",
+      state: { kind: "completed" },
+      transferredBytes: "10",
+      startedAt: 10,
+      endedAt: Date.now(),
+    }),
+    record({
+      id: bReceived,
+      peer: deviceB,
+      direction: "receive",
+      state: { kind: "completed" },
+      transferredBytes: "10",
+      startedAt: 11,
+      endedAt: Date.now(),
+    }),
+    record({
+      id: invalid,
+      peer: deviceA,
+      state: { kind: "rejected", reason: "invalid" },
+      startedAt: 12,
+      endedAt: Date.now(),
+    }),
+  ]);
+  await twoFrames(cdp);
+  await cdp.evaluate(
+    `document.querySelector('.device-row[data-device-id="${deviceB.deviceId}"]')?.click()`,
+  );
+  await twoFrames(cdp);
+  await cdp.evaluate(
+    `document.querySelector('.device-list > li:has(.device-row[data-device-id="${deviceB.deviceId}"]) button[aria-label="在文件夹中显示"]')?.click()`,
+  );
+  const uiError = await until(async () => {
+    const text = await cdp.evaluate(
+      `document.querySelector(".send-error, [role=alert]")?.textContent.trim()`,
+    );
+    return text || undefined;
+  }, "sidebar reveal denied");
+  const uiProbe = await readProbe(cdp);
+  assert.deepEqual(
+    [uiProbe.reveals, uiError],
+    [[{ transferId: bReceived }], "该记录无法在文件夹中显示"],
+  );
+
+  await openPanel(cdp, twoFrames);
+  const invalidActions = await cdp.evaluate(
+    `[...document.querySelectorAll('[data-transfer-id="${invalid}"] button[data-act]')].map((button) => button.getAttribute("data-act"))`,
+  );
+  await publishTransfers(cdp, ++sequence, [
+    record({
+      id: inbound,
+      peer: deviceB,
+      direction: "receive",
+      state: { kind: "waiting" },
+      pending: {
+        files: [{ index: 0, name: "样本.bin", size: "1" }],
+        expiresAt: Date.now() + 60_000,
+      },
+    }),
+  ]);
+  await until(async () => {
+    const open = await cdp.evaluate(`!!document.querySelector("dialog[open]")`);
+    return open ? true : undefined;
+  }, "inbound waiting dialog");
+  const inboundActions = await cdp.evaluate(
+    `[...document.querySelectorAll('[data-transfer-id="${inbound}"] button[data-act]')].map((button) => button.getAttribute("data-act"))`,
+  );
+  assert.deepEqual([invalidActions, inboundActions], [["dismiss"], []]);
+}
+
+async function preparePanel(fixture, tools, interceptReveal = false) {
+  const { cdp } = fixture;
+  const { installProbe, reload, readProbe, readSnapshot, until } = tools;
+  await cdp.command("Page.enable");
+  await cdp.command("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(${installProbe.toString()})(false, undefined, ${interceptReveal})`,
+  });
+  let timeOrigin = await cdp.evaluate("performance.timeOrigin");
+  timeOrigin = await reload(cdp, timeOrigin);
+  await until(async () => {
+    const current = await readSnapshot(cdp);
+    return current?.status?.kind === "running" ? current : undefined;
+  }, "discovery running");
+  await until(async () => {
+    const probe = await readProbe(cdp);
+    return probe?.transfer?.reads?.length === 1 ? probe : undefined;
+  }, "first transfer snapshot");
+  return timeOrigin;
+}
+
+async function panelDuplex(fixture, tools) {
+  const { cdp, downloads } = fixture;
+  const {
+    twoFrames,
+    until,
+    readSnapshot,
+    readProbe,
+    startSend,
+    startReceive,
+    waitCancelEnd,
+    waitDownloads,
+    readTransferSnapshot,
+  } = tools;
+  await preparePanel(fixture, tools);
+  const discovery = await readSnapshot(cdp);
+  const out = await startSend(fixture, true);
+  const inc = await startReceive(fixture, true);
+  const originalName = (await readTransferSnapshot(cdp)).records.find(
+    (record) => record.transferId === out,
+  )?.peer.displayName;
+  await publishDiscovery(cdp, discovery, 4_000_001, []);
+  await twoFrames(cdp);
+  await openPanel(cdp, twoFrames);
+  const offline = await readPanel(cdp);
+  const peerName = offline.rows.find((row) => row.id === out)?.peer?.replace(/^发送给 /, "");
+  await cdp.evaluate("window.__discoverySyncProbe.holdNextCancel()");
+  await cdp.evaluate(
+    `document.querySelector('[data-transfer-id="${out}"] button[data-act=cancel]')?.click()`,
+  );
+  await cdp.evaluate(
+    `document.querySelector('[data-transfer-id="${out}"] button[data-act=cancel]')?.click()`,
+  );
+  await until(async () => {
+    const disabled = await cdp.evaluate(
+      `document.querySelector('[data-transfer-id="${out}"] button[data-act=cancel]')?.disabled === true`,
+    );
+    return disabled ? true : undefined;
+  }, "cancel held");
+  await cdp.evaluate("window.__discoverySyncProbe.releaseCancel()");
+  await until(async () => {
+    const record = (await readTransferSnapshot(cdp)).records.find(
+      (entry) => entry.transferId === out,
+    );
+    return record?.state.kind === "cancelled" ? record : undefined;
+  }, "outgoing cancelled");
+  const outEnd = await waitCancelEnd(fixture.peer);
+  await openPanel(cdp, twoFrames);
+  await cdp.evaluate(`document.querySelector("[data-act=clear-ended]")?.click()`);
+  const remaining = await until(async () => {
+    const record = (await readTransferSnapshot(cdp)).records.find(
+      (entry) => entry.transferId === inc,
+    );
+    return record?.state.kind === "receiving" ? record : undefined;
+  }, "incoming still receiving");
+  const afterClear = await readPanel(cdp);
+  await cdp.evaluate(
+    `document.querySelector('[data-transfer-id="${inc}"] button[data-act=cancel]')?.click()`,
+  );
+  const incEnd = await waitCancelEnd(fixture.peer);
+  const incStatus = await until(
+    async () => {
+      const panel = await readPanel(cdp);
+      const status = panel.rows.find((row) => row.id === inc)?.status;
+      return status === "已取消" ? status : undefined;
+    },
+    "incoming cancelled status",
+    15_000,
+  );
+  await waitDownloads(downloads, true);
+  const probe = await readProbe(cdp);
+  assert.deepEqual([offline.count, peerName, afterClear.active], [2, originalName, [inc]]);
+  assert.deepEqual(
+    [outEnd, incEnd],
+    [
+      { id: out, by: "sender", reason: "user" },
+      { id: inc, by: "receiver", reason: "user" },
+    ],
+  );
+  assert.deepEqual(probe.cancels, [{ transferId: out }, { transferId: inc }]);
+  assert.deepEqual(probe.dismisses, [{}]);
+  assert.deepEqual([remaining.state.kind, incStatus], ["receiving", "已取消"]);
+}
+
+async function panelResend(fixture, tools) {
+  const { peer, cdp, packets, instanceId, listenPorts } = fixture;
+  const { twoFrames, until, readProbe, readTransferSnapshot, peerFound, transferPortOf, reload } =
+    tools;
+  let timeOrigin = await preparePanel(fixture, tools);
+  peer.send("LISTEN");
+  const listening = Number(await peer.waitFor("LISTENING", 22_000));
+  const peerPort = await transferPortOf(peer.child.pid);
+  assert.equal(listening, peerPort);
+  listenPorts.set(instanceId, peerPort);
+  await peerFound(peer);
+  const bPacket = packets.find((packet) => JSON.parse(packet.wire).instanceId === instanceId);
+  assert.ok(bPacket, "B announcement");
+  async function rejectOne() {
+    peer.send("NEXT");
+    await cdp.evaluate(`document.querySelector(".radar-header .send-button")?.click()`);
+    const pending = await peer.waitFor("PENDING", 22_000);
+    peer.send("DECLINE");
+    const rejected = await peer.waitFor("REJECTED", 22_000);
+    assert.equal(pending, rejected);
+    await until(async () => {
+      const record = (await readTransferSnapshot(cdp)).records.find(
+        (entry) => entry.transferId === pending,
+      );
+      return record?.state.kind === "rejected" ? record : undefined;
+    }, "rejected record");
+    return pending;
+  }
+  const dismissed = await rejectOne();
+  await openPanel(cdp, twoFrames);
+  await cdp.evaluate(
+    `document.querySelector('[data-transfer-id="${dismissed}"] button[data-act=dismiss]')?.click()`,
+  );
+  await until(async () => {
+    const records = (await readTransferSnapshot(cdp)).records;
+    return records.every((record) => record.transferId !== dismissed) ? true : undefined;
+  }, "dismissed rejected");
+  const failedAfterDismiss = await cdp.evaluate(
+    `document.querySelector(".pin-badge.failed, .row-status[data-tone=danger]") !== null`,
+  );
+  const keep = await rejectOne();
+  const old = await rejectOne();
+  peer.send("NEXT");
+  await openPanel(cdp, twoFrames);
+  await cdp.evaluate(
+    `document.querySelector('[data-transfer-id="${old}"] button[data-act=retry]')?.click()`,
+  );
+  const next = await peer.waitFor("PENDING", 22_000);
+  peer.send("ACCEPT");
+  await peer.waitFor("RECEIVING", 22_000);
+  peer.send("DRAIN");
+  const received = await peer.waitFor("RECEIVED", 22_000);
+  const sent = await until(async () => {
+    const record = (await readTransferSnapshot(cdp)).records.find(
+      (entry) => entry.transferId === next,
+    );
+    return record?.state.kind === "completed" ? record : undefined;
+  }, "resent completed");
+  const beforeRemove = await readTransferSnapshot(cdp);
+  await openPanel(cdp, twoFrames);
+  await cdp.evaluate(
+    `document.querySelector('[data-transfer-id="${next}"] button[data-act=dismiss]')?.click()`,
+  );
+  await until(async () => {
+    const records = (await readTransferSnapshot(cdp)).records;
+    return records.length === 1 && records[0].transferId === keep ? records : undefined;
+  }, "removed completed");
+  const probe = await readProbe(cdp);
+  timeOrigin = await reload(cdp, timeOrigin);
+  await until(async () => {
+    const probe = await readProbe(cdp);
+    return probe?.transfer?.reads?.length === 1 ? probe : undefined;
+  }, "reload transfer snapshot");
+  await openPanel(cdp, twoFrames);
+  const afterReload = {
+    ended: (await readPanel(cdp)).ended,
+    failed: await cdp.evaluate(
+      `document.querySelector(".pin-badge.failed, .row-status[data-tone=danger]") !== null`,
+    ),
+  };
+  await openPanel(cdp, twoFrames);
+  await cdp.evaluate(`document.querySelector("[data-act=clear-ended]")?.click()`);
+  await until(async () => {
+    const records = (await readTransferSnapshot(cdp)).records;
+    return records.length === 0 ? true : undefined;
+  }, "cleared ended");
+  timeOrigin = await reload(cdp, timeOrigin);
+  const cleared = await readTransferSnapshot(cdp);
+  assert.equal(failedAfterDismiss, false);
+  assert.deepEqual(
+    probe.resends.map((entry) => entry.args),
+    [{ transferId: old }],
+  );
+  assert.notEqual(next, old);
+  assert.deepEqual(
+    beforeRemove.records.map((record) => record.transferId),
+    [keep, next],
+  );
+  assert.deepEqual(
+    [received, sent.transferredBytes, sent.state.kind],
+    [next, "65539", "completed"],
+  );
+  assert.deepEqual([afterReload.ended, afterReload.failed, cleared.records], [[keep], false, []]);
+}
+
+async function panelReceive(fixture, tools) {
+  const { peer, cdp, packets, downloads, instanceId } = fixture;
+  const { twoFrames, until, readProbe, readTransferSnapshot, peerFound } = tools;
+  await preparePanel(fixture, tools, true);
+  peer.send("GO");
+  await peerFound(peer);
+  const bPacket = await until(
+    () => packets.find((packet) => JSON.parse(packet.wire).instanceId === instanceId),
+    "B announcement",
+  );
+  const b = JSON.parse(bPacket.wire);
+  await until(async () => {
+    const snapshot = await tools.readSnapshot(cdp);
+    return snapshot.peers?.some((entry) => entry.deviceId === b.deviceId) ? snapshot : undefined;
+  }, "A sees B");
+  peer.send("OFFER_FILES");
+  await until(async () => {
+    const open = await cdp.evaluate(`!!document.querySelector("dialog[open]")`);
+    return open ? true : undefined;
+  }, "receive dialog");
+  await cdp.evaluate(`document.querySelectorAll(".receive-file input")[0]?.click()`);
+  await cdp.evaluate(
+    `[...document.querySelectorAll("button")].find((entry) => entry.textContent.trim().startsWith("接收"))?.click()`,
+  );
+  await peer.waitFor("FILE_RESULTS", 22_000);
+  const got = await until(async () => {
+    const record = (await readTransferSnapshot(cdp)).records.find(
+      (entry) => entry.state.kind === "completed",
+    );
+    return record ?? undefined;
+  }, "partial receive completed");
+  await cdp.evaluate(
+    `document.querySelector('.device-list button[aria-label="在文件夹中显示"]')?.click()`,
+  );
+  const sidebarError = await until(async () => {
+    const text = await cdp.evaluate(
+      `document.querySelector("[role=alert], .send-error")?.textContent.trim()`,
+    );
+    return text || undefined;
+  }, "sidebar moved error");
+  await openPanel(cdp, twoFrames);
+  const title = (await readPanel(cdp)).rows.find((row) => row.id === got.transferId)?.title;
+  await cdp.evaluate(
+    `document.querySelector('[data-transfer-id="${got.transferId}"] button[data-act=reveal]')?.click()`,
+  );
+  const panelError = await until(async () => {
+    const text = (await readPanel(cdp)).alert;
+    return text || undefined;
+  }, "panel moved error");
+  await new Promise((resolve) => setTimeout(resolve, 5600));
+  const expiryState = await cdp.evaluate(`({
+    present: document.querySelector('.device-list button[aria-label="在文件夹中显示"]') !== null,
+    status: document.querySelector(".device-row .row-status")?.textContent.trim() ?? null,
+    now: Date.now(),
+  })`);
+  const expiryRecord = (await readTransferSnapshot(cdp)).records[0];
+  const expiredSidebar = expiryState.present;
+  if (expiredSidebar) {
+    throw new Error(
+      `sidebar reveal still present: ${JSON.stringify({
+        ...expiryState,
+        endedAt: expiryRecord?.endedAt ?? null,
+      })}`,
+    );
+  }
+  await openPanel(cdp, twoFrames);
+  const panelReveal = await cdp.evaluate(
+    `document.querySelector('[data-transfer-id="${got.transferId}"] button[data-act=reveal]') !== null`,
+  );
+  await cdp.evaluate(
+    `document.querySelector('[data-transfer-id="${got.transferId}"] button[data-act=dismiss]')?.click()`,
+  );
+  await until(async () => {
+    const records = (await readTransferSnapshot(cdp)).records;
+    return records.length === 0 ? true : undefined;
+  }, "removed receive");
+  const probe = await readProbe(cdp);
+  assert.deepEqual(
+    [got.fileCount, got.acceptedCount, got.totalBytes, got.firstFileName],
+    [3, 2, "3", "CON.txt"],
+  );
+  assert.equal(title, "CON.txt 等 2 个文件");
+  assert.deepEqual(probe.reveals, [{ transferId: got.transferId }, { transferId: got.transferId }]);
+  assert.deepEqual([sidebarError, panelError], ["文件已被移走或删除", "文件已被移走或删除"]);
+  assert.deepEqual([expiredSidebar, panelReveal], [false, true]);
+  assert.deepEqual(await readFile(join(downloads, "_CON.txt")), Buffer.alloc(0));
+  assert.deepEqual(await readFile(join(downloads, "图_片___.txt")), Buffer.from([0, 255, 1]));
+  assert.equal((await readdir(downloads)).includes("样本 (2).bin"), false);
+}
+
 export async function assertPanel(fixture, tools, scenario) {
   if (scenario === "ui") {
     await panelFrames(fixture, tools);
     await panelFocusAndBounds(fixture, tools);
+    await panelUiActions(fixture, tools);
+    return;
+  }
+  if (scenario === "duplex") {
+    await panelDuplex(fixture, tools);
+    return;
+  }
+  if (scenario === "resend") {
+    await panelResend(fixture, tools);
+    return;
+  }
+  if (scenario === "receive") {
+    await panelReceive(fixture, tools);
     return;
   }
   throw new Error(`unknown panel scenario: ${scenario}`);

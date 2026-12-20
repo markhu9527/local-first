@@ -1093,19 +1093,21 @@ mod tests {
         let failed = Uuid::from_u128(4);
         let completed = Uuid::from_u128(5);
         let unknown = Uuid::from_u128(9);
-        let mut snapshot = TransferSnapshot::default();
-        snapshot.records = vec![
-            sample_record(sent, Direction::Send, RecordState::Completed),
-            sample_record(receiving, Direction::Receive, RecordState::Receiving),
-            sample_record(
-                failed,
-                Direction::Receive,
-                RecordState::Failed {
-                    reason: FailReason::Storage,
-                },
-            ),
-            sample_record(completed, Direction::Receive, RecordState::Completed),
-        ];
+        let snapshot = TransferSnapshot {
+            sequence: 0,
+            records: vec![
+                sample_record(sent, Direction::Send, RecordState::Completed),
+                sample_record(receiving, Direction::Receive, RecordState::Receiving),
+                sample_record(
+                    failed,
+                    Direction::Receive,
+                    RecordState::Failed {
+                        reason: FailReason::Storage,
+                    },
+                ),
+                sample_record(completed, Direction::Receive, RecordState::Completed),
+            ],
+        };
         let mut saved = std::collections::HashMap::new();
         saved.insert(sent, slot.clone());
         saved.insert(receiving, slot.clone());
@@ -1391,15 +1393,16 @@ mod tests {
                         }))
                         .unwrap();
                     loop {
-                        let records = snapshot.lock().unwrap();
-                        if records.records.len() == 4
-                            && records.records[..3]
-                                .iter()
-                                .all(|record| record.state.is_terminal())
-                        {
+                        let ready = {
+                            let records = snapshot.lock().unwrap();
+                            records.records.len() == 4
+                                && records.records[..3]
+                                    .iter()
+                                    .all(|record| record.state.is_terminal())
+                        };
+                        if ready {
                             break;
                         }
-                        drop(records);
                         tokio::task::yield_now().await;
                     }
                     caller_tx

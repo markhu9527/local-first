@@ -407,7 +407,7 @@ function recordAnnouncements(observer, port, goodbyes) {
 
 // CDP installs this before React. The Tauri event probe also sees stale native IDs even
 // when no JS callback for them exists in this document.
-function installProbe(gateResponses, snapshotError) {
+function installProbe(gateResponses, snapshotError, interceptReveal) {
   if (window !== window.top) return;
   const event = "discovery-changed";
   const transferEvents = ["transfers-changed", "transfer-progress"];
@@ -421,6 +421,7 @@ function installProbe(gateResponses, snapshotError) {
   const dragListeners = new Set();
   const cancels = [];
   const dismisses = [];
+  const reveals = [];
   let transferNativeListens = 0;
   let dragNative = 0;
   let holdNextSend = false;
@@ -530,6 +531,7 @@ function installProbe(gateResponses, snapshotError) {
       dragNative,
       cancels,
       dismisses,
+      reveals,
     }),
     release(index) {
       const release = gates.get(index);
@@ -618,6 +620,17 @@ function installProbe(gateResponses, snapshotError) {
         record.error = String(error);
       }
       return response;
+    }
+    if (command === "transfer_reveal") {
+      const args = JSON.parse(init.body);
+      reveals.push({ transferId: args.transferId });
+      if (interceptReveal) {
+        return new Response(JSON.stringify("文件已被移走或删除"), {
+          status: 200,
+          headers: { "Tauri-Response": "error", "Content-Type": "application/json" },
+        });
+      }
+      return nativeFetch(input, init);
     }
     if (command === "transfer_dismiss") {
       const args = JSON.parse(init.body);
@@ -5147,12 +5160,33 @@ async function main() {
     }
     console.log(`T07 desktop cancel passed (${run})`);
   } else if (mode === "--panel") {
-    const tools = { installProbe, reload, readProbe, readSnapshot, twoFrames, until };
-    await withDiscoveryFixture(peerExe, (fixture) => assertPanel(fixture, tools, "ui"), {
-      acceptance: variant,
-      pick: "cancel",
-      receive: true,
-    });
+    const tools = {
+      installProbe,
+      reload,
+      readProbe,
+      readSnapshot,
+      twoFrames,
+      until,
+      readTransferSnapshot,
+      peerFound,
+      transferPortOf,
+      startSend,
+      startReceive,
+      waitCancelEnd,
+      waitDownloads,
+    };
+    for (const [scenario, pick] of [
+      ["ui", "cancel"],
+      ["duplex", "cancel-transfer"],
+      ["resend", "files"],
+      ["receive", "cancel"],
+    ]) {
+      await withDiscoveryFixture(peerExe, (fixture) => assertPanel(fixture, tools, scenario), {
+        acceptance: variant,
+        pick,
+        receive: true,
+      });
+    }
     console.log(`T10 desktop panel passed (${variant})`);
   } else if (mode === "--progress") {
     await withDiscoveryFixture(peerExe, assertProgressUi, { acceptance: variant });

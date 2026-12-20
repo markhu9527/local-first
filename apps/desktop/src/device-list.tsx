@@ -13,9 +13,11 @@ import type { PeerProgress, PeerSummary } from "@/peer-progress";
 import {
   cancelActionsByPeer,
   cancelTransfers,
+  canReveal,
   pickAndSend,
   retryIdsByPeer,
   retryTransfers,
+  revealTransfer,
   transferStatus,
   type TransferRecord,
 } from "@/transfer";
@@ -168,6 +170,41 @@ type PeerButtonProps = {
   dropCount?: number;
   onClick: () => void;
 };
+
+function RevealAction({
+  progress,
+  deviceId,
+  onError,
+}: {
+  progress: PeerProgress;
+  deviceId: string;
+  onError: (message?: string) => void;
+}): React.JSX.Element | null {
+  const summary = usePeerSummary(progress, deviceId);
+  const pending = useRef(false);
+  if (summary?.kind !== "done" || !canReveal(summary.record)) return null;
+  const transferId = summary.record.transferId;
+  return (
+    <button
+      className="row-action"
+      type="button"
+      title="在文件夹中显示"
+      aria-label="在文件夹中显示"
+      onClick={() => {
+        if (pending.current) return;
+        pending.current = true;
+        onError(undefined);
+        revealTransfer(transferId)
+          .catch((error) => onError(String(error)))
+          .finally(() => {
+            pending.current = false;
+          });
+      }}
+    >
+      ▤
+    </button>
+  );
+}
 
 function usePeerSummary(progress: PeerProgress, deviceId: string) {
   const subscribe = useCallback(
@@ -511,6 +548,13 @@ export function DeviceList({
                       >
                         <CancelIcon />
                       </button>
+                    )}
+                    {!collapsed && (
+                      <RevealAction
+                        progress={progress}
+                        deviceId={peer.deviceId}
+                        onError={setSendError}
+                      />
                     )}
                     {!collapsed && ids?.length ? (
                       <button

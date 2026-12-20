@@ -118,9 +118,19 @@
   font-weight: 600;
 }
 .t-action {
+  display: flex;
+  flex-direction: column;
   grid-row: 1 / span 3;
   grid-column: 3;
   align-self: start;
+  gap: 2px;
+}
+.t-action button {
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
 .t-meta {
   display: flex;

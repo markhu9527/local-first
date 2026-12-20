@@ -2,9 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import type { PanelProgress } from "@/panel-progress";
 import { formatSize } from "@/receive-dialog";
 import {
+  canCancel,
+  canRetry,
   canReveal,
+  cancelTransfer,
   dismissTransfer,
   pendingReceives,
+  retryTransfer,
+  revealTransfer,
   splitTransfers,
   transferPercent,
   transferStatus,
@@ -109,6 +114,7 @@ function TransferRow({
   open,
   busy,
   onDismiss,
+  onAction,
 }: {
   id: string;
   fallback: TransferRecord;
@@ -116,6 +122,7 @@ function TransferRow({
   open: boolean;
   busy: boolean;
   onDismiss: (id: string) => void;
+  onAction: (action: "cancel" | "retry" | "reveal", id: string) => void;
 }) {
   const record = usePanelValue(panel, id, () => panel.get(id) ?? fallback);
   const [, setTick] = useState(0);
@@ -136,21 +143,56 @@ function TransferRow({
       <span className="t-title" title={title}>
         {title}
       </span>
-      {isTerminal(record) ? (
-        <button
-          className="t-action"
-          type="button"
-          data-act="dismiss"
-          title="移除记录"
-          aria-label="移除记录"
-          disabled={busy}
-          onClick={() => onDismiss(record.transferId)}
-        >
-          ×
-        </button>
-      ) : (
-        <span className="t-action" />
-      )}
+      <span className="t-action">
+        {canCancel(record) ? (
+          <button
+            type="button"
+            data-act="cancel"
+            title={record.direction === "receive" ? "取消接收" : "取消发送"}
+            aria-label={record.direction === "receive" ? "取消接收" : "取消发送"}
+            disabled={busy}
+            onClick={() => onAction("cancel", record.transferId)}
+          >
+            ×
+          </button>
+        ) : null}
+        {canRetry(record) ? (
+          <button
+            type="button"
+            data-act="retry"
+            title="重新发送"
+            aria-label="重新发送"
+            disabled={busy}
+            onClick={() => onAction("retry", record.transferId)}
+          >
+            ↻
+          </button>
+        ) : null}
+        {canReveal(record) ? (
+          <button
+            type="button"
+            data-act="reveal"
+            title="在文件夹中显示"
+            aria-label="在文件夹中显示"
+            disabled={busy}
+            onClick={() => onAction("reveal", record.transferId)}
+          >
+            ▤
+          </button>
+        ) : null}
+        {isTerminal(record) ? (
+          <button
+            type="button"
+            data-act="dismiss"
+            title="移除记录"
+            aria-label="移除记录"
+            disabled={busy}
+            onClick={() => onDismiss(record.transferId)}
+          >
+            –
+          </button>
+        ) : null}
+      </span>
       <span className="t-meta">
         <span className="t-peer" title={peer}>
           {peer}
@@ -200,12 +242,15 @@ export function TransferPanel({
   }, [pending]);
 
   useEffect(() => {
-    function onDrag(event: Event) {
-      const phase = (event as CustomEvent<{ phase?: string }>).detail?.phase;
-      if (phase === "enter") setOpen(false);
-    }
-    window.addEventListener("file-drag", onDrag);
-    return () => window.removeEventListener("file-drag", onDrag);
+    const workbench = document.querySelector(".workbench");
+    if (!workbench) return;
+    const sync = () => {
+      if (workbench.getAttribute("data-drag")) setOpen(false);
+    };
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(workbench, { attributes: true, attributeFilter: ["data-drag"] });
+    return () => observer.disconnect();
   }, []);
 
   useEffect(() => {
@@ -262,6 +307,24 @@ export function TransferPanel({
     }
   }
 
+  async function runAction(action: "cancel" | "retry" | "reveal", id: string) {
+    if (pendingIds.current.has(id) || pendingIds.current.has("*")) return;
+    pendingIds.current.add(id);
+    setBusy(true);
+    setError(undefined);
+    try {
+      if (action === "cancel") await cancelTransfer(id);
+      else if (action === "retry") await retryTransfer(id);
+      else await revealTransfer(id);
+    } catch (reason) {
+      const message = String(reason);
+      if (!(action === "cancel" && message === "该记录无法取消")) setError(message);
+    } finally {
+      pendingIds.current.delete(id);
+      setBusy(pendingIds.current.size > 0);
+    }
+  }
+
   return (
     <div className="transfers-anchor">
       <span
@@ -284,7 +347,6 @@ export function TransferPanel({
         <section
           className="transfer-panel"
           id="transfer-panel"
-          role="region"
           aria-label="传输"
           data-tauri-drag-region="false"
         >
@@ -304,6 +366,7 @@ export function TransferPanel({
                     open={open}
                     busy={busy}
                     onDismiss={dismissOne}
+                    onAction={runAction}
                   />
                 ))}
               </div>
@@ -320,6 +383,7 @@ export function TransferPanel({
                     open={open}
                     busy={busy}
                     onDismiss={dismissOne}
+                    onAction={runAction}
                   />
                 ))}
               </div>
@@ -348,4 +412,9 @@ export function TransferPanel({
   );
 }
 
-export { canReveal };
+export { canReveal, runAction };
+async function runAction(action: "cancel" | "retry" | "reveal", id: string): Promise<void> {
+  if (action === "cancel") await cancelTransfer(id);
+  else if (action === "retry") await retryTransfer(id);
+  else await revealTransfer(id);
+}

@@ -27,7 +27,7 @@ sequenceDiagram
     end
 ```
 
-Core 分块读写，落地端写入受阻时最多前读一帧。零字节条目省略数据块，关闭落地端后照常回执。
+Core 分块读写，落地端写入受阻时最多前读一帧，以限制缓冲大小。缓冲占满时，后续的取消帧要等落地端能继续写入才会被读到。零字节条目省略数据块，关闭落地端后照常回执。
 
 ## 接入 Rust Core
 
@@ -54,7 +54,7 @@ Windows 11 x64 本机通过了认证、部分接收、回执、超时、并发�
 
 Windows Release 回环对 64 MiB、256 MiB、1 GiB 各测 3 次，九次均通过逐字节校验。1 GiB 的吞吐中位数约 779 MiB/s。峰值工作集按收发两端所在的进程统计，三档中位数均约 8.4 MiB。[回环压测](../../crates/core/src/transfer/load_tests/windows.rs)
 
-实机待验证项包括千兆局域网双机吞吐、Windows 防火墙放行提示、麒麟 V10 aarch64 上的 `aws-lc-rs` 构建与 AES 硬件加速，以及 macOS 本地网络权限。
+实机待验证项包括千兆局域网双机吞吐、Windows 防火墙对 TCP 监听的放行提示、麒麟 V10 aarch64 上的 `aws-lc-rs` 构建与 AES 硬件加速，以及 macOS 本地网络权限对 TCP 连接的影响。
 
 在仓库根目录运行 Core 常规测试或 Windows Release 回环压测。
 

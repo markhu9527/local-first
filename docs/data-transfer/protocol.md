@@ -1,6 +1,6 @@
 # 局域网传输协议
 
-每笔传输独占一条 IPv4 TCP 连接，使用 TLS 1.3 和 ALPN `local-first/1`。多笔传输可并发收发。[收发时序](README.md#收发流程)
+每笔传输独占一条 IPv4 TCP 连接，使用 TLS 1.3 和 ALPN `local-first/1`。确认、数据、回执和取消共用这条连接，各笔传输可独立收发和结束。[收发时序](README.md#收发流程)
 
 ## 连接与认证
 
@@ -36,7 +36,7 @@ flowchart TB
 | `type` | 方向 | 必填字段与含义 |
 | --- | --- | --- |
 | `offer` | 发送方 → 接收方 | 首帧。`transferId` 为 UUID v4，`senderName` 和 `senderPlatform` 仅供展示。`items` 各项含 `index`（`u32`）、`size`（`u64`，字节数）和 `kind`（`text` 或 `file`）。文件条目另含 `name`。 |
-| `accept` | 接收方 → 发送方 | `items` 各项含获准条目的原 `index` 和 `offset`（`u64`，固定为 `0`）。 |
+| `accept` | 接收方 → 发送方 | `items` 各项含获准条目的原 `index` 和 `offset`（`u64`，为续传预留，当前固定为 `0`）。 |
 | `reject` | 接收方 → 发送方 | 结束会话，`reason` 为 `declined`、`timeout`、`busy` 或 `invalid`。 |
 | `itemReceived` | 接收方 → 发送方 | `index` 为已完成条目的原序号。 |
 | `cancel` | 双向 | `reason` 为 `user`、`shutdown`、`protocol` 或 `storage`。 |

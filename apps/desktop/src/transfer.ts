@@ -54,6 +54,7 @@ export type TransferRecord = {
   startedAt: number;
   endedAt?: number;
   pending?: PendingOffer;
+  hadLaterSend?: boolean;
 };
 
 export type PendingReceive = TransferRecord & { pending: PendingOffer };
@@ -198,6 +199,16 @@ export function cancelActionsByPeer(records: readonly TransferRecord[]): Map<str
 
 export function cancelTransfer(transferId: string): Promise<void> {
   return invoke("transfer_cancel", { transferId });
+}
+
+export function revealTransfer(transferId: string): Promise<void> {
+  return invoke("transfer_reveal", { transferId });
+}
+
+export function dismissTransfer(transferId?: string): Promise<void> {
+  return transferId === undefined
+    ? invoke("transfer_dismiss", {})
+    : invoke("transfer_dismiss", { transferId });
 }
 
 export async function cancelTransfers(ids: readonly string[]): Promise<string[]> {

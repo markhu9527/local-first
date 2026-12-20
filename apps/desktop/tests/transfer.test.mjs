@@ -7,7 +7,9 @@ import {
   cancelTransfer,
   cancelTransfers,
   canRetry,
+  dismissTransfer,
   latestByPeer,
+  revealTransfer,
   mergeTransfer,
   pendingReceives,
   pickAndSend,
@@ -783,5 +785,34 @@ test("onlyOnePeerNotified", (t) => {
     stopB();
     store.dispose();
     t.mock.timers.reset();
+  }
+});
+
+test("panelCommands", async () => {
+  const originalWindow = globalThis.window;
+  const calls = [];
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke(command, args) {
+        calls.push([command, args]);
+        return Promise.resolve();
+      },
+    },
+  };
+  try {
+    const { error } = peerRecords();
+    assert.equal(summarizePeer([{ ...error, hadLaterSend: true }], 70000), undefined);
+    assert.equal(summarizePeer([error], 70000).kind, "error");
+    assert.equal(canRetry({ ...error, hadLaterSend: true }), true);
+    await revealTransfer(id);
+    await dismissTransfer(id);
+    await dismissTransfer();
+    assert.deepEqual(calls, [
+      ["transfer_reveal", { transferId: id }],
+      ["transfer_dismiss", { transferId: id }],
+      ["transfer_dismiss", {}],
+    ]);
+  } finally {
+    globalThis.window = originalWindow;
   }
 });

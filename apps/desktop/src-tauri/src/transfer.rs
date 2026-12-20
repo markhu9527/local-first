@@ -25,7 +25,7 @@ mod records;
 mod send;
 
 use download::Cleanups;
-use queue::{Job, cancel_one, drive};
+use queue::{Job, cancel_one, dismiss_records, drive};
 use receive::Inbox;
 use records::TransferSnapshot;
 use send::{enqueue, prepare};
@@ -271,6 +271,14 @@ fn reveal_saved(path: &Path, show: impl FnOnce(&Path) -> Result<(), ()>) -> Resu
         Err(error) if error.kind() == io::ErrorKind::NotFound => Err(REVEAL_MOVED.to_string()),
         Err(_) => Err(REVEAL_FAILED.to_string()),
     }
+}
+
+#[tauri::command]
+pub(crate) async fn transfer_dismiss(
+    state: State<'_, TransferRuntime>,
+    transfer_id: Option<Uuid>,
+) -> Result<(), String> {
+    dismiss_records(&state.jobs, transfer_id).await
 }
 
 #[tauri::command]

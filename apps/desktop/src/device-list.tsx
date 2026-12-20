@@ -8,7 +8,14 @@ import {
   retryDiscovery,
   subscribeDiscovery,
 } from "@/discovery";
-import { latestByPeer, pickAndSend, transferStatus, type TransferRecord } from "@/transfer";
+import {
+  cancelActionsByPeer,
+  cancelTransfers,
+  latestByPeer,
+  pickAndSend,
+  transferStatus,
+  type TransferRecord,
+} from "@/transfer";
 
 const statusLabels = {
   starting: "正在启动发现服务",
@@ -218,14 +225,35 @@ function SendIcon() {
   );
 }
 
+function CancelIcon() {
+  return (
+    <svg
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M6 6l12 12M18 6 6 18" />
+    </svg>
+  );
+}
+
 export function DeviceList({ records }: { records: readonly TransferRecord[] }) {
   const { view, togglePeer, showPage, handleRetry, retrying, retryError } = useDeviceView();
   const latest = latestByPeer(records);
+  const cancelActions = cancelActionsByPeer(records);
   const { snapshot, selectedId, page, readError } = view;
   const [collapsed, setCollapsed] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string>();
   const sendPending = useRef(false);
+  const [cancelling, setCancelling] = useState<ReadonlySet<string>>(new Set());
+  const cancelPending = useRef(new Set<string>());
   const toggleLabel = collapsed ? "展开设备列表" : "收起设备列表";
   const status = snapshot?.status;
   const failed = !!readError || status?.kind === "failed";
@@ -254,6 +282,20 @@ export function DeviceList({ records }: { records: readonly TransferRecord[] }) 
     }
   }
 
+  async function handleCancel(deviceId: string, ids: readonly string[]): Promise<void> {
+    if (cancelPending.current.has(deviceId)) return;
+    cancelPending.current.add(deviceId);
+    setCancelling(new Set(cancelPending.current));
+    try {
+      const errors = await cancelTransfers(ids);
+      const other = errors.find((error) => error !== "该记录无法取消");
+      if (other) setSendError(other);
+    } finally {
+      cancelPending.current.delete(deviceId);
+      setCancelling(new Set(cancelPending.current));
+    }
+  }
+
   return (
     <div className="workbench" data-collapsed={collapsed}>
       <aside className="sidebar" aria-label="设备侧栏">
@@ -277,19 +319,35 @@ export function DeviceList({ records }: { records: readonly TransferRecord[] }) 
           {empty && <p className="sidebar-empty">暂无在线设备</p>}
           {peers.length > 0 && (
             <ul className="device-list" aria-label="在线设备">
-              {peers.map((peer, index) => (
-                <li
-                  key={peer.deviceId}
-                  ref={!collapsed && peer.deviceId === selectedId ? revealRow : undefined}
-                >
-                  <PeerButton
-                    peer={peer}
-                    selected={peer.deviceId === selectedId}
-                    transfer={latest.get(peer.deviceId)}
-                    onClick={() => togglePeer(peer.deviceId, Math.floor(index / pinsPerPage))}
-                  />
-                </li>
-              ))}
+              {peers.map((peer, index) => {
+                const action = cancelActions.get(peer.deviceId);
+                return (
+                  <li
+                    key={peer.deviceId}
+                    ref={!collapsed && peer.deviceId === selectedId ? revealRow : undefined}
+                  >
+                    <PeerButton
+                      peer={peer}
+                      selected={peer.deviceId === selectedId}
+                      transfer={latest.get(peer.deviceId)}
+                      onClick={() => togglePeer(peer.deviceId, Math.floor(index / pinsPerPage))}
+                    />
+                    {action && (
+                      <button
+                        className="row-action"
+                        type="button"
+                        data-act="cancel"
+                        title={action.label}
+                        aria-label={action.label}
+                        disabled={cancelling.has(peer.deviceId)}
+                        onClick={() => handleCancel(peer.deviceId, action.ids)}
+                      >
+                        <CancelIcon />
+                      </button>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           )}
         </div>

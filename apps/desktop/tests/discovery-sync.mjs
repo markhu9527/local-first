@@ -123,14 +123,19 @@ async function stopProcess(proc, label, stop) {
 
 async function attach(app, debugPort, { timeout, inspect, origin = devUrl } = {}) {
   await until(
-    async () => (await tcpListeners(debugPort)).some(({ address }) => address === `${loopback}:${debugPort}`),
+    async () =>
+      (await tcpListeners(debugPort)).some(({ address }) => address === `${loopback}:${debugPort}`),
     "WebView2 debug port",
     timeout,
   );
   await ownedProcesses(app);
   const owned = await ownedProcesses(app);
   const desktops = owned.filter((entry) => isDesktopProcess(app, entry));
-  assert.equal(desktops.length, 1, `native A in launcher ${app.child.pid} tree: ${app.desktopPath}`);
+  assert.equal(
+    desktops.length,
+    1,
+    `native A in launcher ${app.child.pid} tree: ${app.desktopPath}`,
+  );
   [app.desktop] = desktops;
   const listener = await assertDesktopAndLoopback(app.desktop.pid, debugPort);
   await assertCdpListener(app, listener);
@@ -397,8 +402,10 @@ function installProbe(gateResponses, snapshotError) {
   const transferListeners = new Map();
   const transferReads = [];
   const sends = [];
+  const cancels = [];
   let transferNativeListens = 0;
   let holdNextSend = false;
+  let holdNextCancel = false;
   const requests = [];
   const dispatchIds = [];
   const windowDispatches = [];
@@ -489,6 +496,7 @@ function installProbe(gateResponses, snapshotError) {
         nativeListens: transferNativeListens,
       },
       sends,
+      cancels,
     }),
     release(index) {
       const release = gates.get(index);
@@ -502,6 +510,15 @@ function installProbe(gateResponses, snapshotError) {
     releaseSend() {
       const release = gates.get("send:0");
       if (!release) throw new Error("no send response held");
+      return release();
+    },
+    holdNextCancel() {
+      if (holdNextCancel) throw new Error("already holding the next cancel");
+      holdNextCancel = true;
+    },
+    releaseCancel() {
+      const release = gates.get("cancel:0");
+      if (!release) throw new Error("no cancel response held");
       return release();
     },
     holdNextRetry() {
@@ -533,6 +550,22 @@ function installProbe(gateResponses, snapshotError) {
     if (url.hostname !== "ipc.localhost" && url.protocol !== "ipc:")
       return nativeFetch(input, init);
     const command = decodeURIComponent(url.pathname.slice(1));
+    if (command === "transfer_cancel") {
+      const args = JSON.parse(init.body);
+      cancels.push({ transferId: args.transferId });
+      const holdCancel = holdNextCancel;
+      if (holdCancel) holdNextCancel = false;
+      if (holdCancel) {
+        await new Promise((resolve) => {
+          const release = () => {
+            gates.delete(`cancel:${cancels.length - 1}`);
+            resolve();
+          };
+          gates.set(`cancel:${cancels.length - 1}`, release);
+        });
+      }
+      return nativeFetch(input, init);
+    }
     if (command === "transfer_pick_and_send") {
       const args = JSON.parse(init.body);
       const record = { args, result: undefined, error: undefined };
@@ -672,7 +705,7 @@ function inspectUi() {
     retryDisabled: retry?.disabled ?? false,
     count: count ? Number(count.textContent) : null,
     countVisible: visible(count),
-    rows: devices('ul[aria-label="在线设备"] > li > button'),
+    rows: devices('ul[aria-label="在线设备"] > li > button.device-row'),
     pins: devices(".peers button"),
   };
 }
@@ -3064,7 +3097,7 @@ async function assertLifecycleChange(cdp, before, page, peers, label) {
 
 function watchEmptyDeviceDom() {
   const peers = () =>
-    document.querySelector('ul[aria-label="在线设备"] > li > button, .peers button');
+    document.querySelector('ul[aria-label="在线设备"] > li > button.device-row, .peers button');
   if (!peers()) throw new Error("expected a visible peer before watching its removal");
   window.__t13EmptyDeviceDomAt = null;
   const observer = new MutationObserver(() => {
@@ -4056,7 +4089,9 @@ async function startSend(fixture, hold) {
   const id = await peer.waitFor("CANCEL_PENDING", 22_000);
   assert.match(id, uuid);
   await until(async () => {
-    const record = (await readTransferSnapshot(cdp)).records.find((entry) => entry.transferId === id);
+    const record = (await readTransferSnapshot(cdp)).records.find(
+      (entry) => entry.transferId === id,
+    );
     return record?.direction === "send" && record.state.kind === "waiting" ? record : undefined;
   }, "A send waiting");
   if (hold) {
@@ -4086,7 +4121,9 @@ async function startReceive(fixture, accept) {
   const id = await peer.waitFor("CANCEL_SENT", 22_000);
   assert.match(id, uuid);
   await until(async () => {
-    const record = (await readTransferSnapshot(cdp)).records.find((entry) => entry.transferId === id);
+    const record = (await readTransferSnapshot(cdp)).records.find(
+      (entry) => entry.transferId === id,
+    );
     const dialog = await readReceiveDialog(cdp);
     return record?.pending && dialog.dialogCount === 1 ? record : undefined;
   }, "A pending receive");
@@ -4136,7 +4173,9 @@ async function assertPeerCancel(fixture, id, side, reason, checkRow = true) {
   const end = await waitCancelEnd(peer);
   assert.deepEqual(end, { id, by: side, reason });
   const record = await until(async () => {
-    const current = (await readTransferSnapshot(cdp)).records.find((entry) => entry.transferId === id);
+    const current = (await readTransferSnapshot(cdp)).records.find(
+      (entry) => entry.transferId === id,
+    );
     return current?.state.kind === "cancelled" ? current : undefined;
   }, "A cancelled record");
   assert.deepEqual(record.state, { kind: "cancelled", by: "peer", reason });
@@ -4156,6 +4195,10 @@ async function assertCancel(fixture, scenario) {
   await cdp.command("Page.enable");
   if (scenario === "withdraw") {
     const head = await startReceive(fixture, false);
+    assert.equal(
+      await cdp.evaluate(`document.querySelectorAll("button.row-action[data-act=cancel]").length`),
+      0,
+    );
     const next = await startReceive(fixture, false);
     const pending = (await readTransferSnapshot(cdp)).records.filter((record) => record.pending);
     assert.deepEqual(
@@ -4267,7 +4310,154 @@ async function assertCancel(fixture, scenario) {
     await assertDownloads(downloads, true);
     return;
   }
+  if (["send-wait", "send-live", "receive-live", "both"].includes(scenario)) {
+    await assertSidebarCancel(fixture, scenario);
+    return;
+  }
   throw new Error(`unknown cancel scenario ${scenario}`);
+}
+
+async function readCancelButton(cdp) {
+  return cdp.evaluate(`(() => {
+    const button = document.querySelector("button.row-action[data-act=cancel]");
+    if (!button) return null;
+    return {
+      title: button.title,
+      ariaLabel: button.getAttribute("aria-label"),
+      disabled: button.disabled,
+    };
+  })()`);
+}
+
+async function assertCancelLayout(cdp) {
+  const viewports = [
+    [800, 540],
+    [320, 400],
+  ];
+  const originalTheme = await cdp.evaluate(`document.querySelector(".app")?.dataset.theme`);
+  try {
+    for (const [width, height] of viewports) {
+      await cdp.command("Emulation.setDeviceMetricsOverride", {
+        width,
+        height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await twoFrames(cdp);
+      for (const theme of ["light", "dark"]) {
+        const current = await cdp.evaluate(`document.querySelector(".app")?.dataset.theme`);
+        if (current !== theme) {
+          await cdp.evaluate(`document.querySelector(".theme-button")?.click()`);
+          await twoFrames(cdp);
+        }
+        assert.equal((await readUi(cdp)).rows.length, 1);
+        const layout = await cdp.evaluate(`(() => {
+          const button = document.querySelector("button.row-action[data-act=cancel]");
+          const name = document.querySelector(".device-row .device-name");
+          const list = document.querySelector(".sidebar-devices");
+          if (!button || !name || !list) return { visible: false, overlap: true, overflow: true };
+          const visible = !!button.getClientRects().length && getComputedStyle(button).visibility === "visible";
+          const buttonBox = button.getBoundingClientRect();
+          const nameBox = name.getBoundingClientRect();
+          const overlap = !(
+            buttonBox.bottom <= nameBox.top ||
+            buttonBox.top >= nameBox.bottom ||
+            buttonBox.right <= nameBox.left ||
+            buttonBox.left >= nameBox.right
+          );
+          const overflow = list.scrollWidth > list.clientWidth + 1;
+          return { visible, overlap, overflow };
+        })()`);
+        assert.ok(layout.visible && !layout.overlap && !layout.overflow);
+      }
+    }
+  } finally {
+    await cdp.command("Emulation.clearDeviceMetricsOverride");
+    const current = await cdp.evaluate(`document.querySelector(".app")?.dataset.theme`);
+    if (current !== originalTheme) {
+      await cdp.evaluate(`document.querySelector(".theme-button")?.click()`);
+      await twoFrames(cdp);
+    }
+  }
+}
+
+async function assertSidebarCancel(fixture, scenario) {
+  const { peer, cdp, downloads } = fixture;
+  await cdp.command("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(${installProbe.toString()})(false)`,
+  });
+  let timeOrigin = await cdp.evaluate("performance.timeOrigin");
+  timeOrigin = await reload(cdp, timeOrigin);
+  const ids = [];
+  const expectedRoles = [];
+  let label = "取消发送";
+  let published = false;
+  if (scenario === "send-wait") {
+    ids.push(await startSend(fixture, false));
+    expectedRoles.push([ids[0], "sender"]);
+  } else if (scenario === "send-live") {
+    ids.push(await startSend(fixture, true));
+    expectedRoles.push([ids[0], "sender"]);
+  } else if (scenario === "receive-live") {
+    ids.push(await startReceive(fixture, true));
+    expectedRoles.push([ids[0], "receiver"]);
+    label = "取消接收";
+    published = true;
+  } else {
+    ids.push(await startSend(fixture, true));
+    ids.push(await startReceive(fixture, true));
+    expectedRoles.push([ids[0], "sender"], [ids[1], "receiver"]);
+    label = "取消收发";
+    published = true;
+  }
+  await assertSelection(cdp, 0);
+  const button = await until(() => readCancelButton(cdp), "cancel button");
+  assert.deepEqual([button.title, button.ariaLabel, button.disabled], [label, label, false]);
+  if (scenario === "send-wait") await assertCancelLayout(cdp);
+  if (scenario === "send-wait") {
+    await cdp.evaluate("window.__discoverySyncProbe.holdNextCancel()");
+    await cdp.evaluate(`document.querySelector("button.row-action[data-act=cancel]")?.click()`);
+    await cdp.evaluate(`document.querySelector("button.row-action[data-act=cancel]")?.click()`);
+    await until(async () => {
+      const current = await readCancelButton(cdp);
+      const probe = await readProbe(cdp);
+      return current?.disabled && probe.cancels.length === 1 ? true : undefined;
+    }, "held cancel click");
+    await cdp.evaluate("window.__discoverySyncProbe.releaseCancel()");
+  } else {
+    await cdp.evaluate(`document.querySelector("button.row-action[data-act=cancel]")?.click()`);
+  }
+  await until(
+    async () => ((await readRowText(cdp)) === "已取消" ? true : undefined),
+    "local cancel row",
+  );
+  assert.deepEqual(
+    (await readProbe(cdp)).cancels.map((entry) => entry.transferId).sort(),
+    [...ids].sort(),
+  );
+  const cancelButtonCount = await cdp.evaluate(
+    `document.querySelectorAll("button.row-action[data-act=cancel]").length`,
+  );
+  assert.deepEqual([await readRowText(cdp), cancelButtonCount], ["已取消", 0]);
+  await assertSelection(cdp, 0);
+  const ends = new Map();
+  for (let i = 0; i < ids.length; i += 1) {
+    const end = await waitCancelEnd(peer);
+    assert.equal(ends.has(end.id), false);
+    ends.set(end.id, end);
+  }
+  const records = (await readTransferSnapshot(cdp)).records;
+  for (const [id, by] of expectedRoles) {
+    assert.deepEqual(ends.get(id), { id, by, reason: "user" });
+    assert.deepEqual(records.find((record) => record.transferId === id).state, {
+      kind: "cancelled",
+      by: "local",
+      reason: "user",
+    });
+    await rejectCancel(cdp, id);
+  }
+  if (published) await waitDownloads(downloads, true);
+  else await waitDownloads(downloads, false);
 }
 
 async function main() {
@@ -4281,7 +4471,9 @@ async function main() {
         : mode === "--cancel"
           ? variant === undefined || ["debug-exe", "release"].includes(variant)
           : variant === undefined &&
-            [undefined, "--retry", "--recovery", "--transfer", "--send", "--receive"].includes(mode)),
+            [undefined, "--retry", "--recovery", "--transfer", "--send", "--receive"].includes(
+              mode,
+            )),
     "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--cancel [debug-exe|release]|--retry|--recovery|--acceptance <dev|release|debug-exe>]",
   );
   await access(peerExe);
@@ -4323,7 +4515,17 @@ async function main() {
     console.log("T02 desktop send passed");
   } else if (mode === "--cancel") {
     const run = variant ?? "debug-exe";
-    for (const scenario of ["withdraw", "peer-send", "peer-receive", "peer-exit", "desktop-exit"]) {
+    for (const scenario of [
+      "withdraw",
+      "peer-send",
+      "peer-receive",
+      "peer-exit",
+      "desktop-exit",
+      "send-wait",
+      "send-live",
+      "receive-live",
+      "both",
+    ]) {
       await withDiscoveryFixture(peerExe, (fixture) => assertCancel(fixture, scenario), {
         acceptance: run,
         pick: "cancel-transfer",

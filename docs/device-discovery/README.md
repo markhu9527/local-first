@@ -52,7 +52,7 @@ flowchart TB
 
 ## 发现与离线判定
 
-**同一份公告兼作心跳。** 每个实例加入组播组后立即发送首份公告，成功后进入运行状态，此后每 3 秒发送一次。接收方无需应答，后启动的设备可以从下一轮公告发现先启动的设备。
+**同一份公告兼作心跳。** 组播让一份公告可被多台设备收到，省去逐台查询和应答。每个实例加入组播组后立即发送首份公告，成功后进入运行状态，此后每 3 秒发送一次。后启动的设备可以从下一轮公告发现先启动的设备。
 
 ```mermaid
 sequenceDiagram
@@ -151,11 +151,13 @@ Core 通过了 512 字节边界、非法报文不续期、同身份过滤、实�
 
 WebView2 验证了同身份的两个进程互相过滤且都能发现第三台设备、同名选择、跨页高亮、六种图标和未知平台回退。页面刷新、故障重试和模拟换网恢复均通过，稳定心跳期间没有额外的快照请求或变更事件。
 
-**尚未实机验证**的场景包括真实局域网双机互通、物理多网卡与换网、断网重连、休眠唤醒，以及 Windows 与 macOS、麒麟 V10 的互通。
+在仓库根目录执行 `cargo test --locked -p local-first-core --lib discovery::` 可复验 Core。Windows 桌面验收脚本以 `cargo test --locked -p local-first-core --lib --no-run` 输出的测试程序路径为首个参数，用 `--acceptance` 选择 `dev`、`debug-exe` 或 `release`。`--retry` 和 `--recovery` 可分别复验故障重试与模拟网络恢复。
+
+**尚未实机验证**的场景包括断开外网后的真实局域网双机发现与离线移除、物理多网卡去重与换网、断网重连、休眠唤醒，以及 Windows 与 macOS、麒麟 V10 的互通。macOS 还需验证拒绝本地网络权限后重新授权能否恢复发现。
 
 ## 实现入口
 
 - **Rust Core**　[设备身份](../../crates/core/src/identity.rs) · [服务调度](../../crates/core/src/discovery/mod.rs) · [组播收发](../../crates/core/src/discovery/transport.rs) · [报文编解码](../../crates/core/src/discovery/protocol.rs) · [设备表](../../crates/core/src/discovery/peers.rs)
 - **Tauri**　[生命周期与命令](../../apps/desktop/src-tauri/src/discovery.rs) · [Windows 网络监视](../../apps/desktop/src-tauri/src/discovery/network_monitor.rs)
-- **React**　[快照订阅](../../apps/desktop/src/discovery.ts) · [扫描图与侧栏](../../apps/desktop/src/device-list.tsx)
+- **React**　[快照订阅](../../apps/desktop/src/discovery.ts) · [扫描图与侧栏](../../apps/desktop/src/device-list.tsx) · [主题样式](../../apps/desktop/src/index.css)
 - **测试**　[Core 回环测试](../../crates/core/src/discovery/loopback_tests.rs) · [Windows 桌面端验收](../../apps/desktop/tests/discovery-sync.mjs)

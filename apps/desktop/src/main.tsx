@@ -3,6 +3,7 @@ import { StrictMode, useState } from "react";
 import { createRoot } from "react-dom/client";
 import logo from "@/assets/logo.svg";
 import { DeviceList } from "@/device-list";
+import { createPeerProgress } from "@/peer-progress";
 import { ReceiveDialog } from "@/receive-dialog";
 import { useTransfers } from "@/transfer";
 import { WindowControls } from "@/window-controls";
@@ -10,8 +11,9 @@ import "./index.css";
 
 function App() {
   const [dark, setDark] = useState(false);
+  const [progress] = useState(createPeerProgress);
   const nextTheme = dark ? "浅色" : "深色";
-  const transfers = useTransfers();
+  const transfers = useTransfers(progress);
 
   return (
     <main className="app" data-theme={dark ? "dark" : "light"}>
@@ -31,7 +33,7 @@ function App() {
         </button>
         {isTauri() && <WindowControls />}
       </header>
-      <DeviceList records={transfers?.records ?? []} />
+      <DeviceList records={transfers?.records ?? []} progress={progress} />
       <ReceiveDialog records={transfers?.records ?? []} />
     </main>
   );

@@ -1,5 +1,5 @@
 import { isTauri } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   type DeviceInfo,
   type DiscoverySnapshot,
@@ -8,7 +8,8 @@ import {
   retryDiscovery,
   subscribeDiscovery,
 } from "@/discovery";
-import { latestByPeer, pickAndSend, transferStatus, type TransferRecord } from "@/transfer";
+import type { PeerProgress, PeerSummary } from "@/peer-progress";
+import { pickAndSend, transferStatus, type TransferRecord } from "@/transfer";
 
 const statusLabels = {
   starting: "正在启动发现服务",
@@ -89,10 +90,62 @@ function DeviceIcon({ platform }: { platform: Platform }): React.JSX.Element {
   );
 }
 
-export function PinMarker({ platform }: { platform: Platform }): React.JSX.Element {
+const ringPath =
+  "M32,3 H41 A20,20 0 0 1 61,23 V41 A20,20 0 0 1 41,61 H23 A20,20 0 0 1 3,41 V23 A20,20 0 0 1 23,3 Z";
+
+function summaryText(summary: PeerSummary) {
+  if (summary.kind === "moving") return `${summary.arrow} ${summary.percent}%`;
+  return transferStatus(summary.record);
+}
+
+function summaryTone(summary: PeerSummary) {
+  if (summary.kind === "error") return "danger";
+  if (summary.kind === "local" || summary.kind === "waiting") return "muted";
+  return undefined;
+}
+
+export function PinMarker({
+  platform,
+  summary,
+}: {
+  platform: Platform;
+  summary?: PeerSummary;
+}): React.JSX.Element {
+  const moving = summary?.kind === "moving" ? summary : undefined;
+  const waiting = summary?.kind === "waiting";
+  const done = summary?.kind === "done";
   return (
     <span className="pin-marker">
+      {summary && summary.kind !== "local" && summary.kind !== "error" && (
+        <svg className="pin-ring" viewBox="0 0 64 64" aria-hidden="true">
+          {waiting ? (
+            <path className="waiting" d={ringPath} pathLength="100" />
+          ) : (
+            <>
+              <path className="track" d={ringPath} pathLength="100" />
+              {(done || (moving && moving.percent > 0)) && (
+                <path
+                  className="value"
+                  d={ringPath}
+                  pathLength="100"
+                  strokeDasharray={`${done ? 100 : moving?.percent} 100`}
+                />
+              )}
+            </>
+          )}
+        </svg>
+      )}
       <DeviceIcon platform={platform} />
+      {done && (
+        <span className="pin-badge done" aria-hidden="true">
+          ✓
+        </span>
+      )}
+      {summary?.kind === "error" && (
+        <span className="pin-badge failed" aria-hidden="true">
+          !
+        </span>
+      )}
     </span>
   );
 }
@@ -101,32 +154,69 @@ type PeerButtonProps = {
   peer: DeviceInfo;
   selected: boolean;
   pin?: boolean;
-  transfer?: TransferRecord;
+  progress: PeerProgress;
   onClick: () => void;
 };
 
-function PeerButton({ peer, selected, pin, transfer, onClick }: PeerButtonProps) {
-  const status = transfer ? transferStatus(transfer) : undefined;
+function usePeerSummary(progress: PeerProgress, deviceId: string) {
+  const subscribe = useCallback(
+    (notify: () => void) => progress.subscribe(deviceId, notify),
+    [progress, deviceId],
+  );
+  return useSyncExternalStore(
+    subscribe,
+    () => progress.get(deviceId),
+    () => progress.get(deviceId),
+  );
+}
+
+function PeerButton({ peer, selected, pin, progress, onClick }: PeerButtonProps) {
+  const summary = usePeerSummary(progress, peer.deviceId);
+  const status = summary ? summaryText(summary) : undefined;
+  const tone = summary ? summaryTone(summary) : undefined;
   return (
     <button
       type="button"
       className={pin ? "pin" : "device-row"}
+      data-device-id={peer.deviceId}
       aria-pressed={selected}
       aria-description={`${platforms[peer.platform].label}，在线`}
       title={peer.displayName}
       onClick={onClick}
     >
-      {pin ? <PinMarker platform={peer.platform} /> : <DeviceIcon platform={peer.platform} />}
       {pin ? (
-        <span className="device-name">{peer.displayName}</span>
+        <PinMarker platform={peer.platform} summary={summary} />
+      ) : (
+        <DeviceIcon platform={peer.platform} />
+      )}
+      {pin ? (
+        <>
+          <span className="device-name">{peer.displayName}</span>
+          {status && (
+            <span className="pin-status" data-tone={tone} title={status}>
+              {status}
+            </span>
+          )}
+        </>
       ) : (
         <span className="row-text">
           <span className="device-name">{peer.displayName}</span>
           {status && (
-            <span className="row-status" data-kind={transfer?.state.kind}>
+            <span
+              className="row-status"
+              data-kind={
+                summary && summary.kind !== "moving" ? summary.record.state.kind : "sending"
+              }
+              data-tone={tone}
+            >
               {status}
             </span>
           )}
+        </span>
+      )}
+      {!pin && summary && (summary.kind === "moving" || summary.kind === "waiting") && (
+        <span className="row-bar" data-indeterminate={summary.kind === "waiting" ? "" : undefined}>
+          <span style={summary.kind === "moving" ? { width: `${summary.percent}%` } : undefined} />
         </span>
       )}
     </button>
@@ -218,10 +308,16 @@ function SendIcon() {
   );
 }
 
-export function DeviceList({ records }: { records: readonly TransferRecord[] }) {
+export function DeviceList({
+  records,
+  progress,
+}: {
+  records: readonly TransferRecord[];
+  progress: PeerProgress;
+}) {
   const { view, togglePeer, showPage, handleRetry, retrying, retryError } = useDeviceView();
-  const latest = latestByPeer(records);
   const { snapshot, selectedId, page, readError } = view;
+  void records;
   const [collapsed, setCollapsed] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string>();
@@ -285,7 +381,7 @@ export function DeviceList({ records }: { records: readonly TransferRecord[] }) 
                   <PeerButton
                     peer={peer}
                     selected={peer.deviceId === selectedId}
-                    transfer={latest.get(peer.deviceId)}
+                    progress={progress}
                     onClick={() => togglePeer(peer.deviceId, Math.floor(index / pinsPerPage))}
                   />
                 </li>
@@ -344,6 +440,7 @@ export function DeviceList({ records }: { records: readonly TransferRecord[] }) 
                   pin
                   peer={peer}
                   selected={peer.deviceId === selectedId}
+                  progress={progress}
                   onClick={() => togglePeer(peer.deviceId, page)}
                 />
               ))}

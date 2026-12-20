@@ -1,6 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
 import type { DeviceInfo } from "@/discovery";
+import type { PeerProgress } from "@/peer-progress";
 
 export type TransferDirection = "send" | "receive";
 
@@ -298,11 +299,22 @@ export function subscribeTransfers(
   };
 }
 
-export function useTransfers(): TransferSnapshot | undefined {
+export function useTransfers(progress: PeerProgress): TransferSnapshot | undefined {
   const [snapshot, setSnapshot] = useState<TransferSnapshot>();
   useEffect(() => {
     if (!isTauri()) return;
-    return subscribeTransfers(setSnapshot, console.error);
-  }, []);
+    const stop = subscribeTransfers(
+      (next) => {
+        progress.replace(next.records);
+        setSnapshot(next);
+      },
+      console.error,
+      (record) => progress.update(record),
+    );
+    return () => {
+      stop();
+      progress.dispose();
+    };
+  }, [progress]);
   return snapshot;
 }

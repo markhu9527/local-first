@@ -144,10 +144,18 @@ function sameSummary(left: PeerSummary | undefined, right: PeerSummary | undefin
     return left.arrow === right.arrow && left.percent === right.percent;
   }
   if ((left.kind === "waiting" || left.kind === "error") && "record" in right) {
-    return left.record.transferId === right.record.transferId;
+    return (
+      left.record.transferId === right.record.transferId &&
+      left.record.direction === right.record.direction &&
+      JSON.stringify(left.record.state) === JSON.stringify(right.record.state)
+    );
   }
   if ((left.kind === "done" || left.kind === "local") && "expiresAt" in right) {
-    return left.record.transferId === right.record.transferId && left.expiresAt === right.expiresAt;
+    return (
+      left.record.transferId === right.record.transferId &&
+      left.expiresAt === right.expiresAt &&
+      JSON.stringify(left.record.state) === JSON.stringify(right.record.state)
+    );
   }
   return false;
 }

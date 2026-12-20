@@ -505,6 +505,14 @@ test("onlyOnePeerNotified", (t) => {
     assert.equal(store.get(A).arrow, "↓");
     store.replace([other]);
     assert.equal(store.get(A), undefined);
+    const connecting = named(
+      { ...aOut, state: { kind: "connecting" }, transferredBytes: "0" },
+      A,
+      "flow",
+    );
+    store.replace([connecting, other]);
+    store.replace([{ ...connecting, state: { kind: "waiting" } }, other]);
+    assert.equal(store.get(A).record.state.kind, "waiting");
   } finally {
     stopPin();
     stopRow();

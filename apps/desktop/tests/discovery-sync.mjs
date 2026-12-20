@@ -20,6 +20,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual, promisify } from "node:util";
+import { progressFrames, readDeviceProgress } from "./transfer-progress.mjs";
 
 // Run from the repository root with the Core --lib test binary.
 const executable = resolve("target/debug/local-first.exe");
@@ -122,18 +123,31 @@ async function stopProcess(proc, label, stop) {
 }
 
 async function attach(app, debugPort, { timeout, inspect } = {}) {
+  const expectedOrigin =
+    app.desktopPath?.toLowerCase() === releaseExecutable.toLowerCase() ? releaseOrigin : devUrl;
   const target = await until(
     async () => {
       requireRunning(app, "A");
       await inspect?.();
+      const owned = await ownedProcesses(app);
+      const desktops = owned.filter((entry) => isDesktopProcess(app, entry));
+      if (desktops.length !== 1) return;
+      [app.desktop] = desktops;
       const response = await fetch(`http://${loopback}:${debugPort}/json/list`, {
         signal: AbortSignal.timeout(800),
       }).catch(() => undefined);
-      if (response?.ok) {
-        return (await response.json()).find(
-          (tab) => tab.type === "page" && tab.webSocketDebuggerUrl,
-        );
-      }
+      if (!response?.ok) return;
+      const pages = (await response.json()).filter(
+        (tab) => tab.type === "page" && tab.webSocketDebuggerUrl && tab.id,
+      );
+      const matched = pages.filter((tab) => {
+        try {
+          return new URL(tab.url).origin === expectedOrigin;
+        } catch {
+          return false;
+        }
+      });
+      if (matched.length === 1) return matched[0];
     },
     "WebView2 DevTools endpoint",
     timeout,
@@ -141,6 +155,9 @@ async function attach(app, debugPort, { timeout, inspect } = {}) {
   const url = new URL(target.webSocketDebuggerUrl);
   assert.equal(url.hostname, loopback);
   assert.equal(Number(url.port), debugPort);
+  assert.ok(target.id, "CDP target id");
+  const listener = await assertDesktopAndLoopback(app.desktop.pid, debugPort);
+  await assertCdpListener(app, listener);
 
   const socket = new WebSocket(url);
   try {
@@ -172,7 +189,7 @@ async function attach(app, debugPort, { timeout, inspect } = {}) {
       socket.send(JSON.stringify({ id, method, params }));
     });
   }
-  return {
+  const cdp = {
     command,
     attachedUrl: target.url,
     async evaluate(expression) {
@@ -190,6 +207,13 @@ async function attach(app, debugPort, { timeout, inspect } = {}) {
     },
     close: () => socket.close(),
   };
+  try {
+    assert.equal(await cdp.evaluate("location.origin"), expectedOrigin);
+  } catch (error) {
+    cdp.close();
+    throw error;
+  }
+  return cdp;
 }
 
 async function netstat(protocol) {
@@ -3954,6 +3978,173 @@ async function assertSend(fixture, scenario) {
   assert.equal(records[0].acceptedCount, null);
 }
 
+async function assertProgressUi(fixture) {
+  const { cdp } = fixture;
+  await cdp.command("Page.enable");
+  await cdp.command("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(${installProbe.toString()})(false)`,
+  });
+  let timeOrigin = await cdp.evaluate("performance.timeOrigin");
+  timeOrigin = await reload(cdp, timeOrigin);
+  await until(async () => {
+    const probe = await readProbe(cdp);
+    return probe?.transfer?.reads?.length === 1 ? probe : undefined;
+  }, "first transfer snapshot");
+  await progressFrames({
+    cdp,
+    discovery: await readSnapshot(cdp),
+    transfers: (await readProbe(cdp)).transfer.reads[0],
+    twoFrames,
+    until,
+  });
+  const transfer = (await readProbe(cdp)).transfer;
+  assert.deepEqual(transfer.active, [1, 1]);
+  assert.equal(transfer.reads.length, 1);
+  assert.equal(transfer.nativeListens, 0);
+}
+
+async function assertProgressDuplex(fixture) {
+  const { peer, cdp, packets, instanceId, listenPorts, downloads } = fixture;
+  await cdp.command("Page.enable");
+  await cdp.command("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(${installProbe.toString()})(false)`,
+  });
+  let timeOrigin = await cdp.evaluate("performance.timeOrigin");
+  timeOrigin = await reload(cdp, timeOrigin);
+  peer.send("LISTEN");
+  const listening = Number(await peer.waitFor("LISTENING", 22_000));
+  const peerPort = await transferPortOf(peer.child.pid);
+  assert.equal(listening, peerPort);
+  listenPorts.set(instanceId, peerPort);
+  await peerFound(peer);
+  const bPacket = packets.find((packet) => JSON.parse(packet.wire).instanceId === instanceId);
+  assert.ok(bPacket, "B announcement");
+  const b = JSON.parse(bPacket.wire);
+  await until(async () => {
+    const page = await readUi(cdp);
+    return page.rows.some((row) => row.name === b.displayName) && page;
+  }, "A shows B");
+  const selected = await cdp.evaluate(
+    `document.querySelector('.device-row[data-device-id="${b.deviceId}"]')?.getAttribute("aria-pressed")`,
+  );
+  if (selected !== "true") {
+    await cdp.evaluate(
+      `document.querySelector('.device-row[data-device-id="${b.deviceId}"]')?.click()`,
+    );
+    await twoFrames(cdp);
+  }
+  peer.send("NEXT");
+  await cdp.evaluate(`document.querySelector(".radar-header .send-button")?.click()`);
+  const pendingId = await peer.waitFor("PENDING", 22_000);
+  peer.send("ACCEPT");
+  await peer.waitFor("RECEIVING", 22_000);
+  const outgoing = await until(async () => {
+    const view = await readDeviceProgress(cdp, b.deviceId);
+    return /^↑ (99|100)%$/u.test(view.pin ?? "") ? view : undefined;
+  }, "outgoing progress");
+  assert.match(outgoing.pin, /^↑ (99|100)%$/u);
+  assert.equal(outgoing.row, outgoing.pin);
+
+  await cdp.evaluate(`(() => {
+    const original = window.dispatchEvent.bind(window);
+    const held = [];
+    let incomingId;
+    let holding = false;
+    let released = false;
+    window.__progressHold = {
+      incomingId: () => incomingId,
+      release() {
+        released = true;
+        holding = false;
+        for (const event of held.splice(0)) original(event);
+      },
+      restore() {
+        window.dispatchEvent = original;
+      },
+    };
+    window.dispatchEvent = (event) => {
+      if (event.type === "transfers-changed") {
+        const snapshot = event.detail;
+        if (!incomingId) {
+          const waiting = snapshot.records.find(
+            (record) => record.direction === "receive" && record.state.kind === "waiting",
+          );
+          if (waiting) incomingId = waiting.transferId;
+        }
+        const current = incomingId && snapshot.records.find((record) => record.transferId === incomingId);
+        if (!released && current?.state.kind === "completed") holding = true;
+        if (holding) {
+          held.push(new CustomEvent(event.type, { detail: event.detail }));
+          return true;
+        }
+      } else if (holding && event.type === "transfer-progress") {
+        held.push(new CustomEvent(event.type, { detail: event.detail }));
+        return true;
+      }
+      return original(event);
+    };
+  })()`);
+
+  const pausedAt = Date.now();
+  try {
+    peer.send("OFFER_FILES");
+    await until(async () => {
+      const dialog = await readReceiveDialog(cdp);
+      const view = await readDeviceProgress(cdp, b.deviceId);
+      return dialog.dialogCount === 1 && /^↑ (99|100)%$/u.test(view.row ?? "") ? view : undefined;
+    }, "dialog with outgoing progress");
+    const duringOffer = await readDeviceProgress(cdp, b.deviceId);
+    assert.match(duringOffer.row, /^↑ (99|100)%$/u);
+    await cdp.evaluate(`document.querySelector("dialog[open] .send-button")?.click()`);
+    const incomingId = await until(async () => {
+      const id = await cdp.evaluate("window.__progressHold?.incomingId?.()");
+      return id || undefined;
+    }, "incoming transfer id");
+    await until(async () => {
+      const view = await readDeviceProgress(cdp, b.deviceId);
+      return /^⇅ (99|100)%$/u.test(view.pin ?? "") ? view : undefined;
+    }, "duplex progress");
+    const duplex = await readDeviceProgress(cdp, b.deviceId);
+    assert.match(duplex.pin, /^⇅ (99|100)%$/u);
+    assert.equal(duplex.row, duplex.pin);
+    await cdp.evaluate("window.__progressHold.release()");
+    const remaining = await until(async () => {
+      const view = await readDeviceProgress(cdp, b.deviceId);
+      return /^↑ (99|100)%$/u.test(view.row ?? "") ? view : undefined;
+    }, "remaining outgoing");
+    assert.match(remaining.row, /^↑ (99|100)%$/u);
+    peer.send("DRAIN");
+    assert.ok(Date.now() - pausedAt < 15_000, "duplex pause exceeded I/O timeout");
+    const receivedId = await peer.waitFor("RECEIVED", 22_000);
+    const results = JSON.parse(await peer.waitFor("FILE_RESULTS", 22_000));
+    assert.deepEqual([receivedId, results[incomingId]], [pendingId, "completed"]);
+    const final = await until(async () => {
+      const view = await readDeviceProgress(cdp, b.deviceId);
+      return view.row === "已送达" ? view : undefined;
+    }, "send completed mark");
+    assert.deepEqual([final.pin, final.row, final.badge], ["已送达", "已送达", "done"]);
+    const expected = new Map([
+      ["样本.bin", Buffer.from("old0")],
+      ["样本 (1).bin", Buffer.from("old1")],
+      ["样本 (2).bin", Buffer.from(Array.from({ length: 65539 }, (_, i) => i % 251))],
+      ["_CON.txt", Buffer.alloc(0)],
+      ["图_片___.txt", Buffer.from([0, 255, 1])],
+    ]);
+    assert.deepEqual((await readdir(downloads)).sort(), [...expected.keys()].sort());
+    for (const [name, bytes] of expected)
+      assert.deepEqual(await readFile(join(downloads, name)), bytes);
+  } finally {
+    await cdp.evaluate(`(() => {
+      window.__progressHold?.release?.();
+      window.__progressHold?.restore?.();
+    })()`);
+  }
+  const transfer = (await readProbe(cdp)).transfer;
+  assert.deepEqual(transfer.active, [1, 1]);
+  assert.equal(transfer.reads.length, 1);
+  assert.equal(transfer.nativeListens, 0);
+}
+
 async function main() {
   assert.equal(process.platform, "win32", "this acceptance test uses Windows and WebView2");
   const [, , peerExe, mode, variant, ...extra] = process.argv;
@@ -3962,9 +4153,13 @@ async function main() {
       !extra.length &&
       (mode === "--acceptance"
         ? ["dev", "release", "debug-exe"].includes(variant)
-        : variant === undefined &&
-          [undefined, "--retry", "--recovery", "--transfer", "--send", "--receive"].includes(mode)),
-    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--retry|--recovery|--acceptance <dev|release|debug-exe>]",
+        : mode === "--progress"
+          ? ["debug-exe", "release"].includes(variant)
+          : variant === undefined &&
+            [undefined, "--retry", "--recovery", "--transfer", "--send", "--receive"].includes(
+              mode,
+            )),
+    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--retry|--recovery|--progress <debug-exe|release>|--acceptance <dev|release|debug-exe>]",
   );
   await access(peerExe);
   if (variant !== "dev") await access(variant === "release" ? releaseExecutable : executable);
@@ -3999,6 +4194,14 @@ async function main() {
       pick: "files",
     });
     console.log("T02 desktop send passed");
+  } else if (mode === "--progress") {
+    await withDiscoveryFixture(peerExe, assertProgressUi, { acceptance: variant });
+    await withDiscoveryFixture(peerExe, assertProgressDuplex, {
+      acceptance: variant,
+      pick: "files",
+      receive: true,
+    });
+    console.log(`T05 desktop progress passed (${variant})`);
   } else if (mode === "--transfer") {
     const occupier = createServer();
     occupier.listen(45679, loopback);

@@ -3,7 +3,10 @@ import test from "node:test";
 import {
   latestByPeer,
   mergeTransfer,
+  pendingReceives,
   pickAndSend,
+  respondToTransfer,
+  secondsLeft,
   subscribeTransfers,
   transferStatus,
 } from "../src/transfer.ts";
@@ -189,4 +192,88 @@ test("latestAndBytes", () => {
     }),
     "↑ 99%",
   );
+});
+
+test("receiveQueue", () => {
+  const base = snapshot(1, "42").records[0];
+  const pending = {
+    files: [{ index: 0, name: "样本.bin", size: "42" }],
+    expiresAt: 60_000,
+  };
+  const a = {
+    ...base,
+    transferId: "a",
+    direction: "receive",
+    state: { kind: "waiting" },
+    pending,
+  };
+  const b = { ...a, transferId: "b" };
+  const out = { ...base, direction: "send", state: { kind: "waiting" } };
+  assert.deepEqual(pendingReceives([out, a, b]), [a, b]);
+  assert.deepEqual(pendingReceives([{ ...a, pending: undefined }, b]), [b]);
+  assert.deepEqual(
+    [6000, 59999, 60001].map((t) => secondsLeft(60000, t)),
+    [54, 1, 0],
+  );
+});
+
+test("respondUsesIndices", async () => {
+  const originalWindow = globalThis.window;
+  const calls = [];
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke(command, args) {
+        calls.push([command, args]);
+        return Promise.resolve();
+      },
+    },
+  };
+  try {
+    await respondToTransfer("a", [7, 2]);
+    await respondToTransfer("b", []);
+    assert.deepEqual(calls, [
+      ["transfer_respond", { transferId: "a", indices: [7, 2] }],
+      ["transfer_respond", { transferId: "b", indices: [] }],
+    ]);
+  } finally {
+    globalThis.window = originalWindow;
+  }
+});
+
+test("receiveLabels", () => {
+  const base = snapshot(1, "42").records[0];
+  const a = {
+    ...base,
+    transferId: "a",
+    direction: "receive",
+    state: { kind: "waiting" },
+    pending: {
+      files: [{ index: 0, name: "样本.bin", size: "42" }],
+      expiresAt: 60_000,
+    },
+  };
+  const label = (state) => transferStatus({ ...a, state });
+  assert.equal(label({ kind: "waiting" }), "请求发送");
+  assert.equal(label({ kind: "receiving" }), "↓ 42%");
+  assert.equal(
+    transferStatus({ ...a, transferredBytes: "100", state: { kind: "receiving" } }),
+    "↓ 100%",
+  );
+  assert.equal(label({ kind: "completed" }), "已接收");
+  assert.equal(label({ kind: "rejected", reason: "declined" }), "已拒绝");
+  assert.equal(label({ kind: "rejected", reason: "timeout" }), "已超时");
+  for (const [reason, text] of Object.entries({
+    decisionTimeout: "已超时",
+    storage: "保存失败",
+    peerStorage: "对方读取文件失败",
+    io: "连接中断",
+    protocol: "连接中断",
+  }))
+    assert.equal(label({ kind: "failed", reason }), text);
+  for (const [by, reason, text] of [
+    ["local", "user", "已取消"],
+    ["peer", "user", "对方已取消"],
+    ["peer", "shutdown", "对方已退出"],
+  ])
+    assert.equal(label({ kind: "cancelled", by, reason }), text);
 });

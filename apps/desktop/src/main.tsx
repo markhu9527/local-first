@@ -3,6 +3,7 @@ import { StrictMode, useState } from "react";
 import { createRoot } from "react-dom/client";
 import logo from "@/assets/logo.svg";
 import { DeviceList } from "@/device-list";
+import { ReceiveDialog } from "@/receive-dialog";
 import { useTransfers } from "@/transfer";
 import { WindowControls } from "@/window-controls";
 import "./index.css";
@@ -31,6 +32,7 @@ function App() {
         {isTauri() && <WindowControls />}
       </header>
       <DeviceList records={transfers?.records ?? []} />
+      <ReceiveDialog records={transfers?.records ?? []} />
     </main>
   );
 }

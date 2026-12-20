@@ -8,6 +8,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   realpath,
   rename,
   rm,
@@ -2034,7 +2035,7 @@ async function replaceNetworkState(path, sample) {
 async function withDiscoveryFixture(
   peerExe,
   verify,
-  { fault, recovery = false, acceptance, sameIdentity = false, pick } = {},
+  { fault, recovery = false, acceptance, sameIdentity = false, pick, receive = false } = {},
 ) {
   if (acceptance) {
     const vite = await tcpListeners(devPort);
@@ -2097,6 +2098,12 @@ async function withDiscoveryFixture(
       await writeFile(zeroPath, Buffer.alloc(0));
       pickFiles = JSON.stringify([samplePath, zeroPath]);
     }
+    const downloads = receive ? join(profile, "downloads") : undefined;
+    if (downloads) {
+      await mkdir(downloads);
+      await writeFile(join(downloads, "样本.bin"), Buffer.from("old0"));
+      await writeFile(join(downloads, "样本 (1).bin"), Buffer.from("old1"));
+    }
     app = launchDesktop(
       profile,
       debugPort,
@@ -2104,6 +2111,7 @@ async function withDiscoveryFixture(
         [discoveryPort]: String(port),
         [faultDirectory]: marker || recovery ? faults : undefined,
         [networkStateFile]: statePath,
+        LOCAL_FIRST_DOWNLOAD_DIR: downloads,
       },
       acceptance,
       pickFiles,
@@ -2193,6 +2201,7 @@ async function withDiscoveryFixture(
       aPort,
       cPorts,
       listenPorts,
+      downloads,
     });
     await access(join(profile, "identity-a", "ed25519.pk8"));
     const peerInstances = new Set([...peers].map((entry) => entry.instanceId).filter(Boolean));
@@ -3430,6 +3439,172 @@ async function assertOfflineLifecycle(fixture, variant) {
   await assertDesktopPair(fixture, variant, aDevice, timeOrigin);
 }
 
+async function clickButton(cdp, text) {
+  const clicked = await cdp.evaluate(`(() => {
+    const button = [...document.querySelectorAll("button")].find((entry) => entry.textContent.trim() === ${JSON.stringify(text)});
+    button?.click();
+    return Boolean(button);
+  })()`);
+  assert.equal(clicked, true, `missing button ${text}`);
+}
+
+async function readReceiveDialog(cdp) {
+  return cdp.evaluate(`(() => {
+    const dialog = document.querySelector("dialog[open]");
+    if (!dialog) return { dialogCount: document.querySelectorAll("dialog[open]").length };
+    return {
+      dialogCount: document.querySelectorAll("dialog[open]").length,
+      title: dialog.querySelector("#dialog-title")?.textContent.trim(),
+      names: [...dialog.querySelectorAll(".receive-file .name")].map((entry) => entry.textContent),
+      sizes: [...dialog.querySelectorAll(".receive-file .size")].map((entry) => entry.textContent),
+      locationText: dialog.querySelector(".receive-location")?.textContent.trim(),
+      queueHint: dialog.querySelector(".receive-queue")?.textContent.trim(),
+      countdown: dialog.querySelector(".receive-countdown")?.textContent.trim(),
+    };
+  })()`);
+}
+
+async function assertReceive(fixture) {
+  const { peer, cdp, packets, downloads, instanceId } = fixture;
+  await cdp.command("Page.enable");
+  await cdp.command("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(${installProbe.toString()})(false)`,
+  });
+  peer.send("GO");
+  await peerFound(peer);
+  const bPacket = await until(
+    () => packets.find((packet) => JSON.parse(packet.wire).instanceId === instanceId),
+    "B announcement",
+  );
+  const b = JSON.parse(bPacket.wire);
+  await until(async () => {
+    const snapshot = await cdp.evaluate("window.__TAURI_INTERNALS__.invoke('discovery_snapshot')");
+    return snapshot.peers?.some((entry) => entry.deviceId === b.deviceId) ? snapshot : undefined;
+  }, "A sees B");
+  peer.send("OFFER_FILES");
+  const dialog = await until(async () => {
+    const current = await readReceiveDialog(cdp);
+    return current.dialogCount === 1 ? current : undefined;
+  }, "receive dialog");
+  const waitingStatus = await until(async () => {
+    const text = await cdp.evaluate(`document.querySelector(".row-status")?.textContent.trim()`);
+    return text === "请求发送" ? text : undefined;
+  }, "waiting receive status");
+  const first = (await cdp.evaluate("window.__TAURI_INTERNALS__.invoke('transfer_snapshot')"))
+    .records[0];
+  const title = dialog.title;
+  const names = dialog.names;
+  const sizes = dialog.sizes;
+  const locationText = dialog.locationText;
+  assert.equal(title, `Windows · ${b.deviceId.slice(0, 4)} 想发送 3 个文件`);
+  assert.deepEqual(names, ["样本.bin", "CON.txt", "图<片>?*.txt. "]);
+  assert.deepEqual(sizes, ["64.0 KiB", "0 B", "3 B"]);
+  assert.equal(locationText, "保存到「下载」");
+  assert.equal(waitingStatus, "请求发送");
+  await clickButton(cdp, "接收");
+  const doneStatus = await until(async () => {
+    const text = await cdp.evaluate(`document.querySelector(".row-status")?.textContent.trim()`);
+    return text === "已接收" ? text : undefined;
+  }, "received status");
+  assert.deepEqual(JSON.parse(await peer.waitFor("FILE_RESULTS", 22_000)), {
+    [first.transferId]: "completed",
+  });
+  assert.equal(doneStatus, "已接收");
+  const expected = new Map([
+    ["样本.bin", Buffer.from("old0")],
+    ["样本 (1).bin", Buffer.from("old1")],
+    ["样本 (2).bin", Buffer.from(Array.from({ length: 65539 }, (_, i) => i % 251))],
+    ["_CON.txt", Buffer.alloc(0)],
+    ["图_片___.txt", Buffer.from([0, 255, 1])],
+  ]);
+  assert.deepEqual((await readdir(downloads)).sort(), [...expected.keys()].sort());
+  for (const [name, bytes] of expected)
+    assert.deepEqual(await readFile(join(downloads, name)), bytes);
+
+  peer.send("OFFER_PAIR");
+  const queued = await until(async () => {
+    const snapshot = await cdp.evaluate("window.__TAURI_INTERNALS__.invoke('transfer_snapshot')");
+    const pending = snapshot.records.filter((record) => record.pending);
+    return pending.length === 2 ? pending : undefined;
+  }, "two pending receives");
+  const [head, next] = queued;
+  await until(async () => {
+    const current = await readReceiveDialog(cdp);
+    return current.dialogCount === 1 ? current : undefined;
+  }, "queued receive dialog");
+  let timeOrigin = await cdp.evaluate("performance.timeOrigin");
+  timeOrigin = await reload(cdp, timeOrigin);
+  const restored = await until(async () => {
+    const current = await readReceiveDialog(cdp);
+    return current.dialogCount === 1 ? current : undefined;
+  }, "restored receive dialog");
+  const restoredSnap = await cdp.evaluate("window.__TAURI_INTERNALS__.invoke('transfer_snapshot')");
+  const restoredHead = restoredSnap.records.find((record) => record.transferId === head.transferId);
+  const restoredNext = restoredSnap.records.find((record) => record.transferId === next.transferId);
+  const dialogCount = restored.dialogCount;
+  const queueHint = restored.queueHint;
+  const restoredName = restoredHead.firstFileName;
+  assert.deepEqual(
+    [dialogCount, queueHint, restoredName],
+    [1, "另有 1 个请求等待", head.firstFileName],
+  );
+  await until(() => Date.now() - next.startedAt >= 6000, "second request aged", 10_000);
+  await clickButton(cdp, "拒绝");
+  await until(async () => {
+    const current = await readReceiveDialog(cdp);
+    return current.dialogCount === 1 && !current.queueHint && current.countdown
+      ? current
+      : undefined;
+  }, "next receive dialog");
+  const afterReject = await cdp.evaluate("window.__TAURI_INTERNALS__.invoke('transfer_snapshot')");
+  const nextRecord = afterReject.records.find((record) => record.transferId === next.transferId);
+  const nextName = nextRecord.firstFileName;
+  const restoredDeadline = nextRecord.pending.expiresAt;
+  assert.equal(nextName, next.firstFileName);
+  assert.equal(restoredDeadline, next.pending.expiresAt);
+  const remaining = await until(async () => {
+    const current = await readReceiveDialog(cdp);
+    const value = Number((current.countdown ?? "").match(/(\d+)/)?.[1]);
+    return value <= 54 && value > 0 ? value : undefined;
+  }, "countdown within 54 seconds");
+  assert.ok(remaining <= 54 && remaining > 0);
+  const timed = await until(
+    async () => {
+      const snapshot = await cdp.evaluate("window.__TAURI_INTERNALS__.invoke('transfer_snapshot')");
+      const record = snapshot.records.find((entry) => entry.transferId === next.transferId);
+      const toast = await cdp.evaluate(
+        `document.querySelector(".receive-toast")?.textContent.trim()`,
+      );
+      const status = await cdp.evaluate(
+        `document.querySelector(".row-status")?.textContent.trim()`,
+      );
+      const dialogAfter = await cdp.evaluate(`document.querySelectorAll("dialog[open]").length`);
+      return record?.state?.kind === "rejected" && record.state.reason === "timeout"
+        ? { dialogAfter, toast, finalStatus: status, elapsedMs: Date.now() - next.startedAt }
+        : undefined;
+    },
+    "timeout",
+    75_000,
+  );
+  const dialogAfter = timed.dialogAfter;
+  const toast = timed.toast;
+  const finalStatus = timed.finalStatus;
+  const elapsedMs = timed.elapsedMs;
+  assert.deepEqual([dialogAfter, toast, finalStatus], [0, "已超时，自动拒绝", "已超时"]);
+  assert.ok(elapsedMs >= 59_000 && elapsedMs < 65_000);
+  assert.deepEqual(JSON.parse(await peer.waitFor("FILE_RESULTS", 90_000)), {
+    [head.transferId]: "declined",
+    [next.transferId]: "timeout",
+  });
+  timeOrigin = await reload(cdp, timeOrigin);
+  const toastAfterReload = await cdp.evaluate(
+    `document.querySelector(".receive-toast")?.textContent.trim()`,
+  );
+  assert.equal(toastAfterReload, undefined);
+  assert.deepEqual((await readdir(downloads)).sort(), [...expected.keys()].sort());
+  void restoredNext;
+}
+
 async function respond(cdp, transferId, indices) {
   return cdp.evaluate(
     `window.__TAURI_INTERNALS__.invoke("transfer_respond", ${JSON.stringify({ transferId, indices })})`,
@@ -3460,7 +3635,7 @@ async function assertTransferStartup(fixture) {
   await assert.rejects(respond(cdp, r.transferId, []));
   assert.deepEqual(JSON.parse(await peer.waitFor("DECLINED", 22_000)), {
     deviceId: a.deviceId,
-    address: "127.0.0.1:" + a.transferPort,
+    address: `127.0.0.1:${a.transferPort}`,
     reason: "declined",
   });
   const ended = await until(async () => {
@@ -3696,8 +3871,8 @@ async function main() {
       (mode === "--acceptance"
         ? ["dev", "release", "debug-exe"].includes(variant)
         : variant === undefined &&
-          [undefined, "--retry", "--recovery", "--transfer", "--send"].includes(mode)),
-    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--retry|--recovery|--acceptance <dev|release|debug-exe>]",
+          [undefined, "--retry", "--recovery", "--transfer", "--send", "--receive"].includes(mode)),
+    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--retry|--recovery|--acceptance <dev|release|debug-exe>]",
   );
   await access(peerExe);
   if (variant !== "dev") await access(variant === "release" ? releaseExecutable : executable);
@@ -3715,6 +3890,9 @@ async function main() {
   } else if (mode === "--recovery") {
     await withDiscoveryFixture(peerExe, assertNetworkRecovery, { recovery: true });
     console.log("T06 WebView2 discovery recovery passed");
+  } else if (mode === "--receive") {
+    await withDiscoveryFixture(peerExe, assertReceive, { receive: true });
+    console.log("T03 desktop receive passed");
   } else if (mode === "--send") {
     await withDiscoveryFixture(peerExe, (fixture) => assertSend(fixture, "cancel"), {
       pick: "cancel",

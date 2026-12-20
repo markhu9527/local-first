@@ -143,6 +143,16 @@ test("pickOnlyUsesDeviceId", async () => {
   }
 });
 
+test("partialDelivery", () => {
+  const r = { ...snapshot(1, "42").records[0], fileCount: 3, acceptedCount: 2 };
+  const done = { ...r, state: { kind: "completed" } };
+  assert.equal(transferStatus(r), "↑ 42%");
+  assert.equal(transferStatus({ ...r, direction: "receive", state: { kind: "receiving" } }), "↓ 42%");
+  assert.equal(transferStatus(done), "已送达 2/3 个文件");
+  for (const acceptedCount of [3, null]) assert.equal(transferStatus({ ...done, acceptedCount }), "已送达");
+  assert.equal(transferStatus({ ...done, direction: "receive" }), "已接收");
+});
+
 test("sendLabels", () => {
   const r = snapshot(1, "42").records[0];
   const label = (state) => transferStatus({ ...r, state });

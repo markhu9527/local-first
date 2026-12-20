@@ -93,7 +93,7 @@ impl Inbox {
         id: Uuid,
         items: io::Result<Vec<IncomingItem>>,
         now: Instant,
-    ) -> Result<u128, String> {
+    ) -> Result<(u32, u128), String> {
         let Some(slot) = self.slots.get_mut(&id) else {
             return Err(EXPIRED.into());
         };
@@ -110,11 +110,12 @@ impl Inbox {
                 return Err(SAVE_FAILED.into());
             }
         };
+        let accepted_count = u32::try_from(items.len()).unwrap_or(u32::MAX);
         let slot = self.slots.remove(&id).expect("答复句柄应仍在");
         if !slot.incoming.accept(items) {
             return Err(EXPIRED.into());
         }
-        Ok(total_bytes)
+        Ok((accepted_count, total_bytes))
     }
 }
 
@@ -359,6 +360,7 @@ mod tests {
         assert!(duplicate.is_err());
         assert!(late_result.is_err());
         assert_eq!(snapshot.records[0].state, expected);
+        assert_eq!(snapshot.records[0].accepted_count, None);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         pair.shutdown().await;
     }
@@ -381,6 +383,49 @@ mod tests {
             ),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn accepted_zero() {
+        let mut pair = Pair::start().await;
+        let request = pair.offer_zero().await;
+        let id = request.offer.transfer_id;
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let snapshot = Arc::new(Mutex::new(TransferSnapshot::default()));
+        let drive_snapshot = Arc::clone(&snapshot);
+        let driver = tokio::spawn(async move {
+            let mut inbox = Inbox::default();
+            drive(
+                rx,
+                &drive_snapshot,
+                |_: crate::transfer::send::Batch| async { unreachable!() },
+                |_| {},
+                &mut inbox,
+                || {},
+            )
+            .await;
+        });
+        tx.send(Job::Incoming(request, 1_000, Instant::now()))
+            .unwrap();
+        wait_record(&snapshot).await;
+        let (reply, begun) = oneshot::channel();
+        tx.send(Job::Begin(id, vec![0], reply)).unwrap();
+        let files = begun.await.unwrap().unwrap();
+        let prepared = prepare(dir.path(), id, files, Cleanups::default());
+        let (finish_reply, finished) = oneshot::channel();
+        tx.send(Job::Finish(id, prepared, finish_reply)).unwrap();
+        let result = finished.await.unwrap();
+        let current = snapshot.lock().unwrap().clone();
+        tx.send(Job::Stop).unwrap();
+        driver.await.unwrap();
+        pair.shutdown().await;
+        assert_eq!(result, Ok(()));
+        let r = &current.records[0];
+        assert_eq!(
+            (r.accepted_count, r.total_bytes, r.pending.is_none()),
+            (Some(1), 0, true)
+        );
     }
 
     #[tokio::test]
@@ -419,6 +464,7 @@ mod tests {
         let current = snapshot.lock().unwrap().clone();
         assert_eq!(result.unwrap_err(), "保存失败");
         assert!(current.records[0].pending.is_some());
+        assert_eq!(current.records[0].accepted_count, None);
         let (reject_reply, rejected) = oneshot::channel();
         tx.send(Job::Begin(id, vec![], reject_reply)).unwrap();
         rejected.await.unwrap().unwrap();

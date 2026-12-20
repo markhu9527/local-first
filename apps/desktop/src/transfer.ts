@@ -157,7 +157,11 @@ export function transferStatus(record: TransferRecord): string | undefined {
     case "sending":
       return `↑ ${sendPercent(record)}%`;
     case "completed":
-      return "已送达";
+      return record.acceptedCount !== null &&
+        record.acceptedCount > 0 &&
+        record.acceptedCount < record.fileCount
+        ? `已送达 ${record.acceptedCount}/${record.fileCount} 个文件`
+        : "已送达";
     case "rejected":
       return {
         declined: "对方已拒绝",

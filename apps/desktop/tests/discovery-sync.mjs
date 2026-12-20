@@ -3517,6 +3517,10 @@ async function assertReceive(fixture) {
     [first.transferId]: "completed",
   });
   assert.equal(doneStatus, "已接收");
+  const received = (
+    await cdp.evaluate("window.__TAURI_INTERNALS__.invoke('transfer_snapshot')")
+  ).records.find((record) => record.transferId === first.transferId);
+  assert.deepEqual([received.acceptedCount, received.totalBytes], [3, "65542"]);
   const expected = new Map([
     ["样本.bin", Buffer.from("old0")],
     ["样本 (1).bin", Buffer.from("old1")],
@@ -3951,7 +3955,7 @@ async function assertSend(fixture, scenario) {
     [2, "样本.bin", "65539", "65539"],
   );
   assert.deepEqual(records[0].peer, rowOf(b));
-  assert.equal(records[0].acceptedCount, null);
+  assert.deepEqual(records.map(r => r.acceptedCount), [2, null]);
 }
 
 async function main() {

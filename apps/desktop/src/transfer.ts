@@ -77,6 +77,21 @@ function bytesGreater(left: string, right: string) {
   return BigInt(left) > BigInt(right);
 }
 
+export function advanceProgress(
+  record: TransferRecord | undefined,
+  next: TransferProgress,
+): TransferRecord | undefined {
+  if (
+    !record ||
+    record.transferId !== next.transferId ||
+    !activeKinds.has(record.state.kind) ||
+    !bytesGreater(next.transferredBytes, record.transferredBytes)
+  ) {
+    return undefined;
+  }
+  return { ...record, transferredBytes: next.transferredBytes };
+}
+
 export function readTransfers(): Promise<TransferSnapshot> {
   return invoke<TransferSnapshot>("transfer_snapshot");
 }
@@ -191,19 +206,12 @@ export function mergeTransfer(
   if (!isSnapshot(next)) {
     if (!current) return current;
     const record = current.records.find((entry) => entry.transferId === next.transferId);
-    if (
-      !record ||
-      !activeKinds.has(record.state.kind) ||
-      !bytesGreater(next.transferredBytes, record.transferredBytes)
-    ) {
-      return current;
-    }
+    const advanced = advanceProgress(record, next);
+    if (!advanced) return current;
     return {
       sequence: current.sequence,
       records: current.records.map((entry) =>
-        entry.transferId === next.transferId
-          ? { ...entry, transferredBytes: next.transferredBytes }
-          : entry,
+        entry.transferId === next.transferId ? advanced : entry,
       ),
     };
   }
@@ -220,26 +228,55 @@ export function mergeTransfer(
   };
 }
 
+function indexRecords(records: readonly TransferRecord[]) {
+  return new Map(records.map((record, index) => [record.transferId, index]));
+}
+
+function publishSnapshot(snapshot: TransferSnapshot): TransferSnapshot {
+  return { sequence: snapshot.sequence, records: snapshot.records.slice() };
+}
+
 export function subscribeTransfers(
   onSnapshot: (next: TransferSnapshot) => void,
   onError: (error: unknown) => void,
+  onProgress?: (record: TransferRecord) => void,
 ): () => void {
   let active = true;
   let current: TransferSnapshot | undefined;
+  let records: TransferRecord[] = [];
+  let indexById = new Map<string, number>();
 
-  function accept(next: TransferSnapshot | TransferProgress) {
+  function acceptSnapshot(next: TransferSnapshot) {
     const merged = mergeTransfer(current, next);
     if (merged === current || !merged) return;
     current = merged;
-    onSnapshot(merged);
+    records = merged.records.slice();
+    indexById = indexRecords(records);
+    onSnapshot(publishSnapshot({ sequence: merged.sequence, records }));
   }
 
   function handleChanged(event: Event) {
-    accept((event as CustomEvent<TransferSnapshot>).detail);
+    acceptSnapshot((event as CustomEvent<TransferSnapshot>).detail);
   }
 
   function handleProgress(event: Event) {
-    accept((event as CustomEvent<TransferProgress>).detail);
+    const progress = (event as CustomEvent<TransferProgress>).detail;
+    if (!onProgress) {
+      const merged = mergeTransfer(current, progress);
+      if (merged === current || !merged) return;
+      current = merged;
+      records = merged.records.slice();
+      indexById = indexRecords(records);
+      onSnapshot(publishSnapshot({ sequence: merged.sequence, records }));
+      return;
+    }
+    const index = indexById.get(progress.transferId);
+    if (index === undefined) return;
+    const advanced = advanceProgress(records[index], progress);
+    if (!advanced) return;
+    records[index] = advanced;
+    if (current) current = { sequence: current.sequence, records };
+    onProgress(advanced);
   }
 
   window.addEventListener("transfers-changed", handleChanged);
@@ -248,7 +285,7 @@ export function subscribeTransfers(
     if (!active) return;
     try {
       const snapshot = await readTransfers();
-      if (active) accept(snapshot);
+      if (active) acceptSnapshot(snapshot);
     } catch (error) {
       if (active) onError(error);
     }

@@ -730,22 +730,37 @@ button:focus-visible {
   border: 1px solid var(--line);
   border-radius: 8px;
 }
+.receive-all,
 .receive-file {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
   gap: 10px;
   align-items: center;
   padding: 7px 10px;
   font-size: 13px;
 }
+.receive-all {
+  background: var(--sidebar);
+  color: var(--muted);
+  font-size: 12px;
+}
+.receive-all + .receive-file,
 .receive-file + .receive-file {
   border-top: 1px solid var(--line);
 }
+.receive-all input,
+.receive-file input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+}
+.receive-all .name,
 .receive-file .name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.receive-all .size,
 .receive-file .size {
   color: var(--muted);
   font-size: 12px;

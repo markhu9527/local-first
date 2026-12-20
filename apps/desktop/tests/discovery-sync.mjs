@@ -137,7 +137,11 @@ async function attach(app, debugPort, { timeout, inspect } = {}) {
   );
   const owned = await ownedProcesses(app);
   const desktops = owned.filter((entry) => isDesktopProcess(app, entry));
-  assert.equal(desktops.length, 1, `native desktop in launcher ${app.child.pid} tree: ${app.desktopPath}`);
+  assert.equal(
+    desktops.length,
+    1,
+    `native desktop in launcher ${app.child.pid} tree: ${app.desktopPath}`,
+  );
   [app.desktop] = desktops;
   const listener = await assertDesktopAndLoopback(app.desktop.pid, debugPort);
   await assertCdpListener(app, listener);
@@ -3498,6 +3502,8 @@ async function readReceiveDialog(cdp) {
       locationText: dialog.querySelector(".receive-location")?.textContent.trim(),
       queueHint: dialog.querySelector(".receive-queue")?.textContent.trim(),
       countdown: dialog.querySelector(".receive-countdown")?.textContent.trim(),
+      checked: [...dialog.querySelectorAll(".receive-file input")].map((entry) => entry.checked),
+      acceptText: dialog.querySelector(".send-button")?.textContent.trim(),
     };
   })()`);
 }
@@ -3591,8 +3597,24 @@ async function assertReceive(fixture) {
     [1, "另有 1 个请求等待", head.firstFileName],
   );
   await until(() => Date.now() - next.startedAt >= 6000, "second request aged", 10_000);
-  await clickButton(cdp, "拒绝");
+  const beforeTick = await readReceiveDialog(cdp);
+  await cdp.evaluate(`document.querySelectorAll("dialog[open] .receive-file input")[1]?.click()`);
   await until(async () => {
+    const current = await readReceiveDialog(cdp);
+    return current.checked?.[1] === false ? current : undefined;
+  }, "unchecked second receive file");
+  const afterTick = await until(async () => {
+    const current = await readReceiveDialog(cdp);
+    return current.countdown && current.countdown !== beforeTick.countdown ? current : undefined;
+  }, "countdown tick after uncheck");
+  assert.deepEqual([afterTick.checked, afterTick.acceptText], [[true, false], "接收 1 个"]);
+  await cdp.evaluate(`document.querySelectorAll("dialog[open] .receive-file input")[0]?.click()`);
+  await until(async () => {
+    const current = await readReceiveDialog(cdp);
+    return current.checked?.every((checked) => !checked) ? current : undefined;
+  }, "cleared receive selection");
+  await clickButton(cdp, "拒绝");
+  const nextDialog = await until(async () => {
     const current = await readReceiveDialog(cdp);
     return current.dialogCount === 1 && !current.queueHint && current.countdown
       ? current
@@ -3604,6 +3626,7 @@ async function assertReceive(fixture) {
   const restoredDeadline = nextRecord.pending.expiresAt;
   assert.equal(nextName, next.firstFileName);
   assert.equal(restoredDeadline, next.pending.expiresAt);
+  assert.deepEqual([nextDialog.checked, nextDialog.acceptText], [[true, true], "接收"]);
   const remaining = await until(async () => {
     const current = await readReceiveDialog(cdp);
     const value = Number((current.countdown ?? "").match(/(\d+)/)?.[1]);
@@ -3986,7 +4009,10 @@ async function assertSend(fixture, scenario) {
     [2, "样本.bin", "65539", "65539"],
   );
   assert.deepEqual(records[0].peer, rowOf(b));
-  assert.deepEqual(records.map(r => r.acceptedCount), [2, null]);
+  assert.deepEqual(
+    records.map((r) => r.acceptedCount),
+    [2, null],
+  );
 }
 
 async function withTransferPair(variant, prepareFiles, verify) {

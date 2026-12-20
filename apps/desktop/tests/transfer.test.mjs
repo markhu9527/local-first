@@ -5,6 +5,7 @@ import {
   mergeTransfer,
   pendingReceives,
   pickAndSend,
+  receiveChoice,
   respondToTransfer,
   secondsLeft,
   subscribeTransfers,
@@ -147,9 +148,13 @@ test("partialDelivery", () => {
   const r = { ...snapshot(1, "42").records[0], fileCount: 3, acceptedCount: 2 };
   const done = { ...r, state: { kind: "completed" } };
   assert.equal(transferStatus(r), "↑ 42%");
-  assert.equal(transferStatus({ ...r, direction: "receive", state: { kind: "receiving" } }), "↓ 42%");
+  assert.equal(
+    transferStatus({ ...r, direction: "receive", state: { kind: "receiving" } }),
+    "↓ 42%",
+  );
   assert.equal(transferStatus(done), "已送达 2/3 个文件");
-  for (const acceptedCount of [3, null]) assert.equal(transferStatus({ ...done, acceptedCount }), "已送达");
+  for (const acceptedCount of [3, null])
+    assert.equal(transferStatus({ ...done, acceptedCount }), "已送达");
   assert.equal(transferStatus({ ...done, direction: "receive" }), "已接收");
 });
 
@@ -225,6 +230,24 @@ test("receiveQueue", () => {
     [6000, 59999, 60001].map((t) => secondsLeft(60000, t)),
     [54, 1, 0],
   );
+});
+
+test("choiceUsesOriginalIndices", () => {
+  const files = [7, 2, 90].map((index) => ({ index, name: "同名.bin", size: "0" }));
+  const choose = (...ids) => receiveChoice(files, new Set(ids));
+  assert.deepEqual(choose(2, 90, 7), {
+    indices: [7, 2, 90],
+    all: true,
+    mixed: false,
+    label: "接收",
+  });
+  assert.deepEqual(choose(90, 7), {
+    indices: [7, 90],
+    all: false,
+    mixed: true,
+    label: "接收 2 个",
+  });
+  assert.deepEqual(choose(), { indices: [], all: false, mixed: false, label: "接收" });
 });
 
 test("respondUsesIndices", async () => {

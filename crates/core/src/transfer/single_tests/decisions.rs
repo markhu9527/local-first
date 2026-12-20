@@ -168,7 +168,7 @@ async fn service_complete(
 ) {
     assert!(matches!(
         states(sending, id, 2).await.as_slice(),
-        [Sending, Completed]
+        [Sending { .. }, Completed]
     ));
     assert!(matches!(
         states(receiving, id, 2).await.as_slice(),
@@ -195,7 +195,7 @@ async fn decision_reuse() {
         let (item, first_writes) = sink(0, None, [(Stage::Shutdown, gate)].into());
         assert!(req.accept(vec![item]));
         reached.await.unwrap();
-        assert!(matches!(state(&mut sending, first).await, Sending));
+        assert!(matches!(state(&mut sending, first).await, Sending { .. }));
         assert!(matches!(state(&mut receiving, first).await, Receiving));
         assert!(first_writes.lock().unwrap().published.is_empty());
         assert_eq!(available(&rx.limits), (8, 1));

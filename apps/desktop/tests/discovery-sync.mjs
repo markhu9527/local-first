@@ -21,6 +21,7 @@ import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { assertFileDrag } from "./file-drag.mjs";
+import { preparePairFiles, verifyFilePair } from "./transfer-pair.mjs";
 
 // Run from the repository root with the Core --lib test binary.
 const executable = resolve("target/debug/local-first.exe");
@@ -123,7 +124,8 @@ async function stopProcess(proc, label, stop) {
 }
 
 async function attach(app, debugPort, { timeout, inspect } = {}) {
-  const expectedOrigin = app.desktopPath === releaseExecutable ? releaseOrigin : devUrl;
+  const expectedOrigin =
+    app.desktopPath?.toLowerCase() === releaseExecutable.toLowerCase() ? releaseOrigin : devUrl;
   const deadline = performance.now() + (timeout ?? 12_000);
   const target = await until(
     async () => {
@@ -219,7 +221,11 @@ async function attach(app, debugPort, { timeout, inspect } = {}) {
     close: () => socket.close(),
   };
   try {
-    assert.equal(await cdp.evaluate("location.origin"), expectedOrigin);
+    const href = await until(async () => {
+      const value = await cdp.evaluate("location.href").catch(() => undefined);
+      return value || undefined;
+    }, "page origin");
+    assert.equal(new URL(href).origin, expectedOrigin, "page origin");
   } catch (error) {
     cdp.close();
     throw error;
@@ -3563,6 +3569,8 @@ async function readReceiveDialog(cdp) {
       locationText: dialog.querySelector(".receive-location")?.textContent.trim(),
       queueHint: dialog.querySelector(".receive-queue")?.textContent.trim(),
       countdown: dialog.querySelector(".receive-countdown")?.textContent.trim(),
+      checked: [...dialog.querySelectorAll(".receive-file input")].map((entry) => entry.checked),
+      acceptText: dialog.querySelector(".send-button")?.textContent.trim(),
     };
   })()`);
 }
@@ -3613,6 +3621,10 @@ async function assertReceive(fixture) {
     [first.transferId]: "completed",
   });
   assert.equal(doneStatus, "已接收");
+  const received = (
+    await cdp.evaluate("window.__TAURI_INTERNALS__.invoke('transfer_snapshot')")
+  ).records.find((record) => record.transferId === first.transferId);
+  assert.deepEqual([received.acceptedCount, received.totalBytes], [3, "65542"]);
   const expected = new Map([
     ["样本.bin", Buffer.from("old0")],
     ["样本 (1).bin", Buffer.from("old1")],
@@ -3652,8 +3664,24 @@ async function assertReceive(fixture) {
     [1, "另有 1 个请求等待", head.firstFileName],
   );
   await until(() => Date.now() - next.startedAt >= 6000, "second request aged", 10_000);
-  await clickButton(cdp, "拒绝");
+  const beforeTick = await readReceiveDialog(cdp);
+  await cdp.evaluate(`document.querySelectorAll("dialog[open] .receive-file input")[1]?.click()`);
   await until(async () => {
+    const current = await readReceiveDialog(cdp);
+    return current.checked?.[1] === false ? current : undefined;
+  }, "unchecked second receive file");
+  const afterTick = await until(async () => {
+    const current = await readReceiveDialog(cdp);
+    return current.countdown && current.countdown !== beforeTick.countdown ? current : undefined;
+  }, "countdown tick after uncheck");
+  assert.deepEqual([afterTick.checked, afterTick.acceptText], [[true, false], "接收 1 个"]);
+  await cdp.evaluate(`document.querySelectorAll("dialog[open] .receive-file input")[0]?.click()`);
+  await until(async () => {
+    const current = await readReceiveDialog(cdp);
+    return current.checked?.every((checked) => !checked) ? current : undefined;
+  }, "cleared receive selection");
+  await clickButton(cdp, "拒绝");
+  const nextDialog = await until(async () => {
     const current = await readReceiveDialog(cdp);
     return current.dialogCount === 1 && !current.queueHint && current.countdown
       ? current
@@ -3665,6 +3693,7 @@ async function assertReceive(fixture) {
   const restoredDeadline = nextRecord.pending.expiresAt;
   assert.equal(nextName, next.firstFileName);
   assert.equal(restoredDeadline, next.pending.expiresAt);
+  assert.deepEqual([nextDialog.checked, nextDialog.acceptText], [[true, true], "接收"]);
   const remaining = await until(async () => {
     const current = await readReceiveDialog(cdp);
     const value = Number((current.countdown ?? "").match(/(\d+)/)?.[1]);
@@ -4257,7 +4286,115 @@ async function assertSend(fixture, scenario) {
     [2, "样本.bin", "65539", "65539"],
   );
   assert.deepEqual(records[0].peer, rowOf(b));
-  assert.equal(records[0].acceptedCount, null);
+  assert.deepEqual(
+    records.map((r) => r.acceptedCount),
+    [2, null],
+  );
+}
+
+async function withTransferPair(variant, prepareFiles, verify) {
+  assert.ok(["debug-exe", "release"].includes(variant), `pair variant ${variant}`);
+  const vite = await tcpListeners(devPort);
+  if (variant === "release") assert.deepEqual(vite, [], `TCP ${devPort} already occupied`);
+  else assert.ok(vite.length, `Vite ${devPort} is not listening`);
+  const temp = await realpath(tmpdir());
+  const prefix = "local-first-t04-pair-";
+  const observers = [];
+  const sides = [];
+  let port;
+  let failure;
+  const cleanupErrors = [];
+  async function observeNetwork() {
+    const observer = createSocket({ type: "udp4", reuseAddr: true });
+    observers.push(observer);
+    const bound = await bind(observer, "0.0.0.0");
+    const goodbyes = [];
+    const packets = recordAnnouncements(observer, bound, goodbyes);
+    observer.addMembership(group, loopback);
+    return { port: bound, packets };
+  }
+  async function launchSide(label) {
+    const profile = await mkdtemp(join(temp, `${prefix}${label}-`));
+    const sourceDir = join(profile, "source");
+    const downloads = join(profile, "downloads");
+    await mkdir(sourceDir);
+    await mkdir(downloads);
+    const files = await prepareFiles(label, sourceDir);
+    const debugPort = await freeDebugPort();
+    const app = launchDesktop(
+      profile,
+      debugPort,
+      {
+        [discoveryPort]: String(port),
+        LOCAL_FIRST_DOWNLOAD_DIR: downloads,
+      },
+      variant,
+      JSON.stringify(files),
+    );
+    const side = { app, profile, downloads, files, debugPort, label };
+    sides.push(side);
+    const timeout = variant === "release" ? 30_000 : 60_000;
+    side.cdp = await attach(app, debugPort, { timeout });
+    side.pid = app.desktop.pid;
+    side.transferPort = await transferPortOf(side.pid);
+    await access(join(profile, "identity-a", "ed25519.pk8"));
+    return side;
+  }
+  try {
+    const network = await observeNetwork();
+    port = network.port;
+    const { packets } = network;
+    const a = await launchSide("A");
+    const b = await launchSide("B");
+    for (const side of [a, b]) {
+      const packet = await until(() => {
+        return packets.find((entry) => JSON.parse(entry.wire).transferPort === side.transferPort);
+      }, `${side.label} announcement with transfer port`);
+      side.device = packet.device;
+      await assertSingleEndpoint(side.pid, port, side.label);
+    }
+    for (const [self, other] of [
+      [a, b],
+      [b, a],
+    ]) {
+      const timeOrigin = await self.cdp.evaluate("performance.timeOrigin");
+      const snapshot = await until(async () => {
+        const current = await readSnapshot(self.cdp);
+        return current.peers?.length === 1 ? current : undefined;
+      }, `${self.label} sees only the other desktop`);
+      assert.deepEqual(snapshot.peers, [rowOf(other.device)]);
+      await observeRendered(self.cdp, timeOrigin, [rowOf(other.device)]);
+    }
+    await verify({ a, b, port, until });
+  } catch (error) {
+    failure = error;
+  } finally {
+    for (const side of sides) side.cdp?.close();
+    const results = await Promise.allSettled([
+      ...sides.map((side) => stopAcceptanceDesktop(side.app, side.label)),
+      ...observers.map(closeSocket),
+    ]);
+    cleanupErrors.push(
+      ...results.filter(({ status }) => status === "rejected").map(({ reason }) => reason),
+    );
+    for (const side of sides) {
+      try {
+        if (side.pid) {
+          const leftover = await ipv4ListenersFor(side.pid);
+          assert.deepEqual(leftover, [], `${side.label} TCP listeners after cleanup`);
+        }
+        await removeProfile(side.profile, temp, prefix);
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
+  }
+  if (cleanupErrors.length) {
+    const cleanupError = new AggregateError(cleanupErrors, "pair fixture cleanup failed");
+    if (!failure) throw cleanupError;
+    console.error(cleanupError);
+  }
+  if (failure) throw failure;
 }
 
 async function main() {
@@ -4268,23 +4405,28 @@ async function main() {
       !extra.length &&
       (mode === "--acceptance"
         ? ["dev", "release", "debug-exe"].includes(variant)
-        : variant === undefined &&
-          [
-            undefined,
-            "--retry",
-            "--recovery",
-            "--transfer",
-            "--send",
-            "--receive",
-            "--drop",
-            "--resend",
-          ].includes(mode)),
-    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--drop|--resend|--retry|--recovery|--acceptance <dev|release|debug-exe>]",
+        : mode === "--pair"
+          ? ["debug-exe", "release"].includes(variant)
+          : variant === undefined &&
+            [
+              undefined,
+              "--retry",
+              "--recovery",
+              "--transfer",
+              "--send",
+              "--receive",
+              "--drop",
+              "--resend",
+            ].includes(mode)),
+    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--drop|--resend|--retry|--recovery|--pair <debug-exe|release>|--acceptance <dev|release|debug-exe>]",
   );
   await access(peerExe);
   if (variant !== "dev") await access(variant === "release" ? releaseExecutable : executable);
 
-  if (mode === "--acceptance") {
+  if (mode === "--pair") {
+    await withTransferPair(variant, preparePairFiles, verifyFilePair);
+    console.log(`T04 desktop pair passed (${variant})`);
+  } else if (mode === "--acceptance") {
     await withDiscoveryFixture(peerExe, (fixture) => assertOfflineLifecycle(fixture, variant), {
       acceptance: variant,
     });

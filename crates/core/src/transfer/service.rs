@@ -110,7 +110,10 @@ pub enum TransferEvent {
 pub enum TransferState {
     Connecting,
     Waiting,
-    Sending,
+    Sending {
+        accepted_indices: Vec<u32>,
+        total_bytes: u128,
+    },
     Receiving,
     Completed,
     Rejected(RejectReason),

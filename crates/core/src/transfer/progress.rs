@@ -25,6 +25,10 @@ impl Progress {
         }
     }
 
+    pub(super) fn total_bytes(&self) -> u128 {
+        self.total_bytes
+    }
+
     pub(super) fn record(&mut self, n: usize) {
         if n == 0 {
             return;

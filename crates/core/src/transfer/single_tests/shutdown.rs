@@ -36,7 +36,7 @@ async fn shutdown_active() {
         assert!(matches!(state(&mut local, receiving).await, Receiving));
         assert!(matches!(
             states(&mut remote, receiving, 3).await.as_slice(),
-            [Connecting, Waiting, Sending]
+            [Connecting, Waiting, Sending { .. }]
         ));
         reached.await.unwrap();
 

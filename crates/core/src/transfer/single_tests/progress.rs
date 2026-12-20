@@ -53,7 +53,10 @@ impl History {
                 total_bytes,
             } => {
                 assert_eq!(transfer_id, id);
-                assert!(matches!(self.states.last(), Some((_, Sending | Receiving))));
+                assert!(matches!(
+                    self.states.last(),
+                    Some((_, Sending { .. } | Receiving))
+                ));
                 self.progress.push((at, transferred_bytes, total_bytes));
             }
             TransferEvent::Incoming(req) => panic!("意外收到入站请求 {req:?}"),
@@ -171,7 +174,7 @@ impl Pair {
     fn assert_completed(&self, since: Instant, terminal_ms: u128, reports: &[(u128, u128, u128)]) {
         assert!(matches!(
             self.sent.state_sequence().as_slice(),
-            [Connecting, Waiting, Sending, Completed]
+            [Connecting, Waiting, Sending { .. }, Completed]
         ));
         assert!(matches!(
             self.received.state_sequence().as_slice(),
@@ -317,7 +320,7 @@ async fn ends() {
                         [
                             Connecting,
                             Waiting,
-                            Sending,
+                            Sending { .. },
                             Cancelled {
                                 by: TransferSide::Sender,
                                 reason: CancelReason::User
@@ -344,7 +347,12 @@ async fn ends() {
                 assert!(
                     matches!(
                         sent.as_slice(),
-                        [Connecting, Waiting, Sending, Failed(Failure::Storage(_))]
+                        [
+                            Connecting,
+                            Waiting,
+                            Sending { .. },
+                            Failed(Failure::Storage(_))
+                        ]
                     ),
                     "{sent:?}"
                 );
@@ -421,6 +429,11 @@ async fn selected() {
             feed.write_all(b"defg").await.unwrap();
             check_bytes(&mut c, b"defg").await;
             pair.finish(id).await;
+            assert!(matches!(
+                pair.sent.state_sequence()[2],
+                Sending { accepted_indices, total_bytes: 7 }
+                    if accepted_indices.as_slice() == [0, 2, 3]
+            ));
             let first = [(0, 3, 7)];
             let both = [(0, 3, 7), (250, 7, 7)];
             let expected: &[_] = if delay == 0 { &first } else { &both };

@@ -75,7 +75,7 @@ impl RecordState {
         match state {
             TransferState::Connecting => Self::Connecting,
             TransferState::Waiting => Self::Waiting,
-            TransferState::Sending => Self::Sending,
+            TransferState::Sending { .. } => Self::Sending,
             TransferState::Receiving => Self::Receiving,
             TransferState::Completed => Self::Completed,
             TransferState::Rejected(reason) => Self::Rejected { reason },
@@ -230,6 +230,16 @@ impl TransferSnapshot {
     pub(crate) fn apply(&mut self, event: TransferEvent) -> Option<Update> {
         match event {
             TransferEvent::State { transfer_id, state } => {
+                let approved = match &state {
+                    TransferState::Sending {
+                        accepted_indices,
+                        total_bytes,
+                    } => Some((
+                        u32::try_from(accepted_indices.len()).unwrap_or(u32::MAX),
+                        *total_bytes,
+                    )),
+                    _ => None,
+                };
                 let record = self
                     .records
                     .iter_mut()
@@ -240,6 +250,10 @@ impl TransferSnapshot {
                 let next = RecordState::from_core(record.direction, state);
                 if record.state == next {
                     return None;
+                }
+                if let Some((accepted_count, total_bytes)) = approved {
+                    record.accepted_count = Some(accepted_count);
+                    record.total_bytes = total_bytes;
                 }
                 if matches!(next, RecordState::Completed) {
                     record.transferred_bytes = record.total_bytes;
@@ -323,7 +337,13 @@ mod tests {
             json!({"kind":"waiting"})
         );
         assert_eq!(
-            mapped(Direction::Send, TransferState::Sending),
+            mapped(
+                Direction::Send,
+                TransferState::Sending {
+                    accepted_indices: vec![0],
+                    total_bytes: 100,
+                },
+            ),
             json!({"kind":"sending"})
         );
         assert_eq!(
@@ -451,7 +471,10 @@ mod tests {
             Some(Update::Changed(_))
         ));
         assert!(matches!(
-            s.apply(state(TransferState::Sending)),
+            s.apply(state(TransferState::Sending {
+                accepted_indices: vec![0],
+                total_bytes: 100,
+            })),
             Some(Update::Changed(_))
         ));
         let p = s.apply(progress(42)).unwrap();
@@ -466,6 +489,29 @@ mod tests {
         assert_eq!((s.sequence, s.records[0].transferred_bytes), (4, 100));
         assert!(s.apply(progress(90)).is_none());
         assert!(s.apply(state(TransferState::Waiting)).is_none());
+    }
+
+    #[test]
+    fn zero_only_approved() {
+        let id = Uuid::from_u128(1);
+        let mut s = sending_snapshot();
+        s.records[0].file_count = 2;
+        s.changed();
+        let state = |state| TransferEvent::State {
+            transfer_id: id,
+            state,
+        };
+        s.apply(state(TransferState::Sending {
+            accepted_indices: vec![1],
+            total_bytes: 0,
+        }))
+        .unwrap();
+        s.apply(state(TransferState::Completed)).unwrap();
+        let r = &s.records[0];
+        assert_eq!(
+            (r.accepted_count, r.total_bytes, r.transferred_bytes),
+            (Some(1), 0, 0)
+        );
     }
 
     #[test]

@@ -163,7 +163,7 @@ pub(super) async fn drive<Fut>(
             Job::Finish(id, items, reply) => {
                 let result = inbox.finish(id, items, std::time::Instant::now());
                 match result {
-                    Ok(total_bytes) => {
+                    Ok((accepted_count, total_bytes)) => {
                         let update = {
                             let mut records = snapshot.lock().expect("传输记录锁已损坏");
                             if let Some(record) = records
@@ -172,6 +172,7 @@ pub(super) async fn drive<Fut>(
                                 .find(|record| record.transfer_id == id)
                             {
                                 record.pending = None;
+                                record.accepted_count = Some(accepted_count);
                                 record.total_bytes = total_bytes;
                             }
                             records.changed()
@@ -275,8 +276,23 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         let snapshot = Mutex::new(TransferSnapshot::default());
         let (reply, result) = oneshot::channel();
+        let mut offered = batch();
+        offered.items.push(OutgoingItem {
+            kind: ItemKind::File {
+                name: "大.bin".into(),
+            },
+            size: 900,
+            source: Box::new(tokio::io::empty()),
+        });
+        offered.items.push(OutgoingItem {
+            kind: ItemKind::File {
+                name: "空.txt".into(),
+            },
+            size: 0,
+            source: Box::new(tokio::io::empty()),
+        });
         tx.send(Job::Start {
-            batch: batch(),
+            batch: offered,
             paths: Vec::new(),
             replaces: None,
             reply,
@@ -299,7 +315,10 @@ mod tests {
                         for state in [
                             TransferState::Connecting,
                             TransferState::Waiting,
-                            TransferState::Sending,
+                            TransferState::Sending {
+                                accepted_indices: vec![0, 2],
+                                total_bytes: 100,
+                            },
                         ] {
                             submit_tx
                                 .send(Job::Event(TransferEvent::State {
@@ -340,7 +359,16 @@ mod tests {
         assert_eq!(updates[0]["records"].as_array().unwrap().len(), 1);
         assert_eq!(updates[0]["records"][0]["state"]["kind"], "connecting");
         assert_eq!(updates[1]["records"][0]["state"]["kind"], "waiting");
+        assert_eq!(updates[1]["records"][0]["acceptedCount"], json!(null));
+        assert_eq!(updates[1]["records"][0]["totalBytes"], "1000");
         assert_eq!(updates[2]["records"][0]["state"]["kind"], "sending");
+        for i in [2, 4] {
+            let r = &updates[i]["records"][0];
+            assert_eq!(
+                json!([r["fileCount"], r["acceptedCount"], r["totalBytes"]]),
+                json!([3, 2, "100"])
+            );
+        }
         assert_eq!(updates[3], json!({"transferId":id,"transferredBytes":"42"}));
         assert_eq!(updates[4]["sequence"], 4);
         assert_eq!(updates[4]["records"][0]["transferredBytes"], "100");

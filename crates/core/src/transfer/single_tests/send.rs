@@ -58,7 +58,10 @@ async fn waits_for_accept_and_receipt() {
         assert_eq!(bytes, input);
         assert_quiet(&mut peer).await;
         seen.extend(states(&mut events, id, 1).await);
-        assert!(matches!(seen.as_slice(), [Connecting, Waiting, Sending]));
+        assert!(matches!(
+            seen.as_slice(),
+            [Connecting, Waiting, Sending { .. }]
+        ));
 
         let ack = packet(&receipt(i));
         write_bytes(&mut peer, &ack[..8]).await;
@@ -68,7 +71,7 @@ async fn waits_for_accept_and_receipt() {
         seen.extend(states(&mut events, id, 1).await);
         assert!(matches!(
             seen.as_slice(),
-            [Connecting, Waiting, Sending, Completed]
+            [Connecting, Waiting, Sending { .. }, Completed]
         ));
         assert_closed(&mut peer).await;
         assert_no_events(&mut events);
@@ -145,14 +148,19 @@ async fn receipt_must_match_and_follow_data() {
                 assert_closed(&mut peer).await;
                 assert!(matches!(
                     states(&mut events, id, 4).await.as_slice(),
-                    [Connecting, Waiting, Sending, Failed(Failure::Io(_))]
+                    [Connecting, Waiting, Sending { .. }, Failed(Failure::Io(_))]
                 ));
             } else {
                 write_bytes(&mut peer, &packet(&receipt(i + 1))).await;
                 assert_cancel(&mut peer, "protocol").await;
                 assert!(matches!(
                     states(&mut events, id, 4).await.as_slice(),
-                    [Connecting, Waiting, Sending, Failed(Failure::Protocol)]
+                    [
+                        Connecting,
+                        Waiting,
+                        Sending { .. },
+                        Failed(Failure::Protocol)
+                    ]
                 ));
             }
         }
@@ -259,7 +267,7 @@ async fn source_eof_cancels_transfer() {
         write_bytes(&mut peer, &packet(&accept(i, 0))).await;
         assert_cancel(&mut peer, "storage").await;
         assert!(matches!(states(&mut events, id, 4).await.as_slice(),
-            [Connecting, Waiting, Sending, Failed(Failure::Storage(e))] if e.kind() == io::ErrorKind::UnexpectedEof));
+            [Connecting, Waiting, Sending { .. }, Failed(Failure::Storage(e))] if e.kind() == io::ErrorKind::UnexpectedEof));
     }).await;
 }
 

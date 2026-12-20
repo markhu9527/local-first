@@ -198,7 +198,7 @@ async fn fallback_once() {
             assert_eq!(incoming_ids, [id]);
             assert!(matches!(
                 tx.as_slice(),
-                [Connecting, Waiting, Sending, Completed]
+                [Connecting, Waiting, Sending { .. }, Completed]
             ));
             assert!(matches!(rx.as_slice(), [Waiting, Receiving, Completed]));
             assert_eq!(counts.snapshot().1, 1);
@@ -283,11 +283,11 @@ async fn no_replay_after_connect() {
                 )),
                 NoReceipt => assert!(matches!(
                     states.as_slice(),
-                    [Connecting, Waiting, Sending, Failed(Failure::Io(_))]
+                    [Connecting, Waiting, Sending { .. }, Failed(Failure::Io(_))]
                 )),
                 Receipt => assert!(matches!(
                     states.as_slice(),
-                    [Connecting, Waiting, Sending, Completed]
+                    [Connecting, Waiting, Sending { .. }, Completed]
                 )),
             }
             if matches!(reply, DropAfterByte | Reject) {

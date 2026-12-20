@@ -128,6 +128,21 @@ export function respondToTransfer(transferId: string, indices: number[]): Promis
   return invoke("transfer_respond", { transferId, indices });
 }
 
+export function receiveChoice(
+  files: readonly OfferedFile[],
+  selected: ReadonlySet<number>,
+): { indices: number[]; all: boolean; mixed: boolean; label: string } {
+  const indices = files.filter((file) => selected.has(file.index)).map((file) => file.index);
+  const all = files.length > 0 && indices.length === files.length;
+  const mixed = indices.length > 0 && indices.length < files.length;
+  return {
+    indices,
+    all,
+    mixed,
+    label: mixed ? `接收 ${indices.length} 个` : "接收",
+  };
+}
+
 export function pendingReceives(records: readonly TransferRecord[]): PendingReceive[] {
   return records.filter(
     (record): record is PendingReceive =>
@@ -197,7 +212,11 @@ export function transferStatus(record: TransferRecord): string | undefined {
     case "sending":
       return `↑ ${sendPercent(record)}%`;
     case "completed":
-      return "已送达";
+      return record.acceptedCount !== null &&
+        record.acceptedCount > 0 &&
+        record.acceptedCount < record.fileCount
+        ? `已送达 ${record.acceptedCount}/${record.fileCount} 个文件`
+        : "已送达";
     case "rejected":
       return {
         declined: "对方已拒绝",

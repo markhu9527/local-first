@@ -87,7 +87,7 @@ impl Observation {
         assert!(
             matches!(
                 (side, &active),
-                (TransferSide::Sender, TransferState::Sending)
+                (TransferSide::Sender, TransferState::Sending { .. })
                     | (TransferSide::Receiver, TransferState::Receiving)
             ),
             "{side:?} 活跃状态错误：{active:?}"

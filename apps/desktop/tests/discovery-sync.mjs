@@ -3430,6 +3430,12 @@ async function assertOfflineLifecycle(fixture, variant) {
   await assertDesktopPair(fixture, variant, aDevice, timeOrigin);
 }
 
+async function respond(cdp, transferId, indices) {
+  return cdp.evaluate(
+    `window.__TAURI_INTERNALS__.invoke("transfer_respond", ${JSON.stringify({ transferId, indices })})`,
+  );
+}
+
 async function assertTransferStartup(fixture) {
   const { app, peer, cdp, packets, goodbyes } = fixture;
   const first = await until(() => packets[0], "A first UDP announcement");
@@ -3438,15 +3444,31 @@ async function assertTransferStartup(fixture) {
   await peerFound(peer);
   peer.send("OFFER");
   assert.notEqual(a.transferPort, 45679);
+  const pending = await until(async () => {
+    const snapshot = await cdp.evaluate("window.__TAURI_INTERNALS__.invoke('transfer_snapshot')");
+    return snapshot.records.length === 1 ? snapshot : undefined;
+  }, "pending receive record");
+  const r = pending.records[0];
+  assert.equal(r.direction, "receive");
+  assert.equal(r.state.kind, "waiting");
+  assert.deepEqual(r.pending.files, [{ index: 0, name: "样本.bin", size: "65539" }]);
+  assert.equal(r.pending.expiresAt - r.startedAt, 60_000);
+  await assert.rejects(respond(cdp, crypto.randomUUID(), []));
+  await assert.rejects(respond(cdp, r.transferId, [1]));
+  await assert.rejects(respond(cdp, r.transferId, [0, 0]));
+  await respond(cdp, r.transferId, []);
+  await assert.rejects(respond(cdp, r.transferId, []));
   assert.deepEqual(JSON.parse(await peer.waitFor("DECLINED", 22_000)), {
     deviceId: a.deviceId,
     address: "127.0.0.1:" + a.transferPort,
     reason: "declined",
   });
-  assert.deepEqual(await cdp.evaluate("window.__TAURI_INTERNALS__.invoke('transfer_snapshot')"), {
-    sequence: 0,
-    records: [],
-  });
+  const ended = await until(async () => {
+    const snapshot = await cdp.evaluate("window.__TAURI_INTERNALS__.invoke('transfer_snapshot')");
+    return snapshot.records[0]?.state?.kind === "rejected" ? snapshot : undefined;
+  }, "declined receive record");
+  assert.deepEqual(ended.records[0].state, { kind: "rejected", reason: "declined" });
+  assert.equal("pending" in ended.records[0], false);
   await cdp.command("Page.enable");
   await cdp.command("Page.addScriptToEvaluateOnNewDocument", {
     source: `(${installProbe.toString()})(false)`,
@@ -3464,7 +3486,7 @@ async function assertTransferStartup(fixture) {
     );
     assert.deepEqual(probe.transfer, {
       active: [1, 1],
-      reads: [{ sequence: 0, records: [] }],
+      reads: [ended],
       nativeListens: 0,
     });
   }

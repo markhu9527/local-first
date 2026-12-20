@@ -4,6 +4,7 @@ use std::net::Ipv4Addr;
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use local_first_core::identity::DeviceIdentity;
 use local_first_core::transfer::{ListenConfig, TransferEvent, TransferService};
@@ -17,17 +18,25 @@ use crate::discovery::DiscoveryState;
 
 mod download;
 mod queue;
+mod receive;
 mod records;
 mod send;
 
+use download::Cleanups;
 use queue::{Job, drive};
+use receive::Inbox;
 use records::TransferSnapshot;
 use send::{enqueue, prepare};
+
+const DOWNLOAD_DIR_ENV: &str = "LOCAL_FIRST_DOWNLOAD_DIR";
+const RESPOND_FAILED: &str = "请求已失效";
+const SAVE_FAILED: &str = "保存失败";
 
 pub(crate) struct TransferRuntime {
     jobs: mpsc::UnboundedSender<Job>,
     task: Mutex<Option<tokio::task::JoinHandle<io::Result<()>>>>,
     snapshot: Arc<Mutex<TransferSnapshot>>,
+    cleanups: Cleanups,
 }
 
 impl TransferRuntime {
@@ -37,6 +46,7 @@ impl TransferRuntime {
         interface: Ipv4Addr,
     ) -> io::Result<NonZeroU16> {
         let snapshot = Arc::new(Mutex::new(TransferSnapshot::default()));
+        let cleanups = Cleanups::default();
         let (jobs, rx) = mpsc::unbounded_channel();
         let events = jobs.clone();
         let service = TransferService::start(
@@ -48,7 +58,11 @@ impl TransferRuntime {
             },
             move |event| match event {
                 TransferEvent::Incoming(request) => {
-                    request.reject();
+                    let started_at = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|elapsed| elapsed.as_millis() as u64)
+                        .unwrap_or(0);
+                    let _ = events.send(Job::Incoming(request, started_at, Instant::now()));
                 }
                 event => {
                     let _ = events.send(Job::Event(event));
@@ -58,7 +72,10 @@ impl TransferRuntime {
         let port = service.port();
         let app_handle = app.handle().clone();
         let drive_snapshot = Arc::clone(&snapshot);
+        let drive_cleanups = Arc::clone(&cleanups);
         let task = tauri::async_runtime::handle().inner().spawn(async move {
+            let mut inbox = Inbox::default();
+            let attention_app = app_handle.clone();
             drive(
                 rx,
                 &drive_snapshot,
@@ -66,14 +83,23 @@ impl TransferRuntime {
                 |update| {
                     crate::page_events::dispatch(&app_handle, update.name(), &update);
                 },
+                &mut inbox,
+                || request_attention(&attention_app),
             )
             .await;
-            service.shutdown().await
+            let shutdown = service.shutdown().await;
+            let mut tasks = {
+                let mut held = drive_cleanups.lock().expect("清理集合锁已损坏");
+                std::mem::take(&mut *held)
+            };
+            while tasks.join_next().await.is_some() {}
+            shutdown
         });
         app.manage(Self {
             jobs,
             task: Mutex::new(Some(task)),
             snapshot,
+            cleanups,
         });
         Ok(port)
     }
@@ -143,6 +169,64 @@ async fn pick_files(app: &tauri::AppHandle) -> Result<Vec<PathBuf>, String> {
 #[tauri::command]
 pub(crate) fn transfer_snapshot(state: State<'_, TransferRuntime>) -> TransferSnapshot {
     state.snapshot.lock().expect("传输记录锁已损坏").clone()
+}
+
+fn request_attention(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(window) = handle.get_webview_window("main") else {
+            return;
+        };
+        if matches!(window.is_focused(), Ok(false)) {
+            let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+        }
+    });
+}
+
+fn download_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    match std::env::var_os(DOWNLOAD_DIR_ENV) {
+        Some(value) if value.is_empty() => Err(SAVE_FAILED.into()),
+        Some(value) => Ok(PathBuf::from(value)),
+        None => app
+            .path()
+            .download_dir()
+            .map_err(|_| SAVE_FAILED.to_string()),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn transfer_respond(
+    app: tauri::AppHandle,
+    state: State<'_, TransferRuntime>,
+    transfer_id: Uuid,
+    indices: Vec<u32>,
+) -> Result<(), String> {
+    let (reply, begun) = oneshot::channel();
+    state
+        .jobs
+        .send(Job::Begin(transfer_id, indices, reply))
+        .map_err(|_| RESPOND_FAILED.to_string())?;
+    let files = begun.await.map_err(|_| RESPOND_FAILED.to_string())??;
+    if files.is_empty() {
+        return Ok(());
+    }
+    let prepared = match download_dir(&app) {
+        Ok(dir) => {
+            let cleanups = Arc::clone(&state.cleanups);
+            tokio::task::spawn_blocking(move || {
+                receive::prepare(&dir, transfer_id, files, cleanups)
+            })
+            .await
+            .unwrap_or_else(|_| Err(io::Error::other(SAVE_FAILED)))
+        }
+        Err(_) => Err(io::Error::other(SAVE_FAILED)),
+    };
+    let (reply, finished) = oneshot::channel();
+    state
+        .jobs
+        .send(Job::Finish(transfer_id, prepared, reply))
+        .map_err(|_| RESPOND_FAILED.to_string())?;
+    finished.await.map_err(|_| RESPOND_FAILED.to_string())?
 }
 
 #[tauri::command]

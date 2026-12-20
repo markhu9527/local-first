@@ -119,7 +119,7 @@ type PeerButtonProps = {
   dropCount?: number;
   onClick: () => void;
   onOpenMenu: (target: DeviceMenuTarget) => void;
-  keyboardMenu: boolean;
+  keyboardMenu: { current: HTMLButtonElement | null };
 };
 
 function PeerButton({
@@ -147,7 +147,7 @@ function PeerButton({
       onClick={onClick}
       onContextMenu={(event) => {
         event.preventDefault();
-        if (keyboardMenu && event.button !== 2) return;
+        if (keyboardMenu.current === event.currentTarget && event.button !== 2) return;
         onOpenMenu({
           deviceId: peer.deviceId,
           trigger: event.currentTarget,
@@ -325,7 +325,7 @@ export function DeviceList({ records }: { records: readonly TransferRecord[] }) 
   const [cancelling, setCancelling] = useState<ReadonlySet<string>>(new Set());
   const cancelPending = useRef(new Set<string>());
   const [menuTarget, setMenuTarget] = useState<DeviceMenuTarget>();
-  const keyboardMenu = useRef(false);
+  const keyboardMenu = useRef<HTMLButtonElement | null>(null);
   const toggleLabel = collapsed ? "展开设备列表" : "收起设备列表";
   const status = snapshot?.status;
   const failed = !!readError || status?.kind === "failed";
@@ -364,7 +364,7 @@ export function DeviceList({ records }: { records: readonly TransferRecord[] }) 
 
   function closeMenu(restoreFocus: boolean) {
     const trigger = menuTarget?.trigger;
-    keyboardMenu.current = false;
+    keyboardMenu.current = null;
     setMenuTarget(undefined);
     if (restoreFocus && trigger?.isConnected && trigger.getClientRects().length > 0)
       trigger.focus();
@@ -374,7 +374,7 @@ export function DeviceList({ records }: { records: readonly TransferRecord[] }) 
     if (menuBlocked) return;
     if (!peers.some((peer) => peer.deviceId === target.deviceId)) return;
     if (!target.trigger.isConnected || target.trigger.getClientRects().length === 0) return;
-    keyboardMenu.current = target.point === undefined;
+    keyboardMenu.current = target.point === undefined ? target.trigger : null;
     selectPeer(target.deviceId);
     setMenuTarget(target);
   }
@@ -423,10 +423,17 @@ export function DeviceList({ records }: { records: readonly TransferRecord[] }) 
     const hidden =
       !menuTarget.trigger.isConnected || menuTarget.trigger.getClientRects().length === 0;
     if (!menuPeer || menuBlocked || hidden) {
-      keyboardMenu.current = false;
+      keyboardMenu.current = null;
       setMenuTarget(undefined);
     }
   }, [menuTarget, menuPeer, menuBlocked, collapsed, shownPage]);
+
+  useEffect(
+    () => () => {
+      keyboardMenu.current = null;
+    },
+    [],
+  );
 
   return (
     <div
@@ -474,7 +481,7 @@ export function DeviceList({ records }: { records: readonly TransferRecord[] }) 
                       }
                       onClick={() => togglePeer(peer.deviceId, Math.floor(index / pinsPerPage))}
                       onOpenMenu={openMenu}
-                      keyboardMenu={keyboardMenu.current}
+                      keyboardMenu={keyboardMenu}
                     />
                     {!collapsed && action && (
                       <button
@@ -572,7 +579,7 @@ export function DeviceList({ records }: { records: readonly TransferRecord[] }) 
                   }
                   onClick={() => togglePeer(peer.deviceId, shownPage)}
                   onOpenMenu={openMenu}
-                  keyboardMenu={keyboardMenu.current}
+                  keyboardMenu={keyboardMenu}
                 />
               ))}
             </fieldset>

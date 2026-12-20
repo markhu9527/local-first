@@ -174,6 +174,33 @@ async function assertUi(fixture, tools, snapshot) {
     })()`);
     await twoFrames(cdp);
   };
+  const sameTickKeyboard = async (selector, key, shiftKey = false) => {
+    const result = await cdp.evaluate(`(() => {
+      const host = document.querySelector(${JSON.stringify(selector)});
+      host?.focus();
+      const keyEvent = new KeyboardEvent("keydown", {
+        key: ${JSON.stringify(key)},
+        shiftKey: ${shiftKey},
+        bubbles: true,
+        cancelable: true,
+      });
+      host?.dispatchEvent(keyEvent);
+      const followEvent = new MouseEvent("contextmenu", {
+        button: 0,
+        clientX: 12,
+        clientY: 12,
+        bubbles: true,
+        cancelable: true,
+      });
+      host?.dispatchEvent(followEvent);
+      return {
+        keyPrevented: keyEvent.defaultPrevented,
+        followPrevented: followEvent.defaultPrevented,
+      };
+    })()`);
+    await twoFrames(cdp);
+    return result;
+  };
   const selectRow = async (deviceId) => {
     const pressed = await cdp.evaluate(
       `document.querySelector('.device-row[data-device-id="${deviceId}"]')?.getAttribute("aria-pressed")`,
@@ -201,6 +228,7 @@ async function assertUi(fixture, tools, snapshot) {
     contextMenu,
     keyOnActive,
     followContext,
+    sameTickKeyboard,
     pointOf,
     selectRow,
   });
@@ -240,7 +268,18 @@ async function assertUi(fixture, tools, snapshot) {
 }
 
 async function openAndDismiss(ctx) {
-  const { cdp, tools, b, peers, publish, contextMenu, keyOnActive, followContext, selectRow } = ctx;
+  const {
+    cdp,
+    tools,
+    b,
+    peers,
+    publish,
+    contextMenu,
+    keyOnActive,
+    followContext,
+    sameTickKeyboard,
+    selectRow,
+  } = ctx;
   const { twoFrames } = tools;
   await cdp.evaluate(
     `document.querySelector('.device-row[data-device-id="${b.deviceId}"]')?.scrollIntoView({ block: "nearest" })`,
@@ -347,6 +386,29 @@ async function openAndDismiss(ctx) {
   ]) {
     assert.deepEqual([key.prevented, key.first.count, key.followUp.count], [true, 1, 1]);
     assert.deepEqual(key.followUp.box, key.first.box);
+  }
+
+  const sameTickCases = [
+    [`.device-row[data-device-id="${b.deviceId}"]`, "F10", true],
+    [`.device-row[data-device-id="${b.deviceId}"]`, "ContextMenu", false],
+    [`.peers .pin[data-device-id="${b.deviceId}"]`, "F10", true],
+    [`.peers .pin[data-device-id="${b.deviceId}"]`, "ContextMenu", false],
+  ];
+  for (const [selector, key, shiftKey] of sameTickCases) {
+    await cdp.evaluate(`document.querySelector(${JSON.stringify(selector)})?.focus()`);
+    await keyOnActive(key, shiftKey);
+    const keyboardOnly = await readMenu(cdp);
+    await keyOnActive("Escape");
+    const sameTick = await sameTickKeyboard(selector, key, shiftKey);
+    const sameTickMenu = await readMenu(cdp);
+    assert.deepEqual(
+      [sameTick.keyPrevented, sameTick.followPrevented, sameTickMenu.count],
+      [true, true, 1],
+    );
+    assert.deepEqual(sameTickMenu.box, keyboardOnly.box);
+    assert.notEqual(sameTickMenu.box?.left, 12);
+    assert.notEqual(sameTickMenu.box?.top, 12);
+    await keyOnActive("Escape");
   }
 }
 

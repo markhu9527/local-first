@@ -388,3 +388,21 @@ node apps/desktop/tests/discovery-sync.mjs <Core 测试程序> --pair-load relea
 ```
 
 本轮仍不能报全部通过：原生拖放、系统多选框、物理键鼠、任务栏闪烁、真实资源管理器定位和真实设备掉线未验。
+
+## 原生项限定尝试
+
+BASE `551611333860e468827f2c379859691804aab749`。未重跑性能或全套模式。探针和日志在 `.superpowers/sdd/file-transfer-t11/`。
+
+### 系统多选与取消
+
+发送实例去掉 `LOCAL_FIRST_TEST_PICK_FILES`，使用本轮临时目录中的 `甲.bin`、`乙.bin`。双 Debug 实例互相发现后，从已选设备页点击「发送文件」。发送按钮变为不可用，说明选择流程已开始。
+
+文件对话框挂在该实例 PID 的 `Local First` 主窗口下，且只有一个 `#32770`。但文件名控件 `AutomationId=1148` 有 3 个 Pane，均无 ValuePattern 和子 Edit；打开、取消分别是 AutomationId `1`、`2` 的 Pane，且这两个 ID 在对话框内各出现 2 次，Pane 也不支持 InvokePattern。按约束放弃 SetValue / Invoke，没有确认选文件，也没有把取消记为通过。未使用预设路径，未核对接收字节。桌面上另有不属于本实例的 `#32770`，未操作。
+
+### CDP 菜单路径
+
+仅向自启 WebView2 发送 `Input.dispatchMouseEvent` 右键，以及 `Input.dispatchKeyEvent` 的 Shift+F10 和菜单键。三次都打开菜单，项目为「发送文件…」「取消发送」「重新发送」。这与 `--menu` 的 JS 合成事件、以及物理键鼠分开记录。
+
+### 仍未验
+
+真实资源管理器拖放、系统多选确认与取消、物理右键和物理 Shift+F10/菜单键、任务栏闪烁、真实资源管理器定位、真实设备掉线。系统多选因控件不唯一且缺少约定的 Value/Invoke 模式而停止。

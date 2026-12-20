@@ -215,9 +215,17 @@ button:focus-visible {
   gap: 5px;
   padding: 2px;
 }
+.device-list li {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
 .device-row {
   display: flex;
-  width: 100%;
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
   min-height: 44px;
   align-items: center;
   gap: 10px;
@@ -226,6 +234,25 @@ button:focus-visible {
   border-radius: 8px;
   background: transparent;
   text-align: left;
+}
+.row-action {
+  display: grid;
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+}
+.row-action:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.retry-icon {
+  width: 14px;
+  height: 14px;
 }
 .device-row:hover {
   background: var(--hover);

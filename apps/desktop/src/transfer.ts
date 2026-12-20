@@ -84,6 +84,46 @@ export function pickAndSend(deviceId: string): Promise<string | null> {
   return invoke<string | null>("transfer_pick_and_send", { deviceId });
 }
 
+export function canRetry(record: TransferRecord): boolean {
+  if (record.direction !== "send") return false;
+  switch (record.state.kind) {
+    case "rejected":
+      return record.state.reason !== "invalid";
+    case "failed":
+    case "cancelled":
+      return true;
+    default:
+      return false;
+  }
+}
+
+export function retryIdsByPeer(records: readonly TransferRecord[]): Map<string, string[]> {
+  const grouped = new Map<string, string[]>();
+  for (const record of records) {
+    if (!canRetry(record)) continue;
+    const ids = grouped.get(record.peer.deviceId);
+    if (ids) ids.push(record.transferId);
+    else grouped.set(record.peer.deviceId, [record.transferId]);
+  }
+  return grouped;
+}
+
+export function retryTransfer(transferId: string): Promise<string> {
+  return invoke<string>("transfer_retry", { transferId });
+}
+
+export async function retryTransfers(ids: readonly string[]): Promise<string[]> {
+  const errors: string[] = [];
+  for (const transferId of ids) {
+    try {
+      await retryTransfer(transferId);
+    } catch (error) {
+      errors.push(String(error));
+    }
+  }
+  return errors;
+}
+
 export function respondToTransfer(transferId: string, indices: number[]): Promise<void> {
   return invoke("transfer_respond", { transferId, indices });
 }

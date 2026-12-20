@@ -8,7 +8,14 @@ import {
   retryDiscovery,
   subscribeDiscovery,
 } from "@/discovery";
-import { latestByPeer, pickAndSend, transferStatus, type TransferRecord } from "@/transfer";
+import {
+  latestByPeer,
+  pickAndSend,
+  retryIdsByPeer,
+  retryTransfers,
+  transferStatus,
+  type TransferRecord,
+} from "@/transfer";
 
 const statusLabels = {
   starting: "正在启动发现服务",
@@ -201,6 +208,23 @@ function revealRow(row: HTMLLIElement | null) {
 
 const sendHint = "先在扫描图或列表中选择设备，也可以把文件直接拖到设备上";
 
+function RetryIcon() {
+  return (
+    <svg
+      className="retry-icon"
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M20 12a8 8 0 1 1-2.34-5.66L20 8.5M20 3.5v5h-5" />
+    </svg>
+  );
+}
+
 function SendIcon() {
   return (
     <svg
@@ -221,11 +245,14 @@ function SendIcon() {
 export function DeviceList({ records }: { records: readonly TransferRecord[] }) {
   const { view, togglePeer, showPage, handleRetry, retrying, retryError } = useDeviceView();
   const latest = latestByPeer(records);
+  const retryIds = retryIdsByPeer(records);
   const { snapshot, selectedId, page, readError } = view;
   const [collapsed, setCollapsed] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string>();
+  const [resending, setResending] = useState<ReadonlySet<string>>(new Set());
   const sendPending = useRef(false);
+  const resendPending = useRef(new Set<string>());
   const toggleLabel = collapsed ? "展开设备列表" : "收起设备列表";
   const status = snapshot?.status;
   const failed = !!readError || status?.kind === "failed";
@@ -254,6 +281,22 @@ export function DeviceList({ records }: { records: readonly TransferRecord[] }) 
     }
   }
 
+  async function handleResend(deviceId: string, ids: readonly string[]): Promise<void> {
+    if (resendPending.current.has(deviceId)) return;
+    const pending = [...ids];
+    resendPending.current.add(deviceId);
+    setResending(new Set(resendPending.current));
+    setSendError(undefined);
+    try {
+      const errors = await retryTransfers(pending);
+      if (errors.length === 1) setSendError(errors[0]);
+      else if (errors.length > 1) setSendError(`${errors[0]}（${errors.length} 笔失败）`);
+    } finally {
+      resendPending.current.delete(deviceId);
+      setResending(new Set(resendPending.current));
+    }
+  }
+
   return (
     <div className="workbench" data-collapsed={collapsed}>
       <aside className="sidebar" aria-label="设备侧栏">
@@ -277,19 +320,34 @@ export function DeviceList({ records }: { records: readonly TransferRecord[] }) 
           {empty && <p className="sidebar-empty">暂无在线设备</p>}
           {peers.length > 0 && (
             <ul className="device-list" aria-label="在线设备">
-              {peers.map((peer, index) => (
-                <li
-                  key={peer.deviceId}
-                  ref={!collapsed && peer.deviceId === selectedId ? revealRow : undefined}
-                >
-                  <PeerButton
-                    peer={peer}
-                    selected={peer.deviceId === selectedId}
-                    transfer={latest.get(peer.deviceId)}
-                    onClick={() => togglePeer(peer.deviceId, Math.floor(index / pinsPerPage))}
-                  />
-                </li>
-              ))}
+              {peers.map((peer, index) => {
+                const ids = retryIds.get(peer.deviceId);
+                return (
+                  <li
+                    key={peer.deviceId}
+                    ref={!collapsed && peer.deviceId === selectedId ? revealRow : undefined}
+                  >
+                    <PeerButton
+                      peer={peer}
+                      selected={peer.deviceId === selectedId}
+                      transfer={latest.get(peer.deviceId)}
+                      onClick={() => togglePeer(peer.deviceId, Math.floor(index / pinsPerPage))}
+                    />
+                    {ids?.length ? (
+                      <button
+                        className="row-action"
+                        type="button"
+                        title="重新发送"
+                        aria-label="重新发送"
+                        disabled={resending.has(peer.deviceId)}
+                        onClick={() => handleResend(peer.deviceId, ids)}
+                      >
+                        <RetryIcon />
+                      </button>
+                    ) : null}
+                  </li>
+                );
+              })}
             </ul>
           )}
         </div>

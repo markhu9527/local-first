@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  canRetry,
   latestByPeer,
   mergeTransfer,
   pendingReceives,
   pickAndSend,
   respondToTransfer,
+  retryIdsByPeer,
+  retryTransfers,
   secondsLeft,
   subscribeTransfers,
   transferStatus,
@@ -235,6 +238,88 @@ test("respondUsesIndices", async () => {
       ["transfer_respond", { transferId: "a", indices: [7, 2] }],
       ["transfer_respond", { transferId: "b", indices: [] }],
     ]);
+  } finally {
+    globalThis.window = originalWindow;
+  }
+});
+
+test("retryScopeByDevice", () => {
+  const r = snapshot(1, "42").records[0];
+  const cases = [
+    [{ kind: "rejected", reason: "declined" }, true],
+    [{ kind: "rejected", reason: "timeout" }, true],
+    [{ kind: "rejected", reason: "busy" }, true],
+    [{ kind: "rejected", reason: "invalid" }, false],
+    [{ kind: "cancelled", by: "local", reason: "user" }, true],
+    [{ kind: "cancelled", by: "peer", reason: "user" }, true],
+    [{ kind: "cancelled", by: "peer", reason: "shutdown" }, true],
+    [{ kind: "failed", reason: "connect" }, true],
+    [{ kind: "failed", reason: "storage" }, true],
+    [{ kind: "failed", reason: "peerStorage" }, true],
+    [{ kind: "failed", reason: "io" }, true],
+    [{ kind: "failed", reason: "protocol" }, true],
+    [{ kind: "failed", reason: "decisionTimeout" }, true],
+    [{ kind: "failed", reason: "decisionDropped" }, true],
+    [{ kind: "failed", reason: "unknown" }, true],
+    [{ kind: "connecting" }, false],
+    [{ kind: "waiting" }, false],
+    [{ kind: "sending" }, false],
+    [{ kind: "receiving" }, false],
+    [{ kind: "completed" }, false],
+  ];
+  for (const [state, allowed] of cases) {
+    assert.equal(canRetry({ ...r, state }), allowed);
+    assert.equal(canRetry({ ...r, direction: "receive", state }), false);
+  }
+  const a = r.peer.deviceId;
+  const b = "B".repeat(52);
+  const records = [
+    { ...r, transferId: "a1", state: { kind: "rejected", reason: "declined" } },
+    { ...r, transferId: "a2", state: { kind: "cancelled", by: "local", reason: "user" } },
+    { ...r, transferId: "a3", state: { kind: "failed", reason: "connect" } },
+    {
+      ...r,
+      transferId: "recv",
+      direction: "receive",
+      state: { kind: "rejected", reason: "declined" },
+    },
+    { ...r, transferId: "run", state: { kind: "sending" } },
+    { ...r, transferId: "done", state: { kind: "completed" } },
+    {
+      ...r,
+      transferId: "b1",
+      peer: { ...r.peer, deviceId: b },
+      state: { kind: "rejected", reason: "busy" },
+    },
+  ];
+  assert.deepEqual(
+    retryIdsByPeer(records),
+    new Map([
+      [a, ["a1", "a2", "a3"]],
+      [b, ["b1"]],
+    ]),
+  );
+  assert.equal(latestByPeer(records).get(a).state.kind, "completed");
+});
+
+test("retryContinuesAfterError", async () => {
+  const originalWindow = globalThis.window;
+  const calls = [];
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke(command, args) {
+        calls.push([command, args]);
+        if (args.transferId === "a1") return Promise.reject("无法读取「空.txt」");
+        return Promise.resolve(`new-${args.transferId}`);
+      },
+    },
+  };
+  try {
+    assert.deepEqual(await retryTransfers(["a1", "a2", "a3"]), ["无法读取「空.txt」"]);
+    assert.deepEqual(
+      calls,
+      ["a1", "a2", "a3"].map((transferId) => ["transfer_retry", { transferId }]),
+    );
   } finally {
     globalThis.window = originalWindow;
   }

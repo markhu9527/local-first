@@ -74,6 +74,7 @@ fn peer_child() {
                 "{PREFIX}SNAPSHOT {}",
                 serde_json::to_string(&service.snapshot()).unwrap()
             ),
+            "OFFER" => transfer_process::offer_declined(&identity, &service),
             "STOP" => break,
             command => {
                 let id = command

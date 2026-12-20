@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
+import { writeFileSync } from "node:fs";
 import {
   access,
   mkdir,
@@ -27,7 +28,19 @@ const group = "239.255.42.99";
 const discoveryPort = "LOCAL_FIRST_DISCOVERY_LOOPBACK_PORT";
 const faultDirectory = "LOCAL_FIRST_DISCOVERY_FAULT_DIR";
 const networkStateFile = "LOCAL_FIRST_DISCOVERY_NETWORK_STATE_FILE";
-const devUrl = `http://${loopback}:1420`;
+const testDevPortEnv = "LOCAL_FIRST_TEST_DEV_PORT";
+const defaultDevPort = 1420;
+
+function parseTestDevPort(value) {
+  if (value === undefined || value === "") return defaultDevPort;
+  assert.match(String(value), /^[1-9][0-9]{0,4}$/u, `${testDevPortEnv} must be a port number`);
+  const port = Number(value);
+  assert.ok(port >= 1 && port <= 65535, `${testDevPortEnv} must be a port number`);
+  return port;
+}
+
+const devPort = parseTestDevPort(process.env[testDevPortEnv]);
+const devUrl = `http://${loopback}:${devPort}`;
 const releaseOrigin = "http://tauri.localhost";
 const pollIntervalMs = 35;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
@@ -194,10 +207,17 @@ async function ipv4ListenersFor(pid) {
     .map((parts) => parts[1]);
 }
 
-async function assertNoTransferListener(pid) {
-  const listeners = await ipv4ListenersFor(pid);
-  console.log("T13 desktop listeners", JSON.stringify({ pid, listeners }));
-  assert.deepEqual(listeners, [], `native desktop ${pid} TCP listeners`);
+async function transferPortOf(pid, host = loopback) {
+  const listeners = await until(async () => {
+    const found = await ipv4ListenersFor(pid);
+    return found.length ? found : undefined;
+  }, `desktop ${pid} TCP listener`);
+  assert.equal(listeners.length, 1, `desktop ${pid} TCP listeners`);
+  const match = new RegExp(`^${host.replaceAll(".", "\\.")}:([0-9]+)$`, "u").exec(listeners[0]);
+  assert.ok(match, `desktop ${pid} listener ${listeners[0]}`);
+  const port = Number(match[1]);
+  assert.ok(Number.isInteger(port) && port >= 1 && port <= 65535, `desktop ${pid} transfer port`);
+  return port;
 }
 
 async function assertCdpListener(app, listener) {
@@ -265,7 +285,9 @@ function launchPeer(peerExe, port, identityDir) {
   lines.on("line", (line) => {
     if (!line.startsWith(prefix)) return;
     const [tag, ...parts] = line.slice(prefix.length).split(" ");
-    messages.push({ tag, payload: parts.join(" "), observedAt: performance.now() });
+    const payload = parts.join(" ");
+    if (tag === "WAITING") proc.instanceId = payload;
+    messages.push({ tag, payload, observedAt: performance.now() });
   });
   proc.child.stdin.on("error", (error) => {
     proc.error = error;
@@ -1675,19 +1697,29 @@ function launchDesktop(profile, debugPort, discoveryEnv = {}, variant = "debug-e
   const desktopPath = variant === "release" ? releaseExecutable : executable;
   const dev = variant === "dev";
   const launchedAt = performance.now();
-  const app = launch(
-    dev ? "cmd.exe" : desktopPath,
-    dev ? ["/d", "/s", "/c", "pnpm tauri dev"] : [],
-    {
-      [discoveryPort]: undefined,
-      [faultDirectory]: undefined,
-      [networkStateFile]: undefined,
-      ...discoveryEnv,
-      LOCAL_FIRST_IDENTITY_DIR: join(profile, "identity-a"),
-      WEBVIEW2_USER_DATA_FOLDER: profile,
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=${loopback} --remote-debugging-port=${debugPort}`,
-    },
-  );
+  let devCommand = "pnpm tauri dev";
+  if (dev && devPort !== defaultDevPort) {
+    const configPath = join(profile, "tauri-dev-port.json");
+    writeFileSync(
+      configPath,
+      `${JSON.stringify({
+        build: {
+          devUrl,
+          beforeDevCommand: `pnpm dev --port ${devPort}`,
+        },
+      })}\n`,
+    );
+    devCommand = `pnpm tauri dev --config "${configPath}"`;
+  }
+  const app = launch(dev ? "cmd.exe" : desktopPath, dev ? ["/d", "/s", "/c", devCommand] : [], {
+    [discoveryPort]: undefined,
+    [faultDirectory]: undefined,
+    [networkStateFile]: undefined,
+    ...discoveryEnv,
+    LOCAL_FIRST_IDENTITY_DIR: join(profile, "identity-a"),
+    WEBVIEW2_USER_DATA_FOLDER: profile,
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=${loopback} --remote-debugging-port=${debugPort}`,
+  });
   app.stdout = "";
   app.child.stdout.setEncoding("utf8").on("data", (chunk) => {
     app.stdout = (app.stdout + chunk).slice(-12_000);
@@ -1928,9 +1960,9 @@ async function withDiscoveryFixture(
   { fault, recovery = false, acceptance, sameIdentity = false } = {},
 ) {
   if (acceptance) {
-    const vite = await tcpListeners(1420);
-    console.log("T07 TCP 1420 before launch", JSON.stringify(vite));
-    if (acceptance !== "debug-exe") assert.deepEqual(vite, [], "TCP 1420 already occupied");
+    const vite = await tcpListeners(devPort);
+    console.log(`T07 TCP ${devPort} before launch`, JSON.stringify(vite));
+    if (acceptance !== "debug-exe") assert.deepEqual(vite, [], `TCP ${devPort} already occupied`);
   }
   const debugPort = await freeDebugPort();
   const temp = await realpath(tmpdir());
@@ -2031,6 +2063,8 @@ async function withDiscoveryFixture(
     } else {
       cdp = await attach(app, debugPort);
     }
+    const aPort = await transferPortOf(desktopPid);
+    const cPorts = new Map();
     let recoveryFixture;
     if (newNetwork) {
       assert.notEqual(newNetwork.port, port);
@@ -2068,11 +2102,22 @@ async function withDiscoveryFixture(
       desktopDeadline,
       startPeer,
       waiting,
+      aPort,
+      cPorts,
     });
     await access(join(profile, "identity-a", "ed25519.pk8"));
+    const peerInstances = new Set([...peers].map((entry) => entry.instanceId).filter(Boolean));
     for (const { port, packets, goodbyes } of newNetwork ? [network, newNetwork] : [network]) {
       await access(join(peerDir(port), "ed25519.pk8"));
-      for (const { wire } of [...packets, ...goodbyes]) {
+      for (const { wire } of packets) {
+        const msg = JSON.parse(wire);
+        if (peerInstances.has(msg.instanceId)) {
+          assert.equal(Object.hasOwn(msg, "transferPort"), false);
+        } else {
+          assert.equal(msg.transferPort, cPorts.get(msg.instanceId) ?? aPort);
+        }
+      }
+      for (const { wire } of goodbyes) {
         assert.equal(Object.hasOwn(JSON.parse(wire), "transferPort"), false);
       }
     }
@@ -2105,7 +2150,7 @@ async function withDiscoveryFixture(
           JSON.stringify({ stdout: app.stdout, stderr: app.stderr }),
         );
       try {
-        const vite = await tcpListeners(1420);
+        const vite = await tcpListeners(devPort);
         const cdpListeners = await tcpListeners(debugPort);
         const udp = await netstat("udp");
         const peerExits = [...peers].map((peer) => ({ pid: peer.child.pid, exit: peer.exit }));
@@ -2131,7 +2176,7 @@ async function withDiscoveryFixture(
           peerExits.every(({ exit }) => exit),
           "B process still running after cleanup",
         );
-        if (acceptance !== "debug-exe") assert.deepEqual(vite, [], "TCP 1420 after cleanup");
+        if (acceptance !== "debug-exe") assert.deepEqual(vite, [], `TCP ${devPort} after cleanup`);
       } catch (error) {
         cleanupErrors.push(error);
       }
@@ -2164,6 +2209,7 @@ async function assertProductionMonitor(temp) {
     assert.equal(page.name, snapshot.localName);
     const pid = app.child.pid;
     await assertDesktopAndLoopback(pid, debugPort);
+    await transferPortOf(pid, "0.0.0.0");
     const threads = await discoveryThreads(pid);
     assert.equal(threads.monitor.length, 1);
     const endpoints = udpEndpoints(await netstat("udp"), pid, 45678);
@@ -2948,7 +2994,9 @@ async function assertDesktopPair(fixture, variant, aDevice, timeOrigin) {
         assert.ok(ready <= deadline, `${label} exceeded the startup deadline`);
         const cDevice = first.device;
         assert.notEqual(cDevice.deviceId, aDevice.deviceId);
-        assert.equal(Object.hasOwn(JSON.parse(first.wire), "transferPort"), false);
+        const cPort = await transferPortOf(pid);
+        fixture.cPorts.set(cDevice.instanceId, cPort);
+        assert.equal(JSON.parse(first.wire).transferPort, cPort);
         const remaining = Math.max(0, ready + 5000 - performance.now());
         const [onA, onC] = await Promise.all([
           observeRendered(aCdp, timeOrigin, [cDevice], "发现中", remaining),
@@ -2978,8 +3026,9 @@ async function assertDesktopPair(fixture, variant, aDevice, timeOrigin) {
         const cdpListener = await assertDesktopAndLoopback(pid, debugPort);
         await assertCdpListener(app, cdpListener);
         await assertSingleEndpoint(pid, port, label);
-        await assertNoTransferListener(aPid);
-        await assertNoTransferListener(pid);
+        const aTransferPort = await transferPortOf(aPid);
+        const cTransferPort = fixture.cPorts.get(cDevice.instanceId);
+        assert.equal(aTransferPort, fixture.aPort);
         proof = {
           label,
           desktop: app.desktop,
@@ -2995,7 +3044,7 @@ async function assertDesktopPair(fixture, variant, aDevice, timeOrigin) {
           onC,
           aSnapshot,
           cSnapshot,
-          nativeListeners: [],
+          nativeListeners: [`${loopback}:${aTransferPort}`, `${loopback}:${cTransferPort}`],
         };
       } catch (error) {
         console.error(`T13 desktop ${label} pid=${pid}`, error);
@@ -3056,7 +3105,7 @@ async function assertOfflineLifecycle(fixture, variant) {
   const [initialSnapshot, firstA, vite, owned] = await Promise.all([
     readSnapshot(cdp),
     until(() => packets[0], "initial A announcement", 5000),
-    tcpListeners(1420),
+    tcpListeners(devPort),
     ownedProcesses(app),
   ]);
   const aDevice = firstA.device;
@@ -3096,13 +3145,13 @@ async function assertOfflineLifecycle(fixture, variant) {
   } else {
     assert.deepEqual(
       vite.map(({ address }) => address),
-      [`${loopback}:1420`],
+      [`${loopback}:${devPort}`],
     );
     if (variant === "dev") assert.equal(viteOwners.length, 1, "Vite belongs to this dev launch");
   }
   const cdpListener = await assertDesktopAndLoopback(desktopPid, debugPort);
   await assertCdpListener(app, cdpListener);
-  await assertNoTransferListener(desktopPid);
+  assert.equal(await transferPortOf(desktopPid), fixture.aPort);
   await assertSingleEndpoint(desktopPid, port);
 
   const b0 = await discoverLifecyclePeer(fixture, {
@@ -3290,6 +3339,30 @@ async function assertOfflineLifecycle(fixture, variant) {
   await assertDesktopPair(fixture, variant, aDevice, timeOrigin);
 }
 
+async function assertTransferStartup(fixture) {
+  const { app, peer, cdp, packets, goodbyes } = fixture;
+  const first = await until(() => packets[0], "A first UDP announcement");
+  const a = JSON.parse(first.wire);
+  peer.send("GO");
+  await peerFound(peer);
+  peer.send("OFFER");
+  assert.notEqual(a.transferPort, 45679);
+  assert.deepEqual(JSON.parse(await peer.waitFor("DECLINED", 22_000)), {
+    deviceId: a.deviceId,
+    address: "127.0.0.1:" + a.transferPort,
+    reason: "declined",
+  });
+  cdp.close();
+  await stopDesktop(app);
+  await until(() => goodbyes.some((g) => g.instanceId === a.instanceId), "A goodbye", 2000);
+  assert.deepEqual(await tcpListeners(a.transferPort), []);
+  const rebound = createServer();
+  rebound.listen(a.transferPort, loopback);
+  await once(rebound, "listening", { signal: AbortSignal.timeout(3000) });
+  rebound.close();
+  await once(rebound, "close", { signal: AbortSignal.timeout(3000) });
+}
+
 async function main() {
   assert.equal(process.platform, "win32", "this acceptance test uses Windows and WebView2");
   const [, , peerExe, mode, variant, ...extra] = process.argv;
@@ -3298,8 +3371,9 @@ async function main() {
       !extra.length &&
       (mode === "--acceptance"
         ? ["dev", "release", "debug-exe"].includes(variant)
-        : variant === undefined && [undefined, "--retry", "--recovery"].includes(mode)),
-    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--retry|--recovery|--acceptance <dev|release|debug-exe>]",
+        : variant === undefined &&
+          [undefined, "--retry", "--recovery", "--transfer"].includes(mode)),
+    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--retry|--recovery|--acceptance <dev|release|debug-exe>]",
   );
   await access(peerExe);
   if (variant !== "dev") await access(variant === "release" ? releaseExecutable : executable);
@@ -3317,6 +3391,17 @@ async function main() {
   } else if (mode === "--recovery") {
     await withDiscoveryFixture(peerExe, assertNetworkRecovery, { recovery: true });
     console.log("T06 WebView2 discovery recovery passed");
+  } else if (mode === "--transfer") {
+    const occupier = createServer();
+    occupier.listen(45679, loopback);
+    await once(occupier, "listening", { signal: AbortSignal.timeout(3000) });
+    try {
+      await withDiscoveryFixture(peerExe, assertTransferStartup);
+      console.log("T01 desktop transfer passed");
+    } finally {
+      occupier.close();
+      await once(occupier, "close", { signal: AbortSignal.timeout(3000) });
+    }
   } else {
     await withDiscoveryFixture(peerExe, assertDiscoverySync);
     await withDiscoveryFixture(peerExe, assertSameIdentityFiltered, { sameIdentity: true });

@@ -86,7 +86,7 @@ Core 从 UDP 数据报取得来源 IPv4，为当前实例的每个来源分别�
 
 | `type` | 附加字段 |
 | --- | --- |
-| `announce` | 必填 `displayName` 和 `platform`。传输服务运行时附带实际监听的 TCP 端口 `transferPort`，取值为 1 至 65535 的整数。桌面应用不启动传输服务，省略该字段。 |
+| `announce` | 必填 `displayName` 和 `platform`。传输服务运行时附带实际监听的 TCP 端口 `transferPort`，取值为 1 至 65535 的整数。桌面应用启动传输服务后公告该端口；未启动传输服务的对端仍可省略该字段。 |
 | `goodbye` | 无 |
 
 **设备 ID** 由 Core 对公钥的完整 SubjectPublicKeyInfo DER 计算 SHA-256，再用 RFC 4648 Base32 大写、无填充编码得到，共 52 个字符。`displayName` 由平台显示名和设备 ID 前 4 位组成，如 `Windows · K7QD`。前缀可能重复。
@@ -135,11 +135,11 @@ flowchart TB
     Start -->|失败| Failed["显示故障原因，允许重试"]
 ```
 
-换网时不发送 `goodbye`，旧网络中的对端按超时规则移除本机。网络恢复后，Windows 会自动重建监听。发现失败时，点击重试会调用 `discovery_retry`，请求完成前禁用按钮。若服务已恢复或仍无网络配置，命令直接返回当前快照。
+换网时不发送 `goodbye`，旧网络中的对端按超时规则移除本机。网络恢复后，Windows 会自动重建监听，公告仍带启动时取得的传输端口。离线期间传输服务保持运行。发现失败时，点击重试会调用 `discovery_retry`，请求完成前禁用按钮。若服务已恢复或仍无网络配置，命令直接返回当前快照。
 
 ## 验证范围
 
-Windows 本机回环组播测试中，桌面进程与独立的 Core 对端通过 v2 双向发现。每种运行方式下，对端在同一身份目录启动 3 次，设备 ID 和名称保持不变，实例 UUID 每次更新。桌面公告均省略传输端口。
+Windows 本机回环组播测试中，桌面进程与独立的 Core 对端通过 v2 双向发现。每种运行方式下，对端在同一身份目录启动 3 次，设备 ID 和名称保持不变，实例 UUID 每次更新。桌面公告带实际传输端口；独立 Core 对端未启动传输服务时仍省略该字段。
 
 | 运行方式 | 双方就绪至彼此可见（3 次中最慢） | 下线通知至页面移除 | 异常退出前末次公告至页面移除 |
 | --- | ---: | ---: | ---: |
@@ -151,7 +151,7 @@ Core 通过了 512 字节边界、非法报文不续期、同身份过滤、实�
 
 WebView2 验证了同身份的两个进程互相过滤且都能发现第三台设备、同名选择、跨页高亮、六种图标和未知平台回退。页面刷新、故障重试和模拟换网恢复均通过，稳定心跳期间没有额外的快照请求或变更事件。
 
-在仓库根目录执行 `cargo test --locked -p local-first-core --lib discovery::` 可复验 Core。Windows 桌面验收脚本以 `cargo test --locked -p local-first-core --lib --no-run` 输出的测试程序路径为首个参数，用 `--acceptance` 选择 `dev`、`debug-exe` 或 `release`。`--retry` 和 `--recovery` 可分别复验故障重试与模拟网络恢复。
+在仓库根目录执行 `cargo test --locked -p local-first-core --lib discovery::` 可复验 Core。Windows 桌面验收脚本以 `cargo test --locked -p local-first-core --lib --no-run` 输出的测试程序路径为首个参数，用 `--acceptance` 选择 `dev`、`debug-exe` 或 `release`。`--retry` 和 `--recovery` 可分别复验故障重试与模拟网络恢复。`--transfer` 复验传输端口公告、入站拒绝和退出后端口释放。默认开发端口仍是 `1420`。若该端口被系统排除，可设置 `LOCAL_FIRST_TEST_DEV_PORT` 为可用端口；外部 Vite 使用同一端口，Debug 构建通过 `TAURI_CONFIG` 覆盖 `build.devUrl`。
 
 **尚未实机验证**的场景包括断开外网后的真实局域网双机发现与离线移除、物理多网卡去重与换网、断网重连、休眠唤醒，以及 Windows 与 macOS、麒麟 V10 的互通。macOS 还需验证拒绝本地网络权限后重新授权能否恢复发现。
 

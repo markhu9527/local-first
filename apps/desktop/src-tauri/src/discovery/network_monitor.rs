@@ -75,6 +75,13 @@ impl NetworkSample {
         }
     }
 
+    fn discovery_config(&self, initial: DiscoveryConfig) -> Option<DiscoveryConfig> {
+        self.config.map(|config| DiscoveryConfig {
+            transfer_port: initial.transfer_port,
+            ..config
+        })
+    }
+
     fn multicast_interfaces(&self) -> Vec<Ipv4Addr> {
         if self.adapters.is_empty() {
             return self.config.iter().map(|config| config.interface).collect();
@@ -346,8 +353,10 @@ impl NetworkMonitor {
                             break;
                         }
                         if let Some(sample) = &previous {
-                            runtime
-                                .apply_network_change(sample.config, sample.multicast_interfaces());
+                            runtime.apply_network_change(
+                                sample.discovery_config(initial),
+                                sample.multicast_interfaces(),
+                            );
                         } else {
                             let _ = runtime.service.start(initial);
                         }
@@ -513,6 +522,24 @@ mod tests {
             assert_eq!(saved.config, Some(DiscoveryConfig::loopback(45173)));
             assert_eq!(saved.last_wake, Some(7));
         }
+    }
+
+    #[test]
+    fn sample_preserves_tcp_port() {
+        let initial = DiscoveryConfig {
+            transfer_port: std::num::NonZeroU16::new(51001),
+            ..DiscoveryConfig::loopback(45173)
+        };
+        let offline = parse_loopback_sample("offline 1").unwrap();
+        let online = parse_loopback_sample("online 45174 2").unwrap();
+        assert_eq!(offline.discovery_config(initial), None);
+        assert_eq!(
+            online.discovery_config(initial),
+            Some(DiscoveryConfig {
+                port: 45174,
+                ..initial
+            })
+        );
     }
 
     #[test]

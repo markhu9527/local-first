@@ -2,6 +2,7 @@
 
 mod discovery;
 mod page_events;
+mod transfer;
 
 #[tauri::command]
 fn core_version() -> &'static str {

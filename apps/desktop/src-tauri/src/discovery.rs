@@ -69,12 +69,17 @@ fn identity_dir(
 
 pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let port = std::env::var_os(LOOPBACK_PORT_ENV);
-    let config = parse_discovery_config(port.as_deref())?;
+    let mut config = parse_discovery_config(port.as_deref())?;
     let dir = identity_dir(std::env::var_os(IDENTITY_DIR_ENV).as_deref(), || {
         app.path().app_local_data_dir()
     })?;
     let identity = DeviceIdentity::load_or_create(&dir)
         .map_err(|error| format!("无法加载设备身份（{}）：{error}", dir.display()))?;
+    config.transfer_port = Some(crate::transfer::TransferRuntime::start(
+        app,
+        &identity,
+        config.interface,
+    )?);
     let app_handle = app.handle().clone();
     let service = DiscoveryService::new(&identity, move |snapshot| {
         crate::page_events::dispatch(&app_handle, "discovery-changed", &snapshot);
@@ -127,9 +132,10 @@ pub(crate) fn discovery_retry(state: State<'_, DiscoveryState>) -> DiscoverySnap
 }
 
 pub(crate) fn on_run_event(app: &tauri::AppHandle, event: RunEvent) {
-    if matches!(event, RunEvent::Exit)
-        && let Some(state) = app.try_state::<DiscoveryState>()
-    {
+    if !matches!(event, RunEvent::Exit) {
+        return;
+    }
+    if let Some(state) = app.try_state::<DiscoveryState>() {
         #[cfg(windows)]
         {
             let monitor = state
@@ -147,6 +153,11 @@ pub(crate) fn on_run_event(app: &tauri::AppHandle, event: RunEvent) {
             .expect("设备发现服务锁已损坏")
             .service
             .stop();
+    }
+    if let Some(transfer) = app.try_state::<crate::transfer::TransferRuntime>()
+        && let Err(error) = transfer.shutdown()
+    {
+        eprintln!("无法停止传输服务：{error}");
     }
 }
 

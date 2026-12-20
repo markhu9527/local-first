@@ -1,7 +1,7 @@
 use super::*;
 use crate::transfer::{
-    IncomingItem, Item, ItemKind, ListenConfig, OutgoingItem, TransferEvent, TransferService,
-    TransferState::*,
+    IncomingItem, Item, ItemKind, ListenConfig, OutgoingItem, RejectReason, TransferEvent,
+    TransferService, TransferState::*,
 };
 use std::net::TcpListener;
 use std::process::ExitStatus;
@@ -290,4 +290,70 @@ fn discovered_roundtrip() {
     );
     discovery.stop();
     drop(transfer);
+}
+
+pub(super) fn offer_declined(identity: &DeviceIdentity, discovery: &DiscoveryService) {
+    let snapshot = discovery.snapshot();
+    let [peer] = snapshot.peers.as_slice() else {
+        panic!("预期仅有一个对端，收到 {:?}", snapshot.peers);
+    };
+    let target = peer.device_id.clone();
+    let addrs = discovery.transfer_candidates(&target);
+    assert_eq!(addrs.len(), 1);
+    let addr = addrs[0];
+    assert_eq!(*addr.ip(), Ipv4Addr::LOCALHOST);
+
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let (tx, mut events) = unbounded_channel();
+    let transfer = TransferService::start(
+        rt.handle(),
+        identity,
+        ListenConfig {
+            interface: Ipv4Addr::LOCALHOST,
+            port: 0,
+        },
+        move |event| {
+            tx.send(event).unwrap();
+        },
+    )
+    .unwrap();
+    let item = OutgoingItem {
+        kind: ItemKind::File {
+            name: "样本.bin".into(),
+        },
+        size: 65_539,
+        source: Box::new(io::Cursor::new(sample())),
+    };
+    run_transfer(&rt, async {
+        let id = transfer
+            .send_candidates(&target, addrs, vec![item])
+            .await
+            .unwrap();
+        let mut states = Vec::new();
+        loop {
+            match events.recv().await.unwrap() {
+                TransferEvent::State { transfer_id, state } => {
+                    assert_eq!(transfer_id, id);
+                    let done = matches!(
+                        state,
+                        Rejected(_) | Failed(_) | Completed | Cancelled { .. }
+                    );
+                    states.push(state);
+                    if done {
+                        break;
+                    }
+                }
+                _ => panic!("发送端只应收到状态事件"),
+            }
+        }
+        assert!(matches!(
+            states.as_slice(),
+            [Connecting, Waiting, Rejected(RejectReason::Declined)]
+        ));
+    });
+    rt.block_on(transfer.shutdown()).unwrap();
+    println!(
+        "{PREFIX}DECLINED {}",
+        json!({"deviceId":target,"address":addr.to_string(),"reason":"declined"})
+    );
 }

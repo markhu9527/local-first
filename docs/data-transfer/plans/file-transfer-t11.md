@@ -289,3 +289,41 @@ git add -- docs/data-transfer/plans/file-transfer-t11.md docs/data-transfer/READ
 git diff --cached --check
 git commit -m "docs: 记录 Windows 本机文件传输验收结果与边界"
 ```
+
+## 本轮验收记录
+
+环境：Windows 11 专业版 10.0.26300 x64，i9-13900K，Node v22.22.2，pnpm 10.33.0，rustc/cargo 1.100.1，WebView2 159.0.4402.72。BASE `0f75117ec1b3fa484e145833954589a4ac1c36ed`。测试端口 `LOCAL_FIRST_TEST_DEV_PORT=15680`，`CARGO_BUILD_JOBS=3`。临时目录在 C: NTFS。未改系统端口、WinNAT 或默认 1420。
+
+提交：`82f8c3c` 双桌面场景，`0e5fbb2` Release 负载计量，`8477208` 两种读法对照，`78175d3` 夹具格式。本记录随文档提交写入。
+
+### 总清单四项
+
+1. 双实例自动化：`--pair-flow` 两次完整通过，输出 `T11 desktop flows passed (debug-exe)`。覆盖撤回、拒绝后重发与重名、60 秒超时、双向重叠、双方在途取消、模拟换网后清表仍可取消、移走后两处入口提示。发现与既有传输回归在 Debug/Release 下通过。
+2. Release 1 GiB：`--pair-load release` 两次通过。第二次 A→B 吞吐 916.5 / 952.8 / 953.8 MiB/s，B→A 943.0 / 955.5 / 973.2 MiB/s，双向各约 750.1 MiB/s。主进程工作集约 28–31 MiB。进度约 4 Hz，相邻间隔约 250 ms，进度事件约 80–85 字节，单向完整快照 4 次。`paired_read` 显示本机 Tokio 读法慢于同步 Direct，但两者都高于千兆线速约 119 MiB/s。
+3. Windows 手动验收：自动化与受控 CDP 已覆盖的项目见下表。真实资源管理器拖放、系统多选框、物理按键、任务栏闪烁、真实资源管理器定位和真实设备掉线未观察。
+4. 仓库检查：Node 29 项、前端构建、format、lint、`cargo test --workspace --locked`、fmt、clippy、Core 独立编译和依赖树均完成。桌面 52 通过，`transfer_read` 1 通过 / 1 ignored，Core 168 通过 / 4 ignored。clippy 仍只有 `peers.rs` 两处既有 `cloned_ref_to_slice_refs` 警告。
+
+本轮不能报全部通过，因为手动验收中的原生项仍未验证。
+
+### Windows 手动验收
+
+| 项 | 本机实测 | 自动化覆盖 | 原生未验与原因 |
+| --- | --- | --- | --- |
+| 1 拖放 | 未做 | `--drop` 合成 `file-drag`；Rust 覆盖 125%/150% 换算 | 禁止驱动用户桌面，未做真实资源管理器拖放和实机 DPI |
+| 2 发送与菜单 | 未开系统窗口 | `--send`、`--menu` 预置路径、CDP 与合成事件 | 未移除 `LOCAL_FIRST_TEST_PICK_FILES` 打开系统多选框；物理右键、Shift+F10、菜单键和窗口切换未观察 |
+| 3 接收与超时 | `--pair-flow` 实测超时 60010 ms，双方 `rejected/timeout` | `--pair`、`--receive`、`--pair-flow` | 任务栏闪烁、实窗主题和小窗布局未在本轮单独截图 |
+| 4 取消 | `--pair-flow` 撤回、拒绝、双方在途取消，目录符合预期 | Task 1 终态与目录；`--cancel` 含对端退出 | 无额外全局输入 |
+| 5 保存 | 双桌面重名得到 `样本.bin`、`样本 (1).bin`、`样本 (2).bin` | `--receive` 由独立 Core 发送非法名并核对落盘 | Windows 源不能直接创建非法名 |
+| 6 大文件 | 两个 Release 实例互传 1 GiB，逐字节一致 | Task 2 原始样本；Task 3 读法对照 | DOM 进度约 250 ms 更新；肉眼流畅度未观察 |
+| 7 设备消失 | Debug 下模拟网络状态后列表清空，面板保留名称、进度继续并可取消 | Task 1 `offlinePanel`；`--panel` 合成离线 | 真实设备掉线未观察 |
+| 8 定位 | 部分接收后移走文件，侧栏和面板均提示「文件已被移走或删除」，5 秒后只留面板入口 | Task 1 `moved`；`--panel` 拦截定位；Rust `moved_file` | 未打开真实资源管理器核对选中项 |
+
+### 失败、复测与清理
+
+- `--pair-flow` 首次在撤回场景超时，原因是夹具把 `until` 返回值 `0` 当成失败。修正后复跑通过。
+- `pnpm format:check` 首次因夹具换行失败，格式化后通过。
+- 本轮自行启动的 Vite 15680 已关闭。验收结束时由本线程启动的桌面进程均已退出。
+
+### 未验证
+
+真实资源管理器拖放、系统多选框、物理键鼠、任务栏闪烁、真实资源管理器定位、真实设备掉线、开发模式 `--pair`/`--progress`/`--panel`/`--cancel`、千兆局域网双机、防火墙首次放行、Windows 与 macOS/麒麟 V10 互传，以及 dialog/opener 在后两平台的行为。

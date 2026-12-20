@@ -82,7 +82,11 @@ Windows 11 x64 本机通过了认证、部分接收、回执、超时、并发�
 
 `--send` 让桌面实例向独立 Core 对端发送含零字节文件的一批文件：对端接受后逐字节校验，另一笔拒绝后侧栏显示「对方已拒绝」；取消选择不留记录；对端公告不带端口时提示无法接收。`--transfer` 让独立 Core 对端向桌面发出文件请求，桌面主动拒绝后对端收到 `declined`。`--receive` 让独立 Core 对端向桌面发送含重名、保留名和非法字符的三个文件，页面确认框接收后逐字节校验保存结果；另一轮两笔请求中先取消队首第二项并跨一次倒计时，再清空并拒绝，随后等待第二笔按原期限超时，并确认刷新后不重播旧提示。`--pair debug-exe|release` 启动两个隔离桌面实例，互相发现后完成一次全部接收和一次部分接收，逐字节校验收到的文件，未选文件不出现在保存目录。`--resend` 让桌面实例先被独立 Core 对端拒绝，再从侧栏重发；对端接受后逐字节校验，快照只保留新记录。另一轮先删除零字节文件，重发提示无法读取且原记录不变，还原后再接受。
 
-Debug 可执行文件已完成上述全收、部分接收、超时与重发验收，并用 CDP 检查了 320×400、800×540 和明暗主题下的重发按钮。`--panel debug-exe` 用合成 discovery/transfer 事件复验笔数、总环、分组、离线名称和移除命令，再用独立 Core 对端做双向取消、面板重发和部分接收。合成离线只从页面列表移除设备，TCP 仍保持。定位命令在 receive 场景由测试页拦截，不打开真实资源管理器。开发与 Release 生命周期复验了发现、退出和端口释放，Release 另完成 `--pair release`、`--progress release` 和 `--panel release`。开发模式未重跑 `--pair`、`--progress` 和 `--panel`，开发与 Release 均未单独重跑 `--receive` 或 `--resend`。任务栏闪烁、收件确认框的实机主题与小窗布局、真实系统多选框、资源管理器定位、真实设备从列表消失后的进度与取消、macOS 和麒麟 V10 尚未在本阶段验证。
+Debug 可执行文件已完成上述全收、部分接收、超时与重发验收，并用 CDP 检查了 320×400、800×540 和明暗主题下的重发按钮。`--panel debug-exe` 用合成 discovery/transfer 事件复验笔数、总环、分组、离线名称和移除命令，再用独立 Core 对端做双向取消、面板重发和部分接收。合成离线只从页面列表移除设备，TCP 仍保持。定位命令在 receive 场景由测试页拦截，不打开真实资源管理器。开发与 Release 生命周期复验了发现、退出和端口释放，Release 另完成 `--pair release`、`--progress release`、`--cancel release`、`--menu release` 和 `--panel release`。开发模式未重跑 `--pair`、`--progress` 和 `--panel`，开发与 Release 均未单独重跑 `--receive` 或 `--resend`。
+
+`--pair-flow` 用两个 Debug 桌面实例覆盖等待撤回、拒绝后重发与重名、60 秒超时、双向同时收发、双方在途取消、模拟换网后清表仍可从面板取消，以及部分接收后移走文件的两处提示。完成以双端终态和逐字节校验为准。`--pair-load release` 让两个 Release 实例互传 1 GiB：单向三轮 A→B 中位约 953 MiB/s，B→A 中位约 956 MiB/s，双向同时各约 750 MiB/s；主进程工作集约 28–31 MiB；进度约 4 Hz、约 80–85 字节。该口径是本机回环，不是千兆局域网实测。Core 回环对照中，生产用的 `tokio::fs::File` 读法在本机慢于同步 Direct，四对差值约 -3.7% 到 -18.3%，两组范围分离；两者吞吐仍高于千兆线速折算上限约 119 MiB/s。热缓存、同机读写和单进程调度限制外推。旧 Core 同进程 779 MiB/s、8.4 MiB 只作背景。
+
+任务栏闪烁、收件确认框的实机主题与小窗布局、真实系统多选框、资源管理器定位、真实设备从列表消失后的进度与取消、macOS 和麒麟 V10 尚未验证。
 
 拖放的 Rust 单元测试覆盖 125% 与 150% 坐标换算、同点悬停去重、文件夹混入、过期序号、重复取用和迟到检查。Debug 可执行文件配合 `--drop`，用合成 `file-drag` 页面事件验证同名设备、嵌套图标、跨页、折叠侧栏、离开、未命中、确认框遮挡，以及 320×400、800×540 和明暗主题下的提示布局；合成松开没有原生暂存，命令按失效序号拒绝。按钮实传仍由 `--send` 逐字节校验。资源管理器真实单选、多选、文件夹、两种侧栏和实机 DPI 拖放尚未观察，留作人工验收。
 
@@ -103,4 +107,4 @@ cargo test --locked -p local-first-core
 cargo test --locked --release -p local-first-core transfer::load_tests::windows::compare -- --exact --ignored --nocapture
 ```
 
-桌面双实例互传用 `node apps/desktop/tests/discovery-sync.mjs <Core 测试程序> --pair debug-exe` 或 `--pair release`。传输面板用 `--panel debug-exe` 或 `--panel release`。Debug 需要本机 Vite；Release 在无外部 Vite 时运行。
+桌面双实例互传用 `node apps/desktop/tests/discovery-sync.mjs <Core 测试程序> --pair debug-exe` 或 `--pair release`。综合场景用 `--pair-flow`，Release 1 GiB 计量用 `--pair-load release`。传输面板用 `--panel debug-exe` 或 `--panel release`。Debug 需要本机 Vite；Release 在无外部 Vite 时运行。

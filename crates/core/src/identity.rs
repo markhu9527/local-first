@@ -103,8 +103,13 @@ pub(crate) fn device_id_from_spki(spki: &[u8]) -> String {
     data_encoding::BASE32_NOPAD.encode(hash.as_ref())
 }
 
-fn format_name(platform: Platform, id: &str) -> String {
-    format!("{} · {}", platform.label(), &id[..4])
+/// 按平台和设备 ID 生成展示名。调用方传入握手验证过的 ID，本函数只负责格式化。
+pub fn format_name(platform: Platform, id: &str) -> String {
+    format!(
+        "{} · {}",
+        platform.label(),
+        id.chars().take(4).collect::<String>()
+    )
 }
 
 fn read_identity(dir: &Path) -> io::Result<Option<DeviceIdentity>> {

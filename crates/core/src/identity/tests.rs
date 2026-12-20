@@ -16,6 +16,18 @@ fn spki_vector() {
 }
 
 #[test]
+fn verified_peer_name() {
+    let dir = tempdir().unwrap();
+    let local = DeviceIdentity::load_or_create(dir.path()).unwrap();
+    assert_eq!(
+        format_name(local.platform(), local.device_id()),
+        local.display_name()
+    );
+    assert_eq!(format_name(Platform::Windows, "K7QDA"), "Windows · K7QD");
+    assert_eq!(format_name(Platform::Unknown, "甲乙"), "未知设备 · 甲乙");
+}
+
+#[test]
 fn platform_names() {
     use Platform::*;
 

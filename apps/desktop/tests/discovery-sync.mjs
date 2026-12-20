@@ -22,6 +22,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { assertDeviceMenu } from "./device-menu.mjs";
 import { assertFileDrag } from "./file-drag.mjs";
+import { runFlows } from "./transfer-acceptance.mjs";
 import { preparePairFiles, verifyFilePair } from "./transfer-pair.mjs";
 import { progressFrames, readDeviceProgress } from "./transfer-progress.mjs";
 import { assertPanel } from "./transfer-panel.mjs";
@@ -4352,7 +4353,7 @@ async function assertSend(fixture, scenario) {
   );
 }
 
-async function withTransferPair(variant, prepareFiles, verify) {
+async function withTransferPair(variant, prepareFiles, verify, { monitorA = false } = {}) {
   assert.ok(["debug-exe", "release"].includes(variant), `pair variant ${variant}`);
   const vite = await tcpListeners(devPort);
   if (variant === "release") assert.deepEqual(vite, [], `TCP ${devPort} already occupied`);
@@ -4375,24 +4376,32 @@ async function withTransferPair(variant, prepareFiles, verify) {
   }
   async function launchSide(label) {
     const profile = await mkdtemp(join(temp, `${prefix}${label}-`));
+    const side = { profile, label };
+    sides.push(side);
     const sourceDir = join(profile, "source");
     const downloads = join(profile, "downloads");
     await mkdir(sourceDir);
     await mkdir(downloads);
     const files = await prepareFiles(label, sourceDir);
     const debugPort = await freeDebugPort();
+    const extra = {};
+    if (monitorA && label === "A") {
+      side.statePath = join(profile, "network-state");
+      extra[networkStateFile] = side.statePath;
+      await replaceNetworkState(side.statePath, `online ${port} 0`);
+    }
     const app = launchDesktop(
       profile,
       debugPort,
       {
         [discoveryPort]: String(port),
         LOCAL_FIRST_DOWNLOAD_DIR: downloads,
+        ...extra,
       },
       variant,
       JSON.stringify(files),
     );
-    const side = { app, profile, downloads, files, debugPort, label };
-    sides.push(side);
+    Object.assign(side, { app, downloads, files, debugPort });
     const timeout = variant === "release" ? 30_000 : 60_000;
     side.cdp = await attach(app, debugPort, { timeout });
     side.pid = app.desktop.pid;
@@ -4431,7 +4440,9 @@ async function withTransferPair(variant, prepareFiles, verify) {
   } finally {
     for (const side of sides) side.cdp?.close();
     const results = await Promise.allSettled([
-      ...sides.map((side) => stopAcceptanceDesktop(side.app, side.label)),
+      ...sides.map((side) =>
+        side.app ? stopAcceptanceDesktop(side.app, side.label) : Promise.resolve(),
+      ),
       ...observers.map(closeSocket),
     ]);
     cleanupErrors.push(
@@ -5089,8 +5100,9 @@ async function main() {
               "--cancel",
               "--drop",
               "--resend",
+              "--pair-flow",
             ].includes(mode)),
-    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--drop|--resend|--retry|--recovery|--cancel [debug-exe|release]|--progress <debug-exe|release>|--pair <debug-exe|release>|--panel <debug-exe|release>|--menu <debug-exe|release>|--acceptance <dev|release|debug-exe>]",
+    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--drop|--resend|--retry|--recovery|--cancel [debug-exe|release]|--progress <debug-exe|release>|--pair <debug-exe|release>|--pair-flow|--panel <debug-exe|release>|--menu <debug-exe|release>|--acceptance <dev|release|debug-exe>]",
   );
   await access(peerExe);
   if (variant !== "dev") await access(variant === "release" ? releaseExecutable : executable);
@@ -5098,6 +5110,17 @@ async function main() {
   if (mode === "--pair") {
     await withTransferPair(variant, preparePairFiles, verifyFilePair);
     console.log(`T04 desktop pair passed (${variant})`);
+  } else if (mode === "--pair-flow") {
+    await runFlows({
+      withTransferPair,
+      readTransferSnapshot,
+      respond,
+      readSnapshot,
+      readDeviceProgress,
+      replaceNetworkState,
+      until,
+    });
+    console.log("T11 desktop flows passed (debug-exe)");
   } else if (mode === "--menu") {
     const tools = {
       installProbe,

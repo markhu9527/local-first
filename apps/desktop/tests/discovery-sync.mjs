@@ -364,6 +364,11 @@ function recordAnnouncements(observer, port, goodbyes) {
 function installProbe(gateResponses, snapshotError) {
   if (window !== window.top) return;
   const event = "discovery-changed";
+  const transferEvents = ["transfers-changed", "transfer-progress"];
+  const transferActive = { "transfers-changed": 0, "transfer-progress": 0 };
+  const transferListeners = new Map();
+  const transferReads = [];
+  let transferNativeListens = 0;
   const requests = [];
   const dispatchIds = [];
   const windowDispatches = [];
@@ -387,6 +392,10 @@ function installProbe(gateResponses, snapshotError) {
   const remove = window.removeEventListener;
   const dispatch = window.dispatchEvent;
   window.addEventListener = function (type, listener, options) {
+    if (this === window && transferEvents.includes(type) && typeof listener === "function") {
+      transferActive[type] += 1;
+      transferListeners.set(listener, type);
+    }
     if (this === window && type === event && typeof listener === "function") {
       const id = `window:${windowListenerChanges.length + 1}`;
       const wrapped = (message) => {
@@ -404,6 +413,11 @@ function installProbe(gateResponses, snapshotError) {
     return add.call(this, type, listener, options);
   };
   window.removeEventListener = function (type, listener, options) {
+    const transferType = this === window && transferListeners.get(listener);
+    if (transferType) {
+      transferListeners.delete(listener);
+      transferActive[transferType] -= 1;
+    }
     const registered = this === window && type === event && windowListeners.get(listener);
     if (registered) {
       windowListeners.delete(listener);
@@ -439,6 +453,11 @@ function installProbe(gateResponses, snapshotError) {
           .map(({ result }) => result),
         ...Array.from(windowListeners.values(), ({ id }) => id),
       ],
+      transfer: {
+        active: [transferActive["transfers-changed"], transferActive["transfer-progress"]],
+        reads: transferReads,
+        nativeListens: transferNativeListens,
+      },
     }),
     release(index) {
       const release = gates.get(index);
@@ -474,6 +493,17 @@ function installProbe(gateResponses, snapshotError) {
     if (url.hostname !== "ipc.localhost" && url.protocol !== "ipc:")
       return nativeFetch(input, init);
     const command = decodeURIComponent(url.pathname.slice(1));
+    if (command === "transfer_snapshot") {
+      const response = await nativeFetch(input, init);
+      try {
+        const body = await response.clone().text();
+        if (response.headers.get("Tauri-Response") !== "ok") errors.push(`${command}: ${body}`);
+        else transferReads.push(body ? JSON.parse(body) : null);
+      } catch (error) {
+        errors.push(`${command}: ${error}`);
+      }
+      return response;
+    }
     const isSnapshot = command === "discovery_snapshot";
     if (isSnapshot && snapshotError) {
       return new Response(JSON.stringify(snapshotError), {
@@ -485,6 +515,7 @@ function installProbe(gateResponses, snapshotError) {
     if (!isSnapshot && !isRetry && !isListen && command !== "plugin:event|unlisten")
       return nativeFetch(input, init);
     const args = JSON.parse(init.body);
+    if (isListen && transferEvents.includes(args.event)) transferNativeListens += 1;
     if (!isSnapshot && !isRetry && args.event !== event) return nativeFetch(input, init);
     const holdRetry = isRetry && gateNextRetry;
     if (holdRetry) gateNextRetry = false;
@@ -1709,7 +1740,7 @@ function launchDesktop(profile, debugPort, discoveryEnv = {}, variant = "debug-e
         },
       })}\n`,
     );
-    devCommand = `pnpm tauri dev --config "${configPath}"`;
+    devCommand = `pnpm tauri dev --config ${configPath}`;
   }
   const app = launch(dev ? "cmd.exe" : desktopPath, dev ? ["/d", "/s", "/c", devCommand] : [], {
     [discoveryPort]: undefined,
@@ -3356,6 +3387,27 @@ async function assertTransferStartup(fixture) {
     sequence: 0,
     records: [],
   });
+  await cdp.command("Page.enable");
+  await cdp.command("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(${installProbe.toString()})(false)`,
+  });
+  let timeOrigin = await cdp.evaluate("performance.timeOrigin");
+  for (let round = 0; round < 2; round += 1) {
+    timeOrigin = await reload(cdp, timeOrigin);
+    const probe = await until(
+      async () => {
+        const current = await readProbe(cdp);
+        return current?.transfer?.reads?.length ? current : undefined;
+      },
+      "transfer snapshot read",
+      5000,
+    );
+    assert.deepEqual(probe.transfer, {
+      active: [1, 1],
+      reads: [{ sequence: 0, records: [] }],
+      nativeListens: 0,
+    });
+  }
   cdp.close();
   await stopDesktop(app);
   await until(() => goodbyes.some((g) => g.instanceId === a.instanceId), "A goodbye", 2000);

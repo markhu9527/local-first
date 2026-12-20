@@ -3,17 +3,20 @@ import { StrictMode, useState } from "react";
 import { createRoot } from "react-dom/client";
 import logo from "@/assets/logo.svg";
 import { DeviceList } from "@/device-list";
+import { createPanelProgress } from "@/panel-progress";
 import { createPeerProgress } from "@/peer-progress";
 import { ReceiveDialog } from "@/receive-dialog";
 import { useTransfers } from "@/transfer";
+import { TransferPanel } from "@/transfer-panel";
 import { WindowControls } from "@/window-controls";
 import "./index.css";
 
 function App() {
   const [dark, setDark] = useState(false);
   const [progress] = useState(createPeerProgress);
+  const [panel] = useState(createPanelProgress);
   const nextTheme = dark ? "浅色" : "深色";
-  const transfers = useTransfers(progress);
+  const transfers = useTransfers(progress, panel);
 
   return (
     <main className="app" data-theme={dark ? "dark" : "light"}>
@@ -22,6 +25,7 @@ function App() {
           <img src={logo} alt="" width="24" height="24" draggable={false} />
           Local First
         </div>
+        <TransferPanel records={transfers?.records ?? []} progress={panel} />
         <button
           className="theme-button"
           type="button"

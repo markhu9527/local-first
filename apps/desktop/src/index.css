@@ -6,6 +6,7 @@
   --title-height: 40px;
   --radar-header-height: 63px;
   --app-height: max(400px, 100vh);
+  position: relative;
   display: grid;
   grid-template-rows: var(--title-height) minmax(0, 1fr);
   min-width: 320px;
@@ -108,7 +109,7 @@ button:focus-visible {
 .theme-button {
   gap: 8px;
   height: 28px;
-  margin: 0 17px 0 auto;
+  margin: 0 17px 0 0;
   padding: 0 10px;
   font-size: 12px;
 }
@@ -749,6 +750,9 @@ button:focus-visible {
   }
   .theme-button {
     margin-right: 8px;
+  }
+  .transfers-button {
+    margin-right: 6px;
   }
   .window-button {
     width: 36px;

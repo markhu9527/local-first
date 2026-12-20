@@ -1,0 +1,64 @@
+# 局域网数据传输
+
+Rust Core 在局域网内收发文字和文件。一笔请求可混合多个条目，接收方可全收、部分接收或拒绝。桌面应用目前只接入设备发现。[传输协议](protocol.md)
+
+## 收发流程
+
+```mermaid
+sequenceDiagram
+    participant S as 发送方 Core
+    participant R as 接收方 Core
+    participant A as 接收端调用方
+    S->>R: 建立 TLS 连接，发送 offer
+    R->>A: Incoming（条目清单）
+    alt 接收全部或部分条目
+        A-->>R: accept（提供所选条目的落地端）
+        R-->>S: accept（获准序号）
+        par 发送数据
+            S->>R: 按序发送获准条目的数据块
+        and 逐项回执
+            Note over R: 写足字节，刷新并关闭落地端
+            R-->>S: itemReceived
+        end
+        Note over S,R: 发送方收齐回执，接收方发完回执后各自完成
+    else 拒绝
+        A-->>R: reject
+        R-->>S: reject
+    end
+```
+
+Core 分块读写，落地端写入受阻时最多前读一帧。零字节条目省略数据块，关闭落地端后照常回执。
+
+## 接入 Rust Core
+
+1. 用同一份 `DeviceIdentity` 启动传输和发现服务。`TransferService::start` 使用启用了网络和时间驱动的 Tokio 运行时。将 `Some(service.port())` 填入 `DiscoveryConfig.transfer_port`，使公告携带实际监听端口。[设备发现与候选地址](../device-discovery/README.md#发现与离线判定)
+2. 用目标设备的完整 ID 获取 `transfer_candidates`，将 ID、候选地址和 `OutgoingItem` 清单传给 `send_candidates`。每项提供条目类型、字节数和 `AsyncRead` 数据源。已知单个地址与端口时可用 `send`。入队成功后返回传输 ID。
+3. 接收方通过 `TransferEvent::Incoming` 取得清单和经握手认证的对端 ID。为每个选中条目构造含原序号和 `AsyncWrite` 落地端的 `IncomingItem`，交给 `Incoming::accept`。空选等同于 `reject`。答复句柄只用一次，返回值表示答复是否已递交。[服务接口](../../crates/core/src/transfer/service.rs)
+
+`cancel(id)` 按传输 ID 取消。`shutdown()` 停止接入并等待监听与会话释放。取消或失败时，Core 释放未完成的落地端，保留已完成条目。
+
+文件保存位置、重名和临时数据由调用方处理。需要按条目原子交付时，落地端在自身的 `shutdown` 成功返回前发布，提前释放时清理暂存内容。[落地端接口](../../crates/core/src/transfer/item.rs)
+
+## 状态与进度
+
+| 角色 | 正常状态顺序 |
+| --- | --- |
+| 发送方 | `Connecting` → `Waiting` → `Sending` → `Completed` |
+| 接收方 | `Waiting` → `Receiving` → `Completed` |
+
+状态变化即时上报，其他终态为 `Rejected`、`Cancelled` 和 `Failed`。进度只计获准条目的净字节，发送方在数据帧刷出后累计，接收方在整块写入后累计。首块完成立即上报，之后同一笔传输的两次进度至少间隔 250 毫秒。传输结果以终态为准。
+
+## 验证范围
+
+Windows 11 x64 本机通过了认证、部分接收、回执、超时、并发限额和独立取消测试。两个 Core 进程在回环上从发现公告取得地址，完成传输和逐字节校验。[双进程回环测试](../../crates/core/src/discovery/loopback_tests/transfer_process.rs)
+
+Windows Release 回环对 64 MiB、256 MiB、1 GiB 各测 3 次，九次均通过逐字节校验。1 GiB 的吞吐中位数约 779 MiB/s。峰值工作集按收发两端所在的进程统计，三档中位数均约 8.4 MiB。[回环压测](../../crates/core/src/transfer/load_tests/windows.rs)
+
+实机待验证项包括千兆局域网双机吞吐、Windows 防火墙放行提示、麒麟 V10 aarch64 上的 `aws-lc-rs` 构建与 AES 硬件加速，以及 macOS 本地网络权限。
+
+在仓库根目录运行 Core 常规测试或 Windows Release 回环压测。
+
+```powershell
+cargo test --locked -p local-first-core
+cargo test --locked --release -p local-first-core transfer::load_tests::windows::compare -- --exact --ignored --nocapture
+```

@@ -327,3 +327,64 @@ git commit -m "docs: 记录 Windows 本机文件传输验收结果与边界"
 ### 未验证
 
 真实资源管理器拖放、系统多选框、物理键鼠、任务栏闪烁、真实资源管理器定位、真实设备掉线、开发模式 `--pair`/`--progress`/`--panel`/`--cancel`、千兆局域网双机、防火墙首次放行、Windows 与 macOS/麒麟 V10 互传，以及 dialog/opener 在后两平台的行为。
+
+## 基线 419a94f 定向复验
+
+新 BASE `419a94fe8e278a0cb5983e16889e4831080cdf4d`，已含计量修复 `fce7d4e` 与读取修复 `832e82a`。Debug / Release 均按该基线重建。`--pair-flow` 打印 `T11 desktop flows passed (debug-exe)`。`--pair-load release` 打印 `T11 desktop load passed (release)`。日志在 `.superpowers/sdd/file-transfer-t11/retest-pair-flow.log`、`retest-pair-load.log`、`retest-dialog-layout.log`。
+
+旧记录里双向两方向共用同一合计耗时、速度相同，以及把完成后 5 秒 DOM 变化算进停顿，不再作为当前结论。完成观察含约 35 ms 轮询误差，页面时钟与 Node 时钟不交叉相减。
+
+### 单向 1 GiB
+
+| 方向 | 轮次 | 耗时 ms | 吞吐 MiB/s | 发送端基线 / 窗口峰值 / 生命周期峰值 MiB | 接收端基线 / 窗口峰值 / 生命周期峰值 MiB | 进度 Hz | DOM 最长间隔 ms |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A→B | 1 | 901.9 | 1135.4 | 28.31 / 31.95 / 31.95 | 28.19 / 29.64 / 30.31 | 3.98 | 253.4 |
+| A→B | 2 | 952.5 | 1075.1 | 28.46 / 32.09 / 32.09 | 28.17 / 29.66 / 30.29 | 4.00 | 250.7 |
+| A→B | 3 | 875.6 | 1169.4 | 28.28 / 31.93 / 31.93 | 28.23 / 29.67 / 30.31 | 4.00 | 250.6 |
+| B→A | 1 | 872.4 | 1173.7 | 28.34 / 32.01 / 32.01 | 28.33 / 29.62 / 30.21 | 3.98 | 254.9 |
+| B→A | 2 | 895.5 | 1143.5 | 28.28 / 31.94 / 31.94 | 28.26 / 29.80 / 30.16 | 3.96 | 257.7 |
+| B→A | 3 | 895.5 | 1143.5 | 28.31 / 32.05 / 32.05 | 28.17 / 29.67 / 30.11 | 3.99 | 252.2 |
+
+A→B 中位 1135.4 MiB/s，B→A 中位 1143.5 MiB/s。六次均逐字节校验 1,073,741,824 字节。内存采样约 50 ms，最大采样间隔约 93–107 ms。
+
+### 双向 1 GiB
+
+| 方向 | 独立耗时 ms | 吞吐 MiB/s | 进度 Hz | DOM 最长间隔 ms |
+| --- | --- | --- | --- | --- |
+| A→B | 1176.2 | 870.6 | 4.00 | 251.1 |
+| B→A | 1135.5 | 901.8 | 4.00 | 251.2 |
+| 合计窗口 | 1176.2 | — | — | — |
+
+两端均看到重叠的 sending/receiving。A 峰值 32.78 MiB，B 峰值 32.86 MiB。两文件均逐字节校验。
+
+### 读取对照
+
+当前生产路径是 `FileSource`：打开只留句柄，首次读取分配 1 MiB `BufReader`。`paired_read` 的 Tokio 模式走同一读法。本轮未重跑 `paired_read`，采用协调者已核对的配对日志。
+
+| 基线 | Direct 中位 MiB/s | 对照读法中位 MiB/s | 四对差值 |
+| --- | --- | --- | --- |
+| `ffc1483` 未缓冲 Tokio | 382.464 | 329.794 | -7.538 / -13.396 / -17.822 / -9.457% |
+| `832e82a` 第一轮 | 373.859 | 372.469 | +3.705 / +3.656 / -7.302 / -6.787% |
+| `832e82a` 复跑 | 385.559 | 378.166 | +1.361 / +5.384 / -4.333 / -2.784% |
+
+修后范围重叠，不能宣称零影响。应用层 1 MiB 不是 Tokio 内部缓冲或进程峰值上限。
+
+### 受控布局与检查
+
+自启 Debug 双实例 CDP：收件确认框在 light/dark 与 320×400、800×540 下均完整落在视口内。仓库检查通过：Node 35 项，桌面 56 通过，`transfer_read` 5 通过 / 1 ignored，Core 168 通过 / 4 ignored。clippy 仍只有 `peers.rs` 两处既有警告。
+
+复现：
+
+```powershell
+$env:CARGO_BUILD_JOBS = '3'
+$env:LOCAL_FIRST_TEST_DEV_PORT = '15680'
+$env:TAURI_CONFIG = '{"build":{"devUrl":"http://127.0.0.1:15680"}}'
+cargo build --locked -p local-first
+pnpm --dir apps/desktop dev --port 15680
+node apps/desktop/tests/discovery-sync.mjs <Core 测试程序> --pair-flow
+# 关闭上述 Vite 并清除 TAURI_CONFIG 后
+pnpm tauri build --no-bundle
+node apps/desktop/tests/discovery-sync.mjs <Core 测试程序> --pair-load release
+```
+
+本轮仍不能报全部通过：原生拖放、系统多选框、物理键鼠、任务栏闪烁、真实资源管理器定位和真实设备掉线未验。

@@ -1,0 +1,51 @@
+.device-menu {
+  position: fixed;
+  z-index: 5;
+  min-width: 176px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  padding: 4px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: 0 8px 24px #0002;
+  color: var(--ink);
+  font-size: 13px;
+}
+.device-menu-title {
+  padding: 4px 10px 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 11px;
+}
+.device-menu button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+.device-menu button svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+}
+.device-menu button:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+.device-menu button:focus-visible,
+.device-menu:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+.device-menu button:enabled:hover {
+  background: var(--hover);
+}

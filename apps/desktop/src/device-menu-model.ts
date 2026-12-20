@@ -1,0 +1,77 @@
+import type { CancelAction } from "@/transfer";
+
+export type DeviceMenuState = {
+  cancelActions: ReadonlyMap<string, CancelAction>;
+  retryIds: ReadonlyMap<string, readonly string[]>;
+  sending: boolean;
+  cancelling: ReadonlySet<string>;
+  resending: ReadonlySet<string>;
+};
+
+export type DeviceMenuItem = { label: string; disabled: boolean } & (
+  | { key: "send" }
+  | { key: "cancel" | "retry"; ids: readonly string[] }
+);
+
+export type MenuPoint = { x: number; y: number };
+export type MenuSize = { width: number; height: number };
+
+export function deviceMenuItems(deviceId: string, state: DeviceMenuState): DeviceMenuItem[] {
+  const cancel = state.cancelActions.get(deviceId);
+  const retryIds = state.retryIds.get(deviceId) ?? [];
+  const cancelIds = cancel?.ids ?? [];
+  return [
+    { key: "send", label: "发送文件…", disabled: state.sending },
+    {
+      key: "cancel",
+      label: cancel?.label ?? "取消发送",
+      disabled: state.cancelling.has(deviceId) || cancelIds.length === 0,
+      ids: cancelIds,
+    },
+    {
+      key: "retry",
+      label: "重新发送",
+      disabled: state.resending.has(deviceId) || retryIds.length === 0,
+      ids: retryIds,
+    },
+  ];
+}
+
+export function nextMenuIndex(
+  items: readonly DeviceMenuItem[],
+  from: number,
+  step: 1 | -1,
+): number {
+  const count = items.length;
+  if (count === 0) return -1;
+  for (let offset = 1; offset <= count; offset += 1) {
+    const index = (((from + step * offset) % count) + count) % count;
+    if (!items[index]?.disabled) return index;
+  }
+  return -1;
+}
+
+function clamp(value: number, min: number, max: number) {
+  return Math.min(Math.max(value, min), Math.max(min, max));
+}
+
+export function placeDeviceMenu(
+  anchor: MenuPoint | Pick<DOMRectReadOnly, "left" | "right" | "top">,
+  size: MenuSize,
+  viewport: MenuSize,
+): MenuPoint {
+  let x: number;
+  let y: number;
+  if ("x" in anchor) {
+    x = anchor.x;
+    y = anchor.y;
+  } else {
+    const right = anchor.right + 12;
+    x = right + size.width <= viewport.width - 8 ? right : anchor.left - 12 - size.width;
+    y = anchor.top;
+  }
+  return {
+    x: clamp(x, 8, viewport.width - size.width - 8),
+    y: clamp(y, 8, viewport.height - size.height - 8),
+  };
+}

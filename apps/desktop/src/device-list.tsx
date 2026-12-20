@@ -8,11 +8,14 @@ import {
   retryDiscovery,
   subscribeDiscovery,
 } from "@/discovery";
+import { DeviceMenu, type DeviceMenuTarget } from "@/device-menu";
+import { deviceMenuItems } from "@/device-menu-model";
 import { useFileDrag } from "@/file-drag";
 import type { PeerProgress, PeerSummary } from "@/peer-progress";
 import {
   cancelActionsByPeer,
   cancelTransfers,
+  pendingReceives,
   pickAndSend,
   retryIdsByPeer,
   retryTransfers,
@@ -167,6 +170,8 @@ type PeerButtonProps = {
   progress: PeerProgress;
   dropCount?: number;
   onClick: () => void;
+  onOpenMenu: (target: DeviceMenuTarget) => void;
+  keyboardMenu: { current: HTMLButtonElement | null };
 };
 
 function usePeerSummary(progress: PeerProgress, deviceId: string) {
@@ -181,7 +186,16 @@ function usePeerSummary(progress: PeerProgress, deviceId: string) {
   );
 }
 
-function PeerButton({ peer, selected, pin, progress, dropCount, onClick }: PeerButtonProps) {
+function PeerButton({
+  peer,
+  selected,
+  pin,
+  progress,
+  dropCount,
+  onClick,
+  onOpenMenu,
+  keyboardMenu,
+}: PeerButtonProps) {
   const summary = usePeerSummary(progress, peer.deviceId);
   const status = summary ? summaryText(summary) : undefined;
   const tone = summary ? summaryTone(summary) : undefined;
@@ -193,9 +207,26 @@ function PeerButton({ peer, selected, pin, progress, dropCount, onClick }: PeerB
       data-device-id={peer.deviceId}
       data-drop-target={dropCount ? "" : undefined}
       aria-pressed={selected}
+      aria-haspopup="menu"
       aria-description={`${platforms[peer.platform].label}，在线`}
       title={peer.displayName}
       onClick={onClick}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        if (keyboardMenu.current === event.currentTarget && event.button !== 2) return;
+        onOpenMenu({
+          deviceId: peer.deviceId,
+          trigger: event.currentTarget,
+          point: { x: event.clientX, y: event.clientY },
+        });
+      }}
+      onKeyDown={(event) => {
+        if (event.repeat) return;
+        if ((event.shiftKey && event.key === "F10") || event.key === "ContextMenu") {
+          event.preventDefault();
+          onOpenMenu({ deviceId: peer.deviceId, trigger: event.currentTarget });
+        }
+      }}
     >
       {pin && dropCount ? <span className="drop-tip">松开发送给 {peer.displayName}</span> : null}
       {pin ? (
@@ -390,6 +421,8 @@ export function DeviceList({
   const resendPending = useRef(new Set<string>());
   const [cancelling, setCancelling] = useState<ReadonlySet<string>>(new Set());
   const cancelPending = useRef(new Set<string>());
+  const [menuTarget, setMenuTarget] = useState<DeviceMenuTarget>();
+  const keyboardMenu = useRef<HTMLButtonElement | null>(null);
   const toggleLabel = collapsed ? "展开设备列表" : "收起设备列表";
   const status = snapshot?.status;
   const failed = !!readError || status?.kind === "failed";
@@ -406,10 +439,13 @@ export function DeviceList({
   const empty = running && peers.length === 0;
   const errorMessage = status?.kind === "failed" ? status.message : readError;
   const selected = peers.find((peer) => peer.deviceId === selectedId);
+  const menuPeer = peers.find((peer) => peer.deviceId === menuTarget?.deviceId);
+  const menuBlocked =
+    !!drag || pendingReceives(records).length > 0 || !!document.querySelector("dialog[open]");
 
-  async function handleSend() {
-    if (!selected || sendPending.current) return;
-    const deviceId = selected.deviceId;
+  async function handleSend(deviceId: string) {
+    if (sendPending.current) return;
+    if (!peers.some((peer) => peer.deviceId === deviceId)) return;
     sendPending.current = true;
     setSending(true);
     setSendError(undefined);
@@ -421,6 +457,32 @@ export function DeviceList({
       sendPending.current = false;
       setSending(false);
     }
+  }
+
+  function closeMenu(restoreFocus: boolean) {
+    const trigger = menuTarget?.trigger;
+    keyboardMenu.current = null;
+    setMenuTarget(undefined);
+    if (restoreFocus && trigger?.isConnected && trigger.getClientRects().length > 0)
+      trigger.focus();
+  }
+
+  function openMenu(target: DeviceMenuTarget) {
+    if (menuBlocked) return;
+    if (!peers.some((peer) => peer.deviceId === target.deviceId)) return;
+    if (!target.trigger.isConnected || target.trigger.getClientRects().length === 0) return;
+    keyboardMenu.current = target.point === undefined ? target.trigger : null;
+    selectPeer(target.deviceId);
+    setMenuTarget(target);
+  }
+
+  function runMenuAction(item: ReturnType<typeof deviceMenuItems>[number]) {
+    if (item.disabled || !menuTarget || menuBlocked) return;
+    const deviceId = menuTarget.deviceId;
+    closeMenu(false);
+    if (item.key === "send") void handleSend(deviceId);
+    else if (item.key === "cancel") void handleCancel(deviceId, item.ids);
+    else void handleResend(deviceId, item.ids);
   }
 
   async function handleResend(deviceId: string, ids: readonly string[]): Promise<void> {
@@ -452,6 +514,23 @@ export function DeviceList({
       setCancelling(new Set(cancelPending.current));
     }
   }
+
+  useEffect(() => {
+    if (!menuTarget) return;
+    const hidden =
+      !menuTarget.trigger.isConnected || menuTarget.trigger.getClientRects().length === 0;
+    if (!menuPeer || menuBlocked || hidden) {
+      keyboardMenu.current = null;
+      setMenuTarget(undefined);
+    }
+  }, [menuTarget, menuPeer, menuBlocked, collapsed, shownPage]);
+
+  useEffect(
+    () => () => {
+      keyboardMenu.current = null;
+    },
+    [],
+  );
 
   return (
     <div
@@ -498,6 +577,8 @@ export function DeviceList({
                           : undefined
                       }
                       onClick={() => togglePeer(peer.deviceId, Math.floor(index / pinsPerPage))}
+                      onOpenMenu={openMenu}
+                      keyboardMenu={keyboardMenu}
                     />
                     {!collapsed && action && (
                       <button
@@ -545,7 +626,7 @@ export function DeviceList({
                 type="button"
                 disabled={!selected || sending}
                 title={selected ? `发送给 ${selected.displayName}` : undefined}
-                onClick={handleSend}
+                onClick={() => selected && handleSend(selected.deviceId)}
               >
                 <SendIcon />
                 发送文件
@@ -595,6 +676,8 @@ export function DeviceList({
                       : undefined
                   }
                   onClick={() => togglePeer(peer.deviceId, shownPage)}
+                  onOpenMenu={openMenu}
+                  keyboardMenu={keyboardMenu}
                 />
               ))}
             </fieldset>
@@ -641,6 +724,22 @@ export function DeviceList({
           )}
         </section>
       </section>
+      {menuTarget && menuPeer && !menuBlocked && (
+        <DeviceMenu
+          target={menuTarget}
+          name={menuPeer.displayName}
+          items={deviceMenuItems(menuTarget.deviceId, {
+            cancelActions,
+            retryIds,
+            sending,
+            cancelling,
+            resending,
+          })}
+          icons={{ send: <SendIcon />, cancel: <CancelIcon />, retry: <RetryIcon /> }}
+          onAction={runMenuAction}
+          onClose={closeMenu}
+        />
+      )}
     </div>
   );
 }

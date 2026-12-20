@@ -51,6 +51,7 @@ export type TransferRecord = {
   totalBytes: string;
   state: RecordState;
   startedAt: number;
+  endedAt?: number;
   pending?: PendingOffer;
 };
 

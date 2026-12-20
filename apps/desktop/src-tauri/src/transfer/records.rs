@@ -5,7 +5,15 @@ use local_first_core::transfer::{
     TransferState,
 };
 use serde::{Serialize, Serializer};
+use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 fn serialize_bytes<S: Serializer>(
     n: &impl std::fmt::Display,
@@ -133,6 +141,8 @@ pub(crate) struct TransferRecord {
     pub(crate) state: RecordState,
     pub(crate) started_at: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ended_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) pending: Option<PendingOffer>,
 }
 
@@ -169,6 +179,7 @@ impl TransferRecord {
             total_bytes,
             state: RecordState::Waiting,
             started_at,
+            ended_at: None,
             pending: Some(PendingOffer {
                 files,
                 expires_at: started_at.saturating_add(60_000),
@@ -234,6 +245,9 @@ impl TransferSnapshot {
                 if !matches!(next, RecordState::Waiting) {
                     record.pending = None;
                 }
+                if next.is_terminal() {
+                    record.ended_at = Some(unix_millis());
+                }
                 record.state = next;
                 Some(self.changed())
             }
@@ -293,6 +307,7 @@ mod tests {
             total_bytes: 100,
             state: RecordState::Connecting,
             started_at: 1,
+            ended_at: None,
             pending: None,
         });
         snapshot
@@ -456,6 +471,39 @@ mod tests {
     }
 
     #[test]
+    fn terminal_time_once() {
+        let id = Uuid::from_u128(1);
+        for state in [
+            TransferState::Completed,
+            TransferState::Rejected(RejectReason::Declined),
+            TransferState::Failed(Failure::Protocol),
+            TransferState::Cancelled {
+                by: TransferSide::Sender,
+                reason: CancelReason::User,
+            },
+        ] {
+            let mut s = sending_snapshot();
+            assert!(json!(s)["records"][0].get("endedAt").is_none());
+            let update = s
+                .apply(TransferEvent::State {
+                    transfer_id: id,
+                    state,
+                })
+                .unwrap();
+            let ended = json!(update)["records"][0]["endedAt"].as_u64().unwrap();
+            assert!(ended > 1);
+            assert!(
+                s.apply(TransferEvent::State {
+                    transfer_id: id,
+                    state: TransferState::Waiting
+                })
+                .is_none()
+            );
+            assert_eq!(json!(s.changed())["records"][0]["endedAt"], ended);
+        }
+    }
+
+    #[test]
     fn unknown_and_removal() {
         let mut s = sending_snapshot();
         s.changed();
@@ -571,6 +619,10 @@ mod tests {
                 })
                 .unwrap();
             assert!(json!(snapshot.records[0]).get("pending").is_none());
+            assert_eq!(
+                json!(snapshot.records[0])["endedAt"].is_u64(),
+                snapshot.records[0].state.is_terminal()
+            );
         }
         assert!(
             json!(sending_snapshot().records[0])

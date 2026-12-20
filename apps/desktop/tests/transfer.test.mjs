@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createPanelProgress } from "../src/panel-progress.ts";
 import { createPeerProgress, summarizePeer } from "../src/peer-progress.ts";
 import {
   canCancel,
@@ -7,6 +8,7 @@ import {
   cancelTransfer,
   cancelTransfers,
   canRetry,
+  canReveal,
   dismissTransfer,
   latestByPeer,
   revealTransfer,
@@ -18,6 +20,7 @@ import {
   retryIdsByPeer,
   retryTransfers,
   secondsLeft,
+  splitTransfers,
   subscribeTransfers,
   transferStatus,
 } from "../src/transfer.ts";
@@ -815,4 +818,199 @@ test("panelCommands", async () => {
   } finally {
     globalThis.window = originalWindow;
   }
+});
+
+test("panelGroups", () => {
+  const { out, inc, wait, error, done } = peerRecords();
+  const sending = { ...out, startedAt: 1 };
+  const receiving = { ...inc, startedAt: 2 };
+  const waiting = { ...wait, startedAt: 2 };
+  const failed = { ...error };
+  const finished = { ...done };
+  const connecting = {
+    ...out,
+    transferId: "c",
+    peer: { ...out.peer, deviceId: `${"A".repeat(51)}Q`, displayName: "同名" },
+    state: { kind: "connecting" },
+    transferredBytes: "0",
+    startedAt: 3,
+  };
+  const list = [sending, receiving, waiting, failed, finished, connecting];
+  const { active, ended } = splitTransfers(Object.freeze(list));
+  assert.deepEqual(active, [connecting, waiting, receiving, sending]);
+  assert.deepEqual(ended, [finished, failed]);
+  assert.deepEqual(
+    [canReveal(finished), canReveal(receiving), canReveal({ ...finished, direction: "send" })],
+    [true, false, false],
+  );
+});
+
+test("panelDeltas", async () => {
+  const originalWindow = globalThis.window;
+  const target = new EventTarget();
+  const pending = [];
+  let reads = 0;
+  target.__TAURI_INTERNALS__ = {
+    invoke() {
+      reads += 1;
+      return new Promise((resolve) => {
+        pending.push(resolve);
+      });
+    },
+  };
+  globalThis.window = target;
+  const { out, inc, wait, error, done } = peerRecords();
+  const sending = { ...out, startedAt: 1 };
+  const receiving = { ...inc, startedAt: 2 };
+  const waiting = { ...wait, startedAt: 2 };
+  const connecting = {
+    ...out,
+    transferId: "c",
+    peer: { ...out.peer, deviceId: `${"A".repeat(51)}Q`, displayName: "同名" },
+    state: { kind: "connecting" },
+    transferredBytes: "0",
+    startedAt: 3,
+  };
+  const list = [sending, receiving, waiting, error, done, connecting];
+  const store = createPanelProgress();
+  let outCalls = 0;
+  let incCalls = 0;
+  let bCalls = 0;
+  let headerCalls = 0;
+  const stopOut = store.subscribe("out", () => {
+    outCalls += 1;
+  });
+  const stopInc = store.subscribe("inc", () => {
+    incCalls += 1;
+  });
+  const stopB = store.subscribe("c", () => {
+    bCalls += 1;
+  });
+  const stopHeader = store.subscribe(null, () => {
+    headerCalls += 1;
+  });
+  try {
+    const stop = subscribeTransfers(
+      (next) => store.replace(next.records),
+      (error) => {
+        throw error;
+      },
+      (record) => store.update(record),
+    );
+    await Promise.resolve();
+    target.dispatchEvent(
+      new CustomEvent("transfers-changed", { detail: { sequence: 8, records: list } }),
+    );
+    const ring = [store.percent()];
+    outCalls = 0;
+    incCalls = 0;
+    bCalls = 0;
+    headerCalls = 0;
+    target.dispatchEvent(
+      new CustomEvent("transfer-progress", {
+        detail: { transferId: "out", transferredBytes: "90" },
+      }),
+    );
+    ring.push(store.percent());
+    target.dispatchEvent(
+      new CustomEvent("transfer-progress", {
+        detail: { transferId: "inc", transferredBytes: "210" },
+      }),
+    );
+    ring.push(store.percent());
+    target.dispatchEvent(
+      new CustomEvent("transfer-progress", {
+        detail: { transferId: "inc", transferredBytes: "30" },
+      }),
+    );
+    target.dispatchEvent(
+      new CustomEvent("transfer-progress", {
+        detail: { transferId: "missing", transferredBytes: "9" },
+      }),
+    );
+    target.dispatchEvent(
+      new CustomEvent("transfers-changed", { detail: { sequence: 7, records: list } }),
+    );
+    pending.shift()({ sequence: 8, records: list });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(ring, [27, 30, 75]);
+    assert.deepEqual([outCalls, incCalls, bCalls, headerCalls, reads], [1, 1, 0, 2, 1]);
+    assert.equal(store.get("inc").transferredBytes, "210");
+    const waitingOnly = (() => {
+      const isolated = createPanelProgress();
+      isolated.replace([waiting]);
+      return isolated.percent();
+    })();
+    const zeroTotal = (() => {
+      const isolated = createPanelProgress();
+      isolated.replace([{ ...sending, transferredBytes: "0", totalBytes: "0" }]);
+      return isolated.percent();
+    })();
+    const huge = (() => {
+      const isolated = createPanelProgress();
+      isolated.replace([
+        { ...sending, transferredBytes: "9007199254740992", totalBytes: "9007199254740993" },
+      ]);
+      return isolated.percent();
+    })();
+    const fullStillSending = (() => {
+      const isolated = createPanelProgress();
+      isolated.replace([{ ...sending, transferredBytes: "100", totalBytes: "100" }]);
+      return isolated.percent();
+    })();
+    assert.deepEqual([waitingOnly, zeroTotal, huge, fullStillSending], [null, 0, 99, 100]);
+    target.dispatchEvent(
+      new CustomEvent("transfers-changed", {
+        detail: {
+          sequence: 9,
+          records: [{ ...receiving, transferId: "inc2" }],
+        },
+      }),
+    );
+    target.dispatchEvent(
+      new CustomEvent("transfer-progress", {
+        detail: { transferId: "inc", transferredBytes: "220" },
+      }),
+    );
+    assert.equal(store.get("inc"), undefined);
+    stop();
+  } finally {
+    stopOut();
+    stopInc();
+    stopB();
+    stopHeader();
+    store.dispose();
+    globalThis.window = originalWindow;
+  }
+});
+
+test("recentRate", () => {
+  let now = 0;
+  const store = createPanelProgress(() => now);
+  const { out } = peerRecords();
+  const sending = { ...out, transferredBytes: "0", totalBytes: "10000" };
+  store.replace([sending]);
+  const rates = [store.rate("out")];
+  now = 500;
+  store.update({ ...sending, transferredBytes: "1024" });
+  rates.push(store.rate("out"));
+  now = 2000;
+  store.update({ ...sending, transferredBytes: "4096" });
+  rates.push(store.rate("out"));
+  store.replace([{ ...sending, transferredBytes: "4096" }]);
+  now = 2500;
+  store.update({ ...sending, transferredBytes: "7168" });
+  rates.push(store.rate("out"));
+  now = 4500;
+  rates.push(store.rate("out"));
+  store.replace([{ ...sending, transferredBytes: "7168", state: { kind: "completed" } }]);
+  const endedRate = store.rate("out");
+  store.replace([{ ...sending, transferId: "out2", transferredBytes: "0" }]);
+  const newRate = store.rate("out2");
+  store.dispose();
+  assert.deepEqual(rates, [null, 2048n, 2048n, 3072n, 0n]);
+  assert.deepEqual(
+    [endedRate, newRate, store.get("out"), store.percent()],
+    [null, null, undefined, null],
+  );
 });

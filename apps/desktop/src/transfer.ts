@@ -236,11 +236,37 @@ export function latestByPeer(records: readonly TransferRecord[]): Map<string, Tr
   return latest;
 }
 
-function sendPercent(record: TransferRecord) {
+export function transferPercent(record: TransferRecord) {
   const total = BigInt(record.totalBytes);
   if (total === BigInt(0)) return 0;
   const percent = (BigInt(record.transferredBytes) * BigInt(100)) / total;
   return percent > BigInt(100) ? 100 : Number(percent);
+}
+
+export function canReveal(record: TransferRecord): boolean {
+  return record.direction === "receive" && record.state.kind === "completed";
+}
+
+export function splitTransfers(records: readonly TransferRecord[]): {
+  active: TransferRecord[];
+  ended: TransferRecord[];
+} {
+  const indexed = records.map((record, index) => ({ record, index }));
+  const active = indexed
+    .filter(({ record }) => activeKinds.has(record.state.kind))
+    .sort(
+      (left, right) => right.record.startedAt - left.record.startedAt || right.index - left.index,
+    )
+    .map(({ record }) => record);
+  const ended = indexed
+    .filter(({ record }) => !activeKinds.has(record.state.kind))
+    .sort((left, right) => {
+      const leftAt = left.record.endedAt ?? left.record.startedAt;
+      const rightAt = right.record.endedAt ?? right.record.startedAt;
+      return rightAt - leftAt || right.index - left.index;
+    })
+    .map(({ record }) => record);
+  return { active, ended };
 }
 
 function cancelledLabel(record: TransferRecord) {
@@ -255,7 +281,7 @@ export function transferStatus(record: TransferRecord): string | undefined {
       case "waiting":
         return "请求发送";
       case "receiving":
-        return `↓ ${sendPercent(record)}%`;
+        return `↓ ${transferPercent(record)}%`;
       case "completed":
         return "已接收";
       case "rejected":
@@ -284,7 +310,7 @@ export function transferStatus(record: TransferRecord): string | undefined {
     case "waiting":
       return "等待对方确认";
     case "sending":
-      return `↑ ${sendPercent(record)}%`;
+      return `↑ ${transferPercent(record)}%`;
     case "completed":
       return record.acceptedCount !== null &&
         record.acceptedCount > 0 &&

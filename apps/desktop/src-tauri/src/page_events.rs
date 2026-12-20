@@ -59,6 +59,7 @@ mod tests {
             "discovery-changed",
             "transfers-changed",
             "transfer-progress",
+            "file-drag",
         ] {
             let js = event_script("http://127.0.0.1:1420", name, &detail).unwrap();
             assert!(js.starts_with(

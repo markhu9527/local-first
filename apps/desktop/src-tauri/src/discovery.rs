@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use local_first_core::discovery::{DiscoveryConfig, DiscoveryService, DiscoverySnapshot};
 use local_first_core::identity::DeviceIdentity;
-use tauri::{Config, Manager, RunEvent, State};
+use tauri::{Manager, RunEvent, State};
 
 #[cfg(windows)]
 mod network_monitor;
@@ -16,8 +16,6 @@ use network_monitor::{NetworkMonitor, NetworkSource};
 
 const LOOPBACK_PORT_ENV: &str = "LOCAL_FIRST_DISCOVERY_LOOPBACK_PORT";
 const IDENTITY_DIR_ENV: &str = "LOCAL_FIRST_IDENTITY_DIR";
-const MAIN_WINDOW: &str = "main";
-
 pub(crate) struct DiscoveryState {
     runtime: Arc<Mutex<DiscoveryRuntime>>,
     #[cfg(windows)]
@@ -69,28 +67,6 @@ fn identity_dir(
     }
 }
 
-fn main_origin(config: &Config) -> String {
-    if tauri::is_dev()
-        && let Some(url) = &config.build.dev_url
-    {
-        return url.origin().ascii_serialization();
-    }
-    if cfg!(windows) {
-        let https = config
-            .app
-            .windows
-            .iter()
-            .any(|window| window.label == MAIN_WINDOW && window.use_https_scheme);
-        if https {
-            "https://tauri.localhost".into()
-        } else {
-            "http://tauri.localhost".into()
-        }
-    } else {
-        "tauri://localhost".into()
-    }
-}
-
 pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let port = std::env::var_os(LOOPBACK_PORT_ENV);
     let config = parse_discovery_config(port.as_deref())?;
@@ -99,19 +75,9 @@ pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Erro
     })?;
     let identity = DeviceIdentity::load_or_create(&dir)
         .map_err(|error| format!("无法加载设备身份（{}）：{error}", dir.display()))?;
-    let origin = serde_json::to_string(&main_origin(app.config()))?;
     let app_handle = app.handle().clone();
     let service = DiscoveryService::new(&identity, move |snapshot| {
-        if let Some(window) = app_handle.get_webview_window(MAIN_WINDOW)
-            && let Ok(detail) = serde_json::to_string(&snapshot)
-        {
-            // Check the origin in the document that actually receives the script.
-            let _ = window.eval(format!(
-                "if (this.location.protocol + '//' + this.location.host === {origin}) {{\
-                   this.dispatchEvent(new CustomEvent('discovery-changed', {{ detail: {detail} }}));\
-                 }}"
-            ));
-        }
+        crate::page_events::dispatch(&app_handle, "discovery-changed", &snapshot);
     });
     let runtime = Arc::new(Mutex::new(DiscoveryRuntime {
         config: Some(config),

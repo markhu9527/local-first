@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod discovery;
+mod page_events;
 
 #[tauri::command]
 fn core_version() -> &'static str {

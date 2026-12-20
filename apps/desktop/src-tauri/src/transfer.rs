@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::discovery::DiscoveryState;
 
+mod download;
 mod queue;
 mod records;
 mod send;

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { compareFiles } from "./transfer-acceptance.mjs";
-import { summarize } from "./transfer-load.mjs";
+import { assertViews, duplexElapsed, measureViews, summarize } from "./transfer-load.mjs";
 
 const SAMPLE = 1_048_577;
 
@@ -87,4 +87,76 @@ test("progress clock", () => {
   assert.throws(() => summarize(G, 2000, [second, { ...first, at: 510 }]));
   assert.throws(() => summarize(G, 0, [first]));
   assert.throws(() => summarize(G, 2000, []));
+});
+
+function view(at, id, pin, row = pin) {
+  return {
+    at,
+    pins: [{ id, text: pin }],
+    rows: [{ id, text: row }],
+  };
+}
+
+test("progress stall window", () => {
+  const deviceId = "DEVICE";
+  const probe = {
+    views: [
+      view(10, deviceId, "等待对方确认"),
+      view(100, deviceId, "↑ 10%"),
+      view(180, deviceId, "↑ 10%"),
+      view(350, deviceId, "↑ 40%"),
+      view(600, deviceId, "已送达"),
+      view(5600, deviceId, null),
+    ],
+    changed: [
+      {
+        at: 90,
+        records: [{ transferId: "t1", direction: "send", state: "sending" }],
+      },
+      {
+        at: 600,
+        records: [{ transferId: "t1", direction: "send", state: "completed" }],
+      },
+    ],
+  };
+  const measured = measureViews(probe, deviceId, "t1");
+  assert.equal(measured.insufficient, false);
+  assert.ok(measured.stallMs < 1000, `stall ${measured.stallMs} includes post-complete DOM`);
+  assert.ok(measured.samples >= 2);
+  assertViews(probe, deviceId, "t1");
+});
+
+test("progress samples required", () => {
+  const deviceId = "DEVICE";
+  const probe = {
+    views: [view(10, deviceId, "等待对方确认"), view(20, "OTHER", "↑ 10%")],
+    changed: [
+      {
+        at: 10,
+        records: [{ transferId: "t1", direction: "send", state: "sending" }],
+      },
+      {
+        at: 40,
+        records: [{ transferId: "t1", direction: "send", state: "completed" }],
+      },
+    ],
+  };
+  const measured = measureViews(probe, deviceId, "t1");
+  assert.equal(measured.insufficient, true);
+  assert.equal(measured.stallMs, null);
+  assert.throws(() => assertViews(probe, deviceId, "t1"));
+});
+
+test("duplex per-transfer elapsed", () => {
+  const timing = duplexElapsed({
+    t0ab: 1000,
+    t0ba: 1040,
+    t1ab: 2300,
+    t1ba: 2500,
+  });
+  assert.equal(timing.abElapsedMs, 1300);
+  assert.equal(timing.baElapsedMs, 1460);
+  assert.equal(timing.combinedElapsedMs, 1500);
+  assert.notEqual(timing.abElapsedMs, timing.baElapsedMs);
+  assert.equal(timing.pollMs, 35);
 });

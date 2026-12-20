@@ -121,7 +121,19 @@ async function stopProcess(proc, label, stop) {
   }
 }
 
-async function attach(app, debugPort, { timeout, inspect } = {}) {
+async function attach(app, debugPort, { timeout, inspect, origin = devUrl } = {}) {
+  await until(
+    async () => (await tcpListeners(debugPort)).some(({ address }) => address === `${loopback}:${debugPort}`),
+    "WebView2 debug port",
+    timeout,
+  );
+  await ownedProcesses(app);
+  const owned = await ownedProcesses(app);
+  const desktops = owned.filter((entry) => isDesktopProcess(app, entry));
+  assert.equal(desktops.length, 1, `native A in launcher ${app.child.pid} tree: ${app.desktopPath}`);
+  [app.desktop] = desktops;
+  const listener = await assertDesktopAndLoopback(app.desktop.pid, debugPort);
+  await assertCdpListener(app, listener);
   const target = await until(
     async () => {
       requireRunning(app, "A");
@@ -130,9 +142,15 @@ async function attach(app, debugPort, { timeout, inspect } = {}) {
         signal: AbortSignal.timeout(800),
       }).catch(() => undefined);
       if (response?.ok) {
-        return (await response.json()).find(
-          (tab) => tab.type === "page" && tab.webSocketDebuggerUrl,
+        const pages = (await response.json()).filter(
+          (tab) =>
+            tab.type === "page" &&
+            tab.webSocketDebuggerUrl &&
+            typeof tab.url === "string" &&
+            tab.url.startsWith(origin),
         );
+        assert.ok(pages.length <= 1, `unique ${origin} page`);
+        return pages[0];
       }
     },
     "WebView2 DevTools endpoint",
@@ -141,6 +159,7 @@ async function attach(app, debugPort, { timeout, inspect } = {}) {
   const url = new URL(target.webSocketDebuggerUrl);
   assert.equal(url.hostname, loopback);
   assert.equal(Number(url.port), debugPort);
+  assert.ok(target.id, "CDP target id");
 
   const socket = new WebSocket(url);
   try {
@@ -172,7 +191,7 @@ async function attach(app, debugPort, { timeout, inspect } = {}) {
       socket.send(JSON.stringify({ id, method, params }));
     });
   }
-  return {
+  const cdp = {
     command,
     attachedUrl: target.url,
     async evaluate(expression) {
@@ -190,6 +209,13 @@ async function attach(app, debugPort, { timeout, inspect } = {}) {
     },
     close: () => socket.close(),
   };
+  try {
+    assert.equal(await cdp.evaluate("location.origin"), origin);
+  } catch (error) {
+    cdp.close();
+    throw error;
+  }
+  return cdp;
 }
 
 async function netstat(protocol) {
@@ -2105,6 +2131,11 @@ async function withDiscoveryFixture(
       await mkdir(folderPath);
       pickFiles = JSON.stringify([samplePath, folderPath]);
     }
+    if (pick === "cancel-transfer") {
+      const samplePath = join(profile, "发送.bin");
+      await writeFile(samplePath, Buffer.alloc(65536, 7));
+      pickFiles = JSON.stringify([samplePath]);
+    }
     const downloads = receive ? join(profile, "downloads") : undefined;
     if (downloads) {
       await mkdir(downloads);
@@ -2151,6 +2182,7 @@ async function withDiscoveryFixture(
       let nextProcessCheck = 0;
       cdp = await attach(app, debugPort, {
         timeout: Math.max(0, desktopDeadline - performance.now()),
+        origin: acceptance === "release" ? releaseOrigin : devUrl,
         inspect: async () => {
           if (performance.now() < nextProcessCheck) return;
           await ownedProcesses(app);
@@ -3076,6 +3108,7 @@ async function assertDesktopPair(fixture, variant, aDevice, timeOrigin) {
       try {
         cdp = await attach(app, debugPort, {
           timeout: Math.max(0, deadline - performance.now()),
+          origin: source,
           inspect: async () => {
             if (!app.owned.size) await ownedProcesses(app);
           },
@@ -3954,6 +3987,289 @@ async function assertSend(fixture, scenario) {
   assert.equal(records[0].acceptedCount, null);
 }
 
+const readTransferSnapshot = (cdp) =>
+  cdp.evaluate("window.__TAURI_INTERNALS__.invoke('transfer_snapshot')");
+const readRowText = (cdp) =>
+  cdp.evaluate(`document.querySelector(".device-row .row-status")?.textContent.trim()`);
+
+async function assertDownloads(downloads, published) {
+  const expected = new Map([
+    ["样本.bin", "old0"],
+    ["样本 (1).bin", "old1"],
+  ]);
+  if (published) expected.set("完成.bin", "done");
+  assert.deepEqual((await readdir(downloads)).sort(), [...expected.keys()].sort());
+  for (const [name, text] of expected)
+    assert.deepEqual(await readFile(join(downloads, name)), Buffer.from(text));
+}
+
+async function waitDownloads(downloads, published) {
+  await until(async () => {
+    try {
+      await assertDownloads(downloads, published);
+      return true;
+    } catch {
+      return undefined;
+    }
+  }, "download directory");
+}
+
+async function listenCancelPeer(fixture) {
+  const { peer, cdp, packets, instanceId, listenPorts } = fixture;
+  peer.send("CANCEL_LISTEN");
+  const listening = Number(await peer.waitFor("LISTENING", 22_000));
+  const peerPort = await transferPortOf(peer.child.pid);
+  assert.equal(listening, peerPort);
+  listenPorts.set(instanceId, peerPort);
+  await peerFound(peer);
+  const bPacket = packets.find((packet) => JSON.parse(packet.wire).instanceId === instanceId);
+  assert.ok(bPacket, "B announcement");
+  const b = JSON.parse(bPacket.wire);
+  assert.equal(b.transferPort, peerPort);
+  await until(async () => {
+    const snapshot = await readSnapshot(cdp);
+    return snapshot.peers?.some((entry) => entry.deviceId === b.deviceId) ? snapshot : undefined;
+  }, "A sees B");
+  peer.send("SNAPSHOT");
+  const peerSnapshot = JSON.parse(await peer.waitFor("SNAPSHOT"));
+  const a = JSON.parse((await until(() => packets[0], "A announcement")).wire);
+  assert.ok(
+    peerSnapshot.peers?.some((entry) => entry.deviceId === a.deviceId),
+    "B sees A",
+  );
+  return { a, b };
+}
+
+async function startSend(fixture, hold) {
+  const { peer, cdp } = fixture;
+  if (!fixture.cancelReady) {
+    await listenCancelPeer(fixture);
+    fixture.cancelReady = true;
+  }
+  await until(async () => {
+    const disabled = await cdp.evaluate(
+      `document.querySelector(".radar-header .send-button")?.disabled`,
+    );
+    return disabled === false ? true : undefined;
+  }, "send button enabled");
+  await cdp.evaluate(`document.querySelector(".radar-header .send-button")?.click()`);
+  const id = await peer.waitFor("CANCEL_PENDING", 22_000);
+  assert.match(id, uuid);
+  await until(async () => {
+    const record = (await readTransferSnapshot(cdp)).records.find((entry) => entry.transferId === id);
+    return record?.direction === "send" && record.state.kind === "waiting" ? record : undefined;
+  }, "A send waiting");
+  if (hold) {
+    peer.send(`CANCEL_HOLD ${id}`);
+    assert.equal(await peer.waitFor("CANCEL_BLOCKED", 22_000), id);
+    await until(async () => {
+      const record = (await readTransferSnapshot(cdp)).records.find(
+        (entry) => entry.transferId === id,
+      );
+      return record?.state.kind === "sending" &&
+        record.transferredBytes === "65536" &&
+        record.totalBytes === "65536"
+        ? record
+        : undefined;
+    }, "A send blocked at full size");
+  }
+  return id;
+}
+
+async function startReceive(fixture, accept) {
+  const { peer, cdp, downloads } = fixture;
+  if (!fixture.cancelReady) {
+    await listenCancelPeer(fixture);
+    fixture.cancelReady = true;
+  }
+  peer.send("CANCEL_OFFER");
+  const id = await peer.waitFor("CANCEL_SENT", 22_000);
+  assert.match(id, uuid);
+  await until(async () => {
+    const record = (await readTransferSnapshot(cdp)).records.find((entry) => entry.transferId === id);
+    const dialog = await readReceiveDialog(cdp);
+    return record?.pending && dialog.dialogCount === 1 ? record : undefined;
+  }, "A pending receive");
+  if (accept) {
+    await clickButton(cdp, "接收");
+    await until(async () => {
+      const record = (await readTransferSnapshot(cdp)).records.find(
+        (entry) => entry.transferId === id,
+      );
+      return record?.state.kind === "receiving" ? record : undefined;
+    }, "A receiving");
+    await until(async () => {
+      try {
+        assert.deepEqual(await readFile(join(downloads, "完成.bin")), Buffer.from("done"));
+        return true;
+      } catch {
+        return undefined;
+      }
+    }, "published first file");
+    const part = await until(async () => {
+      const names = await readdir(downloads);
+      return names.find((name) => name.startsWith(`.${id}-1-`) && name.endsWith(".lfpart"));
+    }, "unfinished second file");
+    assert.equal((await readFile(join(downloads, part))).length, 65536);
+    assert.equal((await readdir(downloads)).includes("未完.bin"), false);
+  }
+  return id;
+}
+
+async function rejectCancel(cdp, id) {
+  const before = await readTransferSnapshot(cdp);
+  assert.equal(
+    await cdp.evaluate(`window.__TAURI_INTERNALS__.invoke("transfer_cancel",
+  {transferId:${JSON.stringify(id)}}).catch(String)`),
+    "该记录无法取消",
+  );
+  const after = await readTransferSnapshot(cdp);
+  assert.deepEqual(after, before);
+}
+
+async function waitCancelEnd(peer) {
+  return JSON.parse(await peer.waitFor("CANCEL_END", 22_000));
+}
+
+async function assertPeerCancel(fixture, id, side, reason, checkRow = true) {
+  const { peer, cdp } = fixture;
+  const end = await waitCancelEnd(peer);
+  assert.deepEqual(end, { id, by: side, reason });
+  const record = await until(async () => {
+    const current = (await readTransferSnapshot(cdp)).records.find((entry) => entry.transferId === id);
+    return current?.state.kind === "cancelled" ? current : undefined;
+  }, "A cancelled record");
+  assert.deepEqual(record.state, { kind: "cancelled", by: "peer", reason });
+  assert.equal("pending" in record, false);
+  if (checkRow) {
+    const rowText = await until(async () => {
+      const text = await readRowText(cdp);
+      return text === (reason === "shutdown" ? "对方已退出" : "对方已取消") ? text : undefined;
+    }, "A cancel row");
+    assert.equal(rowText, reason === "shutdown" ? "对方已退出" : "对方已取消");
+  }
+  return record;
+}
+
+async function assertCancel(fixture, scenario) {
+  const { app, peer, cdp, packets, goodbyes, downloads, desktopPid, startPeer } = fixture;
+  await cdp.command("Page.enable");
+  if (scenario === "withdraw") {
+    const head = await startReceive(fixture, false);
+    const next = await startReceive(fixture, false);
+    const pending = (await readTransferSnapshot(cdp)).records.filter((record) => record.pending);
+    assert.deepEqual(
+      pending.map((record) => record.transferId),
+      [head, next],
+    );
+    await rejectCancel(cdp, "00000000-0000-0000-0000-000000000000");
+    await rejectCancel(cdp, head);
+    peer.send(`CANCEL_USER ${head}`);
+    await assertPeerCancel(fixture, head, "sender", "user", false);
+    await assert.rejects(respond(cdp, head, []));
+    const afterHead = (await readTransferSnapshot(cdp)).records.filter((record) => record.pending);
+    assert.deepEqual(
+      afterHead.map((record) => [record.transferId, record.pending.expiresAt]),
+      [[next, pending[1].pending.expiresAt]],
+    );
+    const dialog = await readReceiveDialog(cdp);
+    assert.deepEqual([dialog.dialogCount, dialog.queueHint], [1, undefined]);
+    await rejectCancel(cdp, head);
+    peer.send(`CANCEL_USER ${next}`);
+    await assertPeerCancel(fixture, next, "sender", "user");
+    const lastDialog = await readReceiveDialog(cdp);
+    const toast = await cdp.evaluate(
+      `document.querySelector(".receive-toast")?.textContent.trim()`,
+    );
+    const rowText = await readRowText(cdp);
+    assert.deepEqual([lastDialog.dialogCount, toast, rowText], [0, undefined, "对方已取消"]);
+    await waitDownloads(downloads, false);
+    return;
+  }
+  if (scenario === "peer-send") {
+    const id = await startReceive(fixture, true);
+    peer.send(`CANCEL_USER ${id}`);
+    await assertPeerCancel(fixture, id, "sender", "user");
+    await waitDownloads(downloads, true);
+    return;
+  }
+  if (scenario === "peer-receive") {
+    const id = await startSend(fixture, true);
+    peer.send(`CANCEL_USER ${id}`);
+    await assertPeerCancel(fixture, id, "receiver", "user");
+    await waitDownloads(downloads, false);
+    return;
+  }
+  if (scenario === "peer-exit") {
+    const id = await startReceive(fixture, true);
+    const b = JSON.parse(
+      packets.find((packet) => JSON.parse(packet.wire).instanceId === fixture.instanceId).wire,
+    );
+    peer.send("CANCEL_SHUTDOWN");
+    await assertPeerCancel(fixture, id, "sender", "shutdown", false);
+    await until(
+      () => goodbyes.some((packet) => JSON.parse(packet.wire).instanceId === fixture.instanceId),
+      "B goodbye",
+    );
+    await until(async () => {
+      const page = await readUi(cdp);
+      return page.rows.length === 0 ? page : undefined;
+    }, "B removed from sidebar");
+    const kept = (await readTransferSnapshot(cdp)).records.find((entry) => entry.transferId === id);
+    assert.deepEqual(kept.state, { kind: "cancelled", by: "peer", reason: "shutdown" });
+    assert.equal(await peer.waitFor("CANCEL_STOPPED", 22_000), "");
+    await stopProcess(peer, `B ${peer.child.pid}`, () => peer.send("STOP"));
+    const restarted = startPeer();
+    const waiting = await restarted.waitFor("WAITING");
+    assert.match(waiting, uuid);
+    restarted.send("GO");
+    const found = await peerFound(restarted);
+    assert.equal(found.snapshot.localName, b.displayName);
+    await until(async () => {
+      const snapshot = await readSnapshot(cdp);
+      return snapshot.peers?.some((entry) => entry.deviceId === b.deviceId) ? snapshot : undefined;
+    }, "B reappeared");
+    const rowText = await until(async () => {
+      const text = await readRowText(cdp);
+      return text === "对方已退出" ? text : undefined;
+    }, "shutdown row after reappear");
+    assert.equal(rowText, "对方已退出");
+    await waitDownloads(downloads, true);
+    fixture.peer = restarted;
+    return;
+  }
+  if (scenario === "desktop-exit") {
+    const sendId = await startSend(fixture, true);
+    const receiveId = await startReceive(fixture, true);
+    cdp.close();
+    fixture.cdp = undefined;
+    const closed = await updateOwnedProcesses([app.desktop], "close");
+    assert.ok(closed[0]?.changed, `close native A window ${app.desktop.pid}`);
+    await until(() => app.exit, "A exit");
+    assert.equal(app.exit.code, 0);
+    await until(
+      () =>
+        goodbyes.some(
+          (packet) => JSON.parse(packet.wire).instanceId === JSON.parse(packets[0].wire).instanceId,
+        ),
+      "A goodbye",
+    );
+    assert.deepEqual(await ipv4ListenersFor(desktopPid), []);
+    const ends = new Map();
+    for (let i = 0; i < 2; i += 1) {
+      const end = await waitCancelEnd(peer);
+      assert.equal(ends.has(end.id), false);
+      ends.set(end.id, end);
+    }
+    assert.equal(ends.size, 2);
+    assert.deepEqual(ends.get(sendId), { id: sendId, by: "sender", reason: "shutdown" });
+    assert.deepEqual(ends.get(receiveId), { id: receiveId, by: "receiver", reason: "shutdown" });
+    await assertDownloads(downloads, true);
+    return;
+  }
+  throw new Error(`unknown cancel scenario ${scenario}`);
+}
+
 async function main() {
   assert.equal(process.platform, "win32", "this acceptance test uses Windows and WebView2");
   const [, , peerExe, mode, variant, ...extra] = process.argv;
@@ -3962,12 +4278,18 @@ async function main() {
       !extra.length &&
       (mode === "--acceptance"
         ? ["dev", "release", "debug-exe"].includes(variant)
-        : variant === undefined &&
-          [undefined, "--retry", "--recovery", "--transfer", "--send", "--receive"].includes(mode)),
-    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--retry|--recovery|--acceptance <dev|release|debug-exe>]",
+        : mode === "--cancel"
+          ? variant === undefined || ["debug-exe", "release"].includes(variant)
+          : variant === undefined &&
+            [undefined, "--retry", "--recovery", "--transfer", "--send", "--receive"].includes(mode)),
+    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--cancel [debug-exe|release]|--retry|--recovery|--acceptance <dev|release|debug-exe>]",
   );
   await access(peerExe);
-  if (variant !== "dev") await access(variant === "release" ? releaseExecutable : executable);
+  if (mode !== "--cancel" || variant !== "release") {
+    if (variant !== "dev") await access(variant === "release" ? releaseExecutable : executable);
+  } else {
+    await access(releaseExecutable);
+  }
 
   if (mode === "--acceptance") {
     await withDiscoveryFixture(peerExe, (fixture) => assertOfflineLifecycle(fixture, variant), {
@@ -3999,6 +4321,16 @@ async function main() {
       pick: "files",
     });
     console.log("T02 desktop send passed");
+  } else if (mode === "--cancel") {
+    const run = variant ?? "debug-exe";
+    for (const scenario of ["withdraw", "peer-send", "peer-receive", "peer-exit", "desktop-exit"]) {
+      await withDiscoveryFixture(peerExe, (fixture) => assertCancel(fixture, scenario), {
+        acceptance: run,
+        pick: "cancel-transfer",
+        receive: true,
+      });
+    }
+    console.log(`T07 desktop cancel passed (${run})`);
   } else if (mode === "--transfer") {
     const occupier = createServer();
     occupier.listen(45679, loopback);

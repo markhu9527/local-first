@@ -300,7 +300,7 @@ git commit -m "docs: 记录 Windows 本机文件传输验收结果与边界"
 
 1. 双实例自动化：`--pair-flow` 两次完整通过，输出 `T11 desktop flows passed (debug-exe)`。覆盖撤回、拒绝后重发与重名、60 秒超时、双向重叠、双方在途取消、模拟换网后清表仍可取消、移走后两处入口提示。发现与既有传输回归在 Debug/Release 下通过。
 2. Release 1 GiB：`--pair-load release` 两次通过。第二次 A→B 吞吐 916.5 / 952.8 / 953.8 MiB/s，B→A 943.0 / 955.5 / 973.2 MiB/s，双向各约 750.1 MiB/s。主进程工作集约 28–31 MiB。进度约 4 Hz，相邻间隔约 250 ms，进度事件约 80–85 字节，单向完整快照 4 次。`paired_read` 显示本机 Tokio 读法慢于同步 Direct，但两者都高于千兆线速约 119 MiB/s。
-3. Windows 手动验收：自动化与受控 CDP 已覆盖的项目见下表。真实资源管理器拖放、系统多选框、物理按键、任务栏闪烁、真实资源管理器定位和真实设备掉线未观察。
+3. Windows 手动验收：自动化与受控 CDP 已覆盖的项目见下表。真实资源管理器拖放、物理按键、任务栏闪烁和真实设备掉线未观察。系统多选与真实资源管理器定位见后文补测。
 4. 仓库检查：Node 29 项、前端构建、format、lint、`cargo test --workspace --locked`、fmt、clippy、Core 独立编译和依赖树均完成。桌面 52 通过，`transfer_read` 1 通过 / 1 ignored，Core 168 通过 / 4 ignored。clippy 仍只有 `peers.rs` 两处既有 `cloned_ref_to_slice_refs` 警告。
 
 本轮不能报全部通过，因为手动验收中的原生项仍未验证。
@@ -316,7 +316,7 @@ git commit -m "docs: 记录 Windows 本机文件传输验收结果与边界"
 | 5 保存 | 双桌面重名得到 `样本.bin`、`样本 (1).bin`、`样本 (2).bin` | `--receive` 由独立 Core 发送非法名并核对落盘 | Windows 源不能直接创建非法名 |
 | 6 大文件 | 两个 Release 实例互传 1 GiB，逐字节一致 | Task 2 原始样本；Task 3 读法对照 | DOM 进度约 250 ms 更新；肉眼流畅度未观察 |
 | 7 设备消失 | Debug 下模拟网络状态后列表清空，面板保留名称、进度继续并可取消 | Task 1 `offlinePanel`；`--panel` 合成离线 | 真实设备掉线未观察 |
-| 8 定位 | 部分接收后移走文件，侧栏和面板均提示「文件已被移走或删除」，5 秒后只留面板入口 | Task 1 `moved`；`--panel` 拦截定位；Rust `moved_file` | 未打开真实资源管理器核对选中项 |
+| 8 定位 | 部分接收后移走文件，侧栏和面板均提示「文件已被移走或删除」，5 秒后只留面板入口。后轮已观察真实资源管理器选中首个实际发布的重名文件，见「资源管理器真实定位」 | Task 1 `moved`；`--panel` 拦截定位；Rust `moved_file` | 成功定位的关窗复开未做成：两次打开都复用了操作前已有 HWND，未关闭这些窗口 |
 
 ### 失败、复测与清理
 
@@ -326,7 +326,7 @@ git commit -m "docs: 记录 Windows 本机文件传输验收结果与边界"
 
 ### 未验证
 
-真实资源管理器拖放、系统多选框、物理键鼠、任务栏闪烁、真实资源管理器定位、真实设备掉线、开发模式 `--pair`/`--progress`/`--panel`/`--cancel`、千兆局域网双机、防火墙首次放行、Windows 与 macOS/麒麟 V10 互传，以及 dialog/opener 在后两平台的行为。
+真实资源管理器拖放、物理键鼠、任务栏闪烁、真实设备掉线、开发模式 `--pair`/`--progress`/`--panel`/`--cancel`、千兆局域网双机、防火墙首次放行、Windows 与 macOS/麒麟 V10 互传，以及 dialog/opener 在后两平台的行为。系统多选与取消、真实资源管理器定位见后文补测。
 
 ## 基线 419a94f 定向复验
 
@@ -387,7 +387,7 @@ pnpm tauri build --no-bundle
 node apps/desktop/tests/discovery-sync.mjs <Core 测试程序> --pair-load release
 ```
 
-本轮仍不能报全部通过：原生拖放、系统多选框、物理键鼠、任务栏闪烁、真实资源管理器定位和真实设备掉线未验。
+本轮仍不能报全部通过：原生拖放、物理键鼠、任务栏闪烁和真实设备掉线未验。系统多选与真实资源管理器定位见后文。
 
 ## 原生项限定尝试
 
@@ -413,4 +413,16 @@ BASE `0ac3dbabdf8b3f6e949fa820609569d16602e4f7`。上一轮 UIA 看到 `1148` �
 
 先 `BM_CLICK` 取消：对话框消失，发送按钮恢复，发送端无记录。再以 Base64 JSON 传入 `"甲.bin" "乙.bin"` 的完整路径，`WM_SETTEXT` 后 `WM_GETTEXT` 与预期逐字一致，才点击打开。接收端清单为 `甲.bin`、`乙.bin`，落盘字节与源文件一致。日志：`.superpowers/sdd/file-transfer-t11/win32-picker.log`。
 
-仍未验：真实资源管理器拖放、物理键鼠、任务栏闪烁、真实资源管理器定位、真实设备掉线。
+仍未验：真实资源管理器拖放、物理键鼠、任务栏闪烁、真实设备掉线。真实资源管理器定位见下一节。
+
+## 资源管理器真实定位
+
+BASE `4fe40a81295935e5d8151c1db224a062da1f8cc0`。未重跑已验模式。沿用此前按 15680 构建的 Debug 可执行文件和本机 Vite `http://127.0.0.1:15680`。自启双实例，页面不拦截 `transfer_reveal`，也不绕过产品 opener。探针和日志在 `.superpowers/sdd/file-transfer-t11/`。
+
+B 的下载目录预置 `中.bin`。A 发送 `先.bin`、`中.bin`、`后.bin`，B 只收后两件。落盘为原件 `中.bin`、`中 (1).bin`、`后.bin`，后两件与源文件逐字节一致，原件内容未变。接收记录 `firstFileName` 为 `中.bin`。
+
+完成后 17 ms 内用 CDP 点击 B 侧栏「在文件夹中显示」，页面无错误。事先启动的隐蔽 PowerShell `-STA` 辅助用 `Shell.Application` 只读核对本轮唯一测试目录：匹配窗口只有 1 个标签，`Document.SelectedItems()` 的完整路径对应该目录下首个实际发布文件 `中 (1).bin`。随后从面板点击同一操作，选中项仍是 `中 (1).bin`。第一次尝试在完成后 21 ms 点击侧栏，同样选中该文件。
+
+操作前已记录资源管理器 HWND。两次成功观察里，显示本轮测试目录的窗口都复用了点击前已存在的 HWND，不是全新窗口。按约束没有关闭这些窗口，也没有向其他资源管理器窗口输入、导航或发命令。因此未再单独观察关窗后的第二次全新打开。用户原有窗口未动。日志：`.superpowers/sdd/file-transfer-t11/explorer-reveal.log`。
+
+仍未验：真实资源管理器拖放、物理键鼠、任务栏闪烁、真实设备掉线。

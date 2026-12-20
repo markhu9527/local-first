@@ -11,6 +11,7 @@
 - 列表从空变为有设备时，默认选中第一台。点选侧栏中的设备会切到对应页，扫描图与侧栏按完整设备 ID 同步高亮。同名或同 IP 的设备可分别选中。
 - 同一设备在原行更换实例、改名或更新平台时保留选择。前面的设备离线导致所选设备跨页时，扫描图跟随选中项。所选设备离线后取消选择。
 - 再次点选、按 `Esc` 或手动翻页可取消选择。选择、翻页、折叠侧栏和切换明暗主题均在前端完成。
+- 把文件拖到扫描图或侧栏设备上会按完整设备 ID 选中该设备；折叠侧栏在拖动期间仍显示可放置的设备图标，离开或松开后恢复原来的折叠状态。
 
 | 页面提示 | 含义与处理 |
 | --- | --- |
@@ -151,7 +152,7 @@ Core 通过了 512 字节边界、非法报文不续期、同身份过滤、实�
 
 WebView2 验证了同身份的两个进程互相过滤且都能发现第三台设备、同名选择、跨页高亮、六种图标和未知平台回退。页面刷新、故障重试和模拟换网恢复均通过，稳定心跳期间没有额外的快照请求或变更事件。Debug、开发和 Release 验收均确认桌面公告带与进程监听一致的传输端口，双桌面实例的端口分别匹配各自 PID。
 
-在仓库根目录执行 `cargo test --locked -p local-first-core --lib discovery::` 可复验 Core。Windows 桌面验收脚本以 `cargo test --locked -p local-first-core --lib --no-run` 输出的测试程序路径为首个参数，用 `--acceptance` 选择 `dev`、`debug-exe` 或 `release`。`--retry` 和 `--recovery` 可分别复验故障重试与模拟网络恢复。`--transfer` 复验传输端口公告、入站待确认后主动拒绝、刷新后仍保留拒绝记录，以及退出后端口释放。默认开发端口仍是 `1420`。若该端口被系统排除，可设置 `LOCAL_FIRST_TEST_DEV_PORT` 为可用端口；外部 Vite 使用同一端口，Debug 构建通过 `TAURI_CONFIG` 覆盖 `build.devUrl`。
+在仓库根目录执行 `cargo test --locked -p local-first-core --lib discovery::` 可复验 Core。Windows 桌面验收脚本以 `cargo test --locked -p local-first-core --lib --no-run` 输出的测试程序路径为首个参数，用 `--acceptance` 选择 `dev`、`debug-exe` 或 `release`。`--retry` 和 `--recovery` 可分别复验故障重试与模拟网络恢复。`--transfer` 复验传输端口公告、入站待确认后主动拒绝、刷新后仍保留拒绝记录，以及退出后端口释放。`--drop` 复验拖放命中和提示。默认开发端口仍是 `1420`。若该端口被系统排除，可设置 `LOCAL_FIRST_TEST_DEV_PORT` 为可用端口；外部 Vite 使用同一端口，Debug 构建通过 `TAURI_CONFIG` 覆盖 `build.devUrl`。
 
 **尚未实机验证**的场景包括断开外网后的真实局域网双机发现与离线移除、物理多网卡去重与换网、断网重连、休眠唤醒，以及 Windows 与 macOS、麒麟 V10 的互通。macOS 还需验证拒绝本地网络权限后重新授权能否恢复发现。
 

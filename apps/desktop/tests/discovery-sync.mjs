@@ -20,6 +20,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual, promisify } from "node:util";
+import { assertFileDrag } from "./file-drag.mjs";
 
 // Run from the repository root with the Core --lib test binary.
 const executable = resolve("target/debug/local-first.exe");
@@ -122,25 +123,48 @@ async function stopProcess(proc, label, stop) {
 }
 
 async function attach(app, debugPort, { timeout, inspect } = {}) {
+  const expectedOrigin = app.desktopPath === releaseExecutable ? releaseOrigin : devUrl;
+  const deadline = performance.now() + (timeout ?? 12_000);
   const target = await until(
     async () => {
       requireRunning(app, "A");
       await inspect?.();
+      const owned = await ownedProcesses(app);
+      const desktops = owned.filter((entry) => isDesktopProcess(app, entry));
+      if (desktops.length !== 1) return;
+      [app.desktop] = desktops;
+      const listeners = await tcpListeners(debugPort);
+      if (listeners.length !== 1) return;
+      const [listener] = listeners;
+      if (listener.address !== `${loopback}:${debugPort}`) return;
       const response = await fetch(`http://${loopback}:${debugPort}/json/list`, {
         signal: AbortSignal.timeout(800),
       }).catch(() => undefined);
-      if (response?.ok) {
-        return (await response.json()).find(
-          (tab) => tab.type === "page" && tab.webSocketDebuggerUrl,
-        );
-      }
+      if (!response?.ok) return;
+      const matches = (await response.json()).filter((tab) => {
+        if (tab.type !== "page" || !tab.webSocketDebuggerUrl || !tab.url) return false;
+        try {
+          return new URL(tab.url).origin === expectedOrigin;
+        } catch {
+          return false;
+        }
+      });
+      if (matches.length !== 1) return;
+      return matches[0];
     },
     "WebView2 DevTools endpoint",
-    timeout,
+    Math.max(0, deadline - performance.now()),
   );
+  const listeners = await tcpListeners(debugPort);
+  assert.equal(listeners.length, 1);
+  assert.equal(listeners[0].address, `${loopback}:${debugPort}`);
+  await assertCdpListener(app, listeners[0]);
+  const matches = [target];
+  assert.equal(matches.length, 1);
   const url = new URL(target.webSocketDebuggerUrl);
   assert.equal(url.hostname, loopback);
   assert.equal(Number(url.port), debugPort);
+  assert.equal(url.pathname, `/devtools/page/${target.id}`);
 
   const socket = new WebSocket(url);
   try {
@@ -172,7 +196,7 @@ async function attach(app, debugPort, { timeout, inspect } = {}) {
       socket.send(JSON.stringify({ id, method, params }));
     });
   }
-  return {
+  const cdp = {
     command,
     attachedUrl: target.url,
     async evaluate(expression) {
@@ -190,6 +214,13 @@ async function attach(app, debugPort, { timeout, inspect } = {}) {
     },
     close: () => socket.close(),
   };
+  try {
+    assert.equal(await cdp.evaluate("location.origin"), expectedOrigin);
+  } catch (error) {
+    cdp.close();
+    throw error;
+  }
+  return cdp;
 }
 
 async function netstat(protocol) {
@@ -371,7 +402,10 @@ function installProbe(gateResponses, snapshotError) {
   const transferListeners = new Map();
   const transferReads = [];
   const sends = [];
+  const drops = [];
+  const dragListeners = new Set();
   let transferNativeListens = 0;
+  let dragNative = 0;
   let holdNextSend = false;
   const requests = [];
   const dispatchIds = [];
@@ -400,6 +434,9 @@ function installProbe(gateResponses, snapshotError) {
       transferActive[type] += 1;
       transferListeners.set(listener, type);
     }
+    if (this === window && type === "file-drag" && typeof listener === "function") {
+      dragListeners.add(listener);
+    }
     if (this === window && type === event && typeof listener === "function") {
       const id = `window:${windowListenerChanges.length + 1}`;
       const wrapped = (message) => {
@@ -422,6 +459,7 @@ function installProbe(gateResponses, snapshotError) {
       transferListeners.delete(listener);
       transferActive[transferType] -= 1;
     }
+    if (this === window && type === "file-drag") dragListeners.delete(listener);
     const registered = this === window && type === event && windowListeners.get(listener);
     if (registered) {
       windowListeners.delete(listener);
@@ -463,6 +501,9 @@ function installProbe(gateResponses, snapshotError) {
         nativeListens: transferNativeListens,
       },
       sends,
+      drops,
+      dragActive: dragListeners.size,
+      dragNative,
     }),
     release(index) {
       const release = gates.get(index);
@@ -507,6 +548,21 @@ function installProbe(gateResponses, snapshotError) {
     if (url.hostname !== "ipc.localhost" && url.protocol !== "ipc:")
       return nativeFetch(input, init);
     const command = decodeURIComponent(url.pathname.slice(1));
+    if (command === "transfer_send_drop") {
+      const args = JSON.parse(init.body);
+      const record = { args, result: undefined, error: undefined };
+      drops.push(record);
+      const response = await nativeFetch(input, init);
+      try {
+        const body = await response.clone().text();
+        if (response.headers.get("Tauri-Response") !== "ok")
+          record.error = body ? JSON.parse(body) : body;
+        else record.result = body ? JSON.parse(body) : null;
+      } catch (error) {
+        record.error = String(error);
+      }
+      return response;
+    }
     if (command === "transfer_pick_and_send") {
       const args = JSON.parse(init.body);
       const record = { args, result: undefined, error: undefined };
@@ -556,6 +612,11 @@ function installProbe(gateResponses, snapshotError) {
       return nativeFetch(input, init);
     const args = JSON.parse(init.body);
     if (isListen && transferEvents.includes(args.event)) transferNativeListens += 1;
+    if (
+      isListen &&
+      (args.event === "file-drag" || String(args.event ?? "").startsWith("tauri://drag-"))
+    )
+      dragNative += 1;
     if (!isSnapshot && !isRetry && args.event !== event) return nativeFetch(input, init);
     const holdRetry = isRetry && gateNextRetry;
     if (holdRetry) gateNextRetry = false;
@@ -3963,8 +4024,16 @@ async function main() {
       (mode === "--acceptance"
         ? ["dev", "release", "debug-exe"].includes(variant)
         : variant === undefined &&
-          [undefined, "--retry", "--recovery", "--transfer", "--send", "--receive"].includes(mode)),
-    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--retry|--recovery|--acceptance <dev|release|debug-exe>]",
+          [
+            undefined,
+            "--retry",
+            "--recovery",
+            "--transfer",
+            "--send",
+            "--receive",
+            "--drop",
+          ].includes(mode)),
+    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--drop|--retry|--recovery|--acceptance <dev|release|debug-exe>]",
   );
   await access(peerExe);
   if (variant !== "dev") await access(variant === "release" ? releaseExecutable : executable);
@@ -3985,6 +4054,11 @@ async function main() {
   } else if (mode === "--receive") {
     await withDiscoveryFixture(peerExe, assertReceive, { receive: true });
     console.log("T03 desktop receive passed");
+  } else if (mode === "--drop") {
+    await withDiscoveryFixture(peerExe, (fixture) =>
+      assertFileDrag(fixture, { installProbe, reload, readProbe, readSnapshot, twoFrames, until }),
+    );
+    console.log("T06 desktop drop passed");
   } else if (mode === "--send") {
     await withDiscoveryFixture(peerExe, (fixture) => assertSend(fixture, "cancel"), {
       pick: "cancel",

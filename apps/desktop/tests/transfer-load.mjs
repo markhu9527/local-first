@@ -161,6 +161,7 @@ async function installLoadProbe(cdp) {
         sequence: event.detail.sequence,
         records: event.detail.records.map((record) => ({
           transferId: record.transferId,
+          deviceId: record.peer.deviceId,
           direction: record.direction,
           state: record.state.kind,
         })),
@@ -268,19 +269,42 @@ export function measureViews(probe, deviceId, transferId) {
   };
 }
 
+function activeMovingIds(probe, deviceId, at) {
+  let latest;
+  for (const entry of probe.changed ?? []) {
+    if (entry.at <= at) latest = entry;
+    else break;
+  }
+  if (!latest) return "";
+  return latest.records
+    .filter(
+      (record) =>
+        (!record.deviceId || record.deviceId === deviceId) &&
+        (record.state === "sending" || record.state === "receiving"),
+    )
+    .map((record) => record.transferId)
+    .sort()
+    .join(",");
+}
+
 export function assertViews(probe, deviceId, transferId) {
   const measured = measureViews(probe, deviceId, transferId);
   assert.equal(measured.insufficient, false, measured.note ?? "样本不足");
   let lastPin;
   let lastRow;
+  let lastSet;
   for (const sample of measured.points) {
+    const active = activeMovingIds(probe, deviceId, sample.at);
     assert.equal(sample.pin, sample.row);
     assert.ok(sample.pinPct >= 0 && sample.pinPct <= 100);
     assert.ok(sample.rowPct >= 0 && sample.rowPct <= 100);
-    if (lastPin !== undefined) assert.ok(sample.pinPct >= lastPin);
-    if (lastRow !== undefined) assert.ok(sample.rowPct >= lastRow);
+    if (lastSet === active) {
+      if (lastPin !== undefined) assert.ok(sample.pinPct >= lastPin);
+      if (lastRow !== undefined) assert.ok(sample.rowPct >= lastRow);
+    }
     lastPin = sample.pinPct;
     lastRow = sample.rowPct;
+    lastSet = active;
   }
   return measured;
 }

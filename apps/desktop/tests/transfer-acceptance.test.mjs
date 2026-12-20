@@ -147,6 +147,86 @@ test("progress samples required", () => {
   assert.throws(() => assertViews(probe, deviceId, "t1"));
 });
 
+function duplexRecord(transferId, direction, state, bytes) {
+  return {
+    transferId,
+    deviceId: "DEVICE",
+    direction,
+    state,
+    transferredBytes: String(bytes ?? 100),
+  };
+}
+
+function duplexProbe() {
+  const steps = [
+    [0, 0, 0],
+    [10, 40, 20],
+    [15, 100, 80],
+    [16, null, 80],
+    [19, null, 95],
+    [21, null, null],
+  ];
+  const labels = ["⇅ 0%", "⇅ 30%", "⇅ 90%", "↓ 80%", "↓ 95%", "完成"];
+  return {
+    views: steps.map(([t], index) => view(t + 0.1, "DEVICE", labels[index])),
+    changed: steps.map(([t, ab, ba]) => ({
+      at: t,
+      records: [
+        duplexRecord("ab", "send", ab === null ? "completed" : "sending", ab),
+        duplexRecord("ba", "receive", ba === null ? "completed" : "receiving", ba),
+      ],
+    })),
+  };
+}
+
+test("duplex set change allows drop", () => {
+  const probe = duplexProbe();
+  assertViews(probe, "DEVICE", "ba");
+  assertViews(probe, "DEVICE", "ab");
+});
+
+test("fixed set rejects rollback", () => {
+  const probe = {
+    views: [view(10.1, "DEVICE", "↓ 40%"), view(20.1, "DEVICE", "↓ 10%")],
+    changed: [
+      {
+        at: 10,
+        records: [duplexRecord("ba", "receive", "receiving", 40)],
+      },
+      {
+        at: 20,
+        records: [duplexRecord("ba", "receive", "receiving", 10)],
+      },
+      {
+        at: 30,
+        records: [duplexRecord("ba", "receive", "completed", 100)],
+      },
+    ],
+  };
+  assert.throws(() => assertViews(probe, "DEVICE", "ba"));
+});
+
+test("fixed set rejects pin row mismatch", () => {
+  const probe = {
+    views: [view(10.1, "DEVICE", "↓ 40%", "↓ 41%"), view(20.1, "DEVICE", "↓ 50%", "↓ 50%")],
+    changed: [
+      {
+        at: 10,
+        records: [duplexRecord("ba", "receive", "receiving", 40)],
+      },
+      {
+        at: 20,
+        records: [duplexRecord("ba", "receive", "receiving", 50)],
+      },
+      {
+        at: 30,
+        records: [duplexRecord("ba", "receive", "completed", 100)],
+      },
+    ],
+  };
+  assert.throws(() => assertViews(probe, "DEVICE", "ba"));
+});
+
 test("duplex per-transfer elapsed", () => {
   const timing = duplexElapsed({
     t0ab: 1000,

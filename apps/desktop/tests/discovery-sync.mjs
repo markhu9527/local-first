@@ -122,17 +122,37 @@ async function stopProcess(proc, label, stop) {
 }
 
 async function attach(app, debugPort, { timeout, inspect } = {}) {
+  const expectedOrigin = app.desktopPath === releaseExecutable ? releaseOrigin : devUrl;
   const target = await until(
     async () => {
       requireRunning(app, "A");
       await inspect?.();
-      const response = await fetch(`http://${loopback}:${debugPort}/json/list`, {
-        signal: AbortSignal.timeout(800),
-      }).catch(() => undefined);
-      if (response?.ok) {
-        return (await response.json()).find(
-          (tab) => tab.type === "page" && tab.webSocketDebuggerUrl,
-        );
+      try {
+        const owned = await ownedProcesses(app);
+        const desktops = owned.filter((entry) => isDesktopProcess(app, entry));
+        if (desktops.length !== 1) return;
+        [app.desktop] = desktops;
+        const listeners = await tcpListeners(debugPort);
+        if (listeners.length !== 1) return;
+        const listener = await assertDesktopAndLoopback(app.desktop.pid, debugPort);
+        await assertCdpListener(app, listener);
+        const response = await fetch(`http://${loopback}:${debugPort}/json/list`, {
+          signal: AbortSignal.timeout(800),
+        }).catch(() => undefined);
+        if (!response?.ok) return;
+        const pages = (await response.json()).filter((tab) => {
+          if (tab.type !== "page" || !tab.webSocketDebuggerUrl || !tab.id) return false;
+          try {
+            return new URL(tab.url).origin === expectedOrigin;
+          } catch {
+            return false;
+          }
+        });
+        if (pages.length > 1) throw new Error(`expected one ${expectedOrigin} page`);
+        return pages[0];
+      } catch (error) {
+        if (String(error).includes("expected one")) throw error;
+        return;
       }
     },
     "WebView2 DevTools endpoint",
@@ -141,6 +161,7 @@ async function attach(app, debugPort, { timeout, inspect } = {}) {
   const url = new URL(target.webSocketDebuggerUrl);
   assert.equal(url.hostname, loopback);
   assert.equal(Number(url.port), debugPort);
+  assert.ok(target.id, "CDP target id");
 
   const socket = new WebSocket(url);
   try {
@@ -172,7 +193,7 @@ async function attach(app, debugPort, { timeout, inspect } = {}) {
       socket.send(JSON.stringify({ id, method, params }));
     });
   }
-  return {
+  const cdp = {
     command,
     attachedUrl: target.url,
     async evaluate(expression) {
@@ -190,6 +211,8 @@ async function attach(app, debugPort, { timeout, inspect } = {}) {
     },
     close: () => socket.close(),
   };
+  assert.equal(await cdp.evaluate("location.origin"), expectedOrigin);
+  return cdp;
 }
 
 async function netstat(protocol) {
@@ -371,8 +394,11 @@ function installProbe(gateResponses, snapshotError) {
   const transferListeners = new Map();
   const transferReads = [];
   const sends = [];
+  const resends = [];
+  const changes = [];
   let transferNativeListens = 0;
   let holdNextSend = false;
+  let holdNextResend = false;
   const requests = [];
   const dispatchIds = [];
   const windowDispatches = [];
@@ -434,6 +460,9 @@ function installProbe(gateResponses, snapshotError) {
     if (this === window && message.type === event) {
       windowDispatches.push(structuredClone(message.detail));
     }
+    if (this === window && message.type === "transfers-changed") {
+      changes.push(structuredClone(message.detail));
+    }
     return dispatch.call(this, message);
   };
 
@@ -463,6 +492,8 @@ function installProbe(gateResponses, snapshotError) {
         nativeListens: transferNativeListens,
       },
       sends,
+      resends,
+      changes,
     }),
     release(index) {
       const release = gates.get(index);
@@ -476,6 +507,15 @@ function installProbe(gateResponses, snapshotError) {
     releaseSend() {
       const release = gates.get("send:0");
       if (!release) throw new Error("no send response held");
+      return release();
+    },
+    holdNextResend() {
+      if (holdNextResend) throw new Error("already holding the next resend");
+      holdNextResend = true;
+    },
+    releaseResend() {
+      const release = gates.get("resend:0");
+      if (!release) throw new Error("no resend response held");
       return release();
     },
     holdNextRetry() {
@@ -507,6 +547,32 @@ function installProbe(gateResponses, snapshotError) {
     if (url.hostname !== "ipc.localhost" && url.protocol !== "ipc:")
       return nativeFetch(input, init);
     const command = decodeURIComponent(url.pathname.slice(1));
+    if (command === "transfer_retry") {
+      const args = JSON.parse(init.body);
+      const record = { args, result: undefined, error: undefined };
+      resends.push(record);
+      const holdResend = holdNextResend;
+      if (holdResend) holdNextResend = false;
+      if (holdResend) {
+        await new Promise((resolve) => {
+          const release = () => {
+            gates.delete("resend:0");
+            resolve();
+          };
+          gates.set("resend:0", release);
+        });
+      }
+      const response = await nativeFetch(input, init);
+      try {
+        const body = await response.clone().text();
+        if (response.headers.get("Tauri-Response") !== "ok")
+          record.error = body ? JSON.parse(body) : body;
+        else record.result = body ? JSON.parse(body) : null;
+      } catch (error) {
+        record.error = String(error);
+      }
+      return response;
+    }
     if (command === "transfer_pick_and_send") {
       const args = JSON.parse(init.body);
       const record = { args, result: undefined, error: undefined };
@@ -646,7 +712,7 @@ function inspectUi() {
     retryDisabled: retry?.disabled ?? false,
     count: count ? Number(count.textContent) : null,
     countVisible: visible(count),
-    rows: devices('ul[aria-label="在线设备"] > li > button'),
+    rows: devices('ul[aria-label="在线设备"] > li > button.device-row'),
     pins: devices(".peers button"),
   };
 }
@@ -2090,10 +2156,11 @@ async function withDiscoveryFixture(
     const statePath = recovery ? join(profile, "network-state") : undefined;
     if (statePath) await replaceNetworkState(statePath, `online ${port} 0`);
     let pickFiles;
+    let zeroPath;
     if (pick === "cancel") pickFiles = "[]";
     if (pick === "files" || pick === "no-port") {
       const samplePath = join(profile, "样本.bin");
-      const zeroPath = join(profile, "空.txt");
+      zeroPath = join(profile, "空.txt");
       await writeFile(samplePath, Buffer.from(Array.from({ length: 65539 }, (_, i) => i % 251)));
       await writeFile(zeroPath, Buffer.alloc(0));
       pickFiles = JSON.stringify([samplePath, zeroPath]);
@@ -2209,6 +2276,7 @@ async function withDiscoveryFixture(
       cPorts,
       listenPorts,
       downloads,
+      zeroPath: pick === "files" ? zeroPath : undefined,
     });
     await access(join(profile, "identity-a", "ed25519.pk8"));
     const peerInstances = new Set([...peers].map((entry) => entry.instanceId).filter(Boolean));
@@ -3032,7 +3100,7 @@ async function assertLifecycleChange(cdp, before, page, peers, label) {
 
 function watchEmptyDeviceDom() {
   const peers = () =>
-    document.querySelector('ul[aria-label="在线设备"] > li > button, .peers button');
+    document.querySelector('ul[aria-label="在线设备"] > li > button.device-row, .peers button');
   if (!peers()) throw new Error("expected a visible peer before watching its removal");
   window.__t13EmptyDeviceDomAt = null;
   const observer = new MutationObserver(() => {
@@ -3651,6 +3719,7 @@ async function assertTransferStartup(fixture) {
   }, "declined receive record");
   assert.deepEqual(ended.records[0].state, { kind: "rejected", reason: "declined" });
   assert.equal("pending" in ended.records[0], false);
+  await assertRetryDenied(cdp, ended.records[0].transferId);
   await cdp.command("Page.enable");
   await cdp.command("Page.addScriptToEvaluateOnNewDocument", {
     source: `(${installProbe.toString()})(false)`,
@@ -3800,6 +3869,215 @@ async function readSendButton(cdp) {
       alert: document.querySelector(".send-error[role=alert]")?.textContent.trim(),
     };
   })()`);
+}
+
+async function assertRetryDenied(cdp, transferId) {
+  const prior = await cdp.evaluate('window.__TAURI_INTERNALS__.invoke("transfer_snapshot")');
+  const id = JSON.stringify(transferId);
+  assert.equal(
+    await cdp.evaluate('document.querySelector(".row-action[aria-label=重新发送]") === null'),
+    true,
+  );
+  assert.equal(
+    await cdp.evaluate(
+      `window.__TAURI_INTERNALS__.invoke("transfer_retry", {transferId: ${id}}).catch(String)`,
+    ),
+    "该记录无法重新发送",
+  );
+  assert.deepEqual(
+    await cdp.evaluate('window.__TAURI_INTERNALS__.invoke("transfer_snapshot")'),
+    prior,
+  );
+}
+
+async function assertResendLayout(cdp) {
+  const original = await cdp.evaluate(`({
+    width: window.innerWidth,
+    height: window.innerHeight,
+    theme: document.querySelector(".app")?.getAttribute("data-theme"),
+  })`);
+  for (const [width, height] of [
+    [320, 400],
+    [800, 540],
+  ]) {
+    await cdp.command("Emulation.setDeviceMetricsOverride", {
+      width,
+      height,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    for (const theme of ["light", "dark"]) {
+      await cdp.evaluate(`document.querySelector(".app")?.setAttribute("data-theme", "${theme}")`);
+      await twoFrames(cdp);
+      const layout = await cdp.evaluate(`(() => {
+        const button = document.querySelector('button.row-action[aria-label="重新发送"]');
+        const name = button?.parentElement?.querySelector(".device-name");
+        const count = document.querySelector(".sidebar-header .count");
+        const rows = document.querySelectorAll('ul[aria-label="在线设备"] > li > button.device-row');
+        const box = button?.getBoundingClientRect();
+        const nameBox = name?.getBoundingClientRect();
+        const overlap = !(
+          !box ||
+          !nameBox ||
+          box.bottom <= nameBox.top ||
+          box.top >= nameBox.bottom ||
+          box.right <= nameBox.left ||
+          box.left >= nameBox.right
+        );
+        return {
+          visible: !!button?.getClientRects().length,
+          overlap,
+          count: count ? Number(count.textContent) : null,
+          rows: rows.length,
+        };
+      })()`);
+      assert.equal(layout.visible, true);
+      assert.equal(layout.overlap, false);
+      assert.equal(layout.count, layout.rows);
+    }
+  }
+  await cdp.command("Emulation.clearDeviceMetricsOverride");
+  if (original.theme)
+    await cdp.evaluate(
+      `document.querySelector(".app")?.setAttribute("data-theme", ${JSON.stringify(original.theme)})`,
+    );
+}
+
+async function assertResend(fixture, scenario) {
+  const { peer, cdp, packets, instanceId, listenPorts, zeroPath } = fixture;
+  await cdp.command("Page.enable");
+  await cdp.command("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(${installProbe.toString()})(false)`,
+  });
+  let timeOrigin = await cdp.evaluate("performance.timeOrigin");
+  timeOrigin = await reload(cdp, timeOrigin);
+  peer.send("LISTEN");
+  const listening = Number(await peer.waitFor("LISTENING", 22_000));
+  const peerPort = await transferPortOf(peer.child.pid);
+  assert.equal(listening, peerPort);
+  listenPorts.set(instanceId, peerPort);
+  await peerFound(peer);
+  const bPacket = packets.find((packet) => JSON.parse(packet.wire).instanceId === instanceId);
+  assert.ok(bPacket, "B announcement");
+  const b = JSON.parse(bPacket.wire);
+  await until(async () => {
+    const page = await readUi(cdp);
+    return page.rows.some((row) => row.name === b.displayName) && page;
+  }, "A shows B");
+  peer.send("NEXT");
+  await cdp.evaluate(`document.querySelector(".send-button")?.click()`);
+  const pending = await peer.waitFor("PENDING", 22_000);
+  peer.send("DECLINE");
+  const rejected = await peer.waitFor("REJECTED", 22_000);
+  const firstProbe = await until(async () => {
+    const probe = await readProbe(cdp);
+    return probe?.sends?.[0]?.result ? probe : undefined;
+  }, "first send result");
+  const old = firstProbe.sends[0].result;
+  assert.deepEqual([pending, rejected], [old, old]);
+  await until(async () => {
+    const text = await cdp.evaluate(
+      `document.querySelector(".device-row .row-status")?.textContent.trim()`,
+    );
+    return text === "对方已拒绝" ? text : undefined;
+  }, "declined status");
+  const before = await cdp.evaluate("window.__TAURI_INTERNALS__.invoke('transfer_snapshot')");
+  assert.deepEqual(
+    before.records.map((r) => [r.transferId, r.state]),
+    [[old, { kind: "rejected", reason: "declined" }]],
+  );
+  timeOrigin = await reload(cdp, timeOrigin);
+  await until(async () => {
+    const button = await readSendButton(cdp);
+    return button.disabled === false ? button : undefined;
+  }, "send button restored");
+  assert.deepEqual((await readProbe(cdp)).transfer.reads, [before]);
+  await cdp.evaluate(`document.querySelector(".device-row[aria-pressed=true]")?.click()`);
+  await twoFrames(cdp);
+  await assertSelection(cdp, undefined);
+  await until(async () => {
+    const present = await cdp.evaluate(
+      `document.querySelector('button.row-action[aria-label="重新发送"]') !== null`,
+    );
+    return present ? true : undefined;
+  }, "resend button");
+  await assertResendLayout(cdp);
+  if (scenario === "deleted") {
+    await rm(zeroPath);
+    await cdp.evaluate(
+      `document.querySelector('button.row-action[aria-label="重新发送"]').click()`,
+    );
+    await until(async () => {
+      const button = await readSendButton(cdp);
+      return button.alert === "无法读取「空.txt」" ? button : undefined;
+    }, "missing file error");
+    assert.equal((await readSendButton(cdp)).alert, "无法读取「空.txt」");
+    const afterError = await cdp.evaluate("window.__TAURI_INTERNALS__.invoke('transfer_snapshot')");
+    assert.deepEqual(afterError, before);
+    assert.deepEqual((await readProbe(cdp)).changes, []);
+    await writeFile(zeroPath, Buffer.alloc(0));
+  }
+  await cdp.evaluate("window.__discoverySyncProbe.holdNextResend()");
+  const beforeHold = (await readProbe(cdp)).resends.length;
+  await cdp.evaluate(`document.querySelector('button.row-action[aria-label="重新发送"]').click()`);
+  await cdp.evaluate(`document.querySelector('button.row-action[aria-label="重新发送"]').click()`);
+  await until(async () => {
+    const disabled = await cdp.evaluate(
+      `document.querySelector('button.row-action[aria-label="重新发送"]')?.disabled === true`,
+    );
+    return disabled ? true : undefined;
+  }, "resend disabled");
+  const held = await readProbe(cdp);
+  assert.equal(held.resends.length, beforeHold + 1);
+  peer.send("NEXT");
+  await cdp.evaluate("window.__discoverySyncProbe.releaseResend()");
+  const next = await peer.waitFor("PENDING", 22_000);
+  peer.send("ACCEPT");
+  await peer.waitFor("RECEIVING", 22_000);
+  peer.send("DRAIN");
+  const received = await peer.waitFor("RECEIVED", 22_000);
+  await until(async () => {
+    const text = await cdp.evaluate(
+      `document.querySelector(".device-row .row-status")?.textContent.trim()`,
+    );
+    const gone = await cdp.evaluate(
+      `document.querySelector('button.row-action[aria-label="重新发送"]') === null`,
+    );
+    const alert = (await readSendButton(cdp)).alert;
+    return text === "已送达" && gone && !alert ? true : undefined;
+  }, "resent delivery");
+  const after = await cdp.evaluate("window.__TAURI_INTERNALS__.invoke('transfer_snapshot')");
+  const { resends, sends, changes } = await readProbe(cdp);
+  assert.deepEqual(sends, []);
+  assert.deepEqual(
+    resends.map((x) => x.args),
+    Array(scenario === "deleted" ? 2 : 1).fill({ transferId: old }),
+  );
+  assert.notEqual(next, old);
+  assert.deepEqual([resends.at(-1).result, received], [next, next]);
+  assert.equal(changes[0].sequence, before.sequence + 1);
+  assert.equal(changes[0].records[0].state.kind, "connecting");
+  for (const s of [...changes, after])
+    assert.deepEqual(
+      s.records.map((r) => r.transferId),
+      [next],
+    );
+  const [r] = after.records;
+  assert.deepEqual(r.peer, before.records[0].peer);
+  assert.deepEqual(
+    [r.state.kind, r.fileCount, r.transferredBytes, r.totalBytes],
+    ["completed", 2, "65539", "65539"],
+  );
+  await assertSelection(cdp, undefined);
+  await assertRetryDenied(cdp, old);
+  await assertRetryDenied(cdp, next);
+  timeOrigin = await reload(cdp, timeOrigin);
+  await until(async () => {
+    const text = await cdp.evaluate(
+      `document.querySelector(".device-row .row-status")?.textContent.trim()`,
+    );
+    return text === "已送达" ? text : undefined;
+  }, "restored completed status");
 }
 
 async function assertSend(fixture, scenario) {
@@ -3963,8 +4241,16 @@ async function main() {
       (mode === "--acceptance"
         ? ["dev", "release", "debug-exe"].includes(variant)
         : variant === undefined &&
-          [undefined, "--retry", "--recovery", "--transfer", "--send", "--receive"].includes(mode)),
-    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--retry|--recovery|--acceptance <dev|release|debug-exe>]",
+          [
+            undefined,
+            "--retry",
+            "--recovery",
+            "--transfer",
+            "--send",
+            "--receive",
+            "--resend",
+          ].includes(mode)),
+    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--resend|--retry|--recovery|--acceptance <dev|release|debug-exe>]",
   );
   await access(peerExe);
   if (variant !== "dev") await access(variant === "release" ? releaseExecutable : executable);
@@ -3985,6 +4271,14 @@ async function main() {
   } else if (mode === "--receive") {
     await withDiscoveryFixture(peerExe, assertReceive, { receive: true });
     console.log("T03 desktop receive passed");
+  } else if (mode === "--resend") {
+    await withDiscoveryFixture(peerExe, (fixture) => assertResend(fixture, "accepted"), {
+      pick: "files",
+    });
+    await withDiscoveryFixture(peerExe, (fixture) => assertResend(fixture, "deleted"), {
+      pick: "files",
+    });
+    console.log("T08 desktop resend passed");
   } else if (mode === "--send") {
     await withDiscoveryFixture(peerExe, (fixture) => assertSend(fixture, "cancel"), {
       pick: "cancel",
@@ -4001,8 +4295,17 @@ async function main() {
     console.log("T02 desktop send passed");
   } else if (mode === "--transfer") {
     const occupier = createServer();
-    occupier.listen(45679, loopback);
-    await once(occupier, "listening", { signal: AbortSignal.timeout(3000) });
+    for (;;) {
+      try {
+        occupier.listen(45679, loopback);
+        await once(occupier, "listening", { signal: AbortSignal.timeout(3000) });
+        break;
+      } catch (error) {
+        occupier.close();
+        if (error?.code !== "EADDRINUSE") throw error;
+        await sleep(500);
+      }
+    }
     try {
       await withDiscoveryFixture(peerExe, assertTransferStartup);
       console.log("T01 desktop transfer passed");

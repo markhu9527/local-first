@@ -267,7 +267,10 @@ async function runWithdraw(tools) {
         until,
       );
       const late = await invokeCatch(b.cdp, "transfer_respond", { transferId: id, indices: [0] });
-      await until(async () => ((await dialogCount(b.cdp)) === 0 ? true : undefined), "dialog closed");
+      await until(
+        async () => ((await dialogCount(b.cdp)) === 0 ? true : undefined),
+        "dialog closed",
+      );
       const dialogs = await dialogCount(b.cdp);
       const [localText, remoteText] = await waitCancelTexts(a.cdp, b.cdp, until);
       assert.deepEqual([denied, late, dialogs], ["该记录无法取消", "请求已失效", 0]);

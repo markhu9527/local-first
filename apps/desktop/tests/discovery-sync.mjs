@@ -3352,6 +3352,10 @@ async function assertTransferStartup(fixture) {
     address: "127.0.0.1:" + a.transferPort,
     reason: "declined",
   });
+  assert.deepEqual(await cdp.evaluate("window.__TAURI_INTERNALS__.invoke('transfer_snapshot')"), {
+    sequence: 0,
+    records: [],
+  });
   cdp.close();
   await stopDesktop(app);
   await until(() => goodbyes.some((g) => g.instanceId === a.instanceId), "A goodbye", 2000);

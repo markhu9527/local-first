@@ -15,7 +15,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             core_version,
             discovery::discovery_snapshot,
-            discovery::discovery_retry
+            discovery::discovery_retry,
+            transfer::transfer_snapshot
         ])
         .build(tauri::generate_context!())
         .expect("无法启动 Local First")

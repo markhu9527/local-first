@@ -23,6 +23,7 @@ mod queue;
 mod receive;
 mod records;
 mod send;
+mod source;
 
 use download::Cleanups;
 use queue::{Job, cancel_one, dismiss_records, drive};

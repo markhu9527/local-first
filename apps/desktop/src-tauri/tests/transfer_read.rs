@@ -6,6 +6,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+#[path = "../src/transfer/source.rs"]
+mod source;
+
 use local_first_core::identity::DeviceIdentity;
 use local_first_core::transfer::{
     IncomingItem, ItemKind, ListenConfig, OutgoingItem, TransferEvent, TransferService,
@@ -113,7 +116,7 @@ async fn compare_files(source: &Path, saved: &Path, bytes: u64) -> u64 {
 
 async fn open_source(path: &Path, mode: Mode) -> Box<dyn AsyncRead + Unpin + Send> {
     match mode {
-        Mode::Tokio => Box::new(tokio::fs::File::open(path).await.unwrap()),
+        Mode::Tokio => Box::new(source::FileSource::open(path).await.unwrap().0),
         Mode::Direct => Box::new(Direct(StdFile::open(path).unwrap())),
     }
 }

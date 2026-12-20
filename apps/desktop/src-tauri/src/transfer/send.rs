@@ -7,6 +7,8 @@ use local_first_core::discovery::DeviceInfo;
 use local_first_core::transfer::{ItemKind, OutgoingItem, TransferService};
 use uuid::Uuid;
 
+use super::source::FileSource;
+
 const OFFLINE: &str = "对方不在线，或对方版本不支持接收";
 const TOO_MANY: &str = "文件太多，请分批发送";
 const START_FAILED: &str = "无法开始发送";
@@ -64,18 +66,13 @@ pub(super) async fn prepare(
         if !metadata.is_file() {
             return Err(unreadable_name(&name));
         }
-        let file = tokio::fs::File::open(&path)
+        let (source, size) = FileSource::open(path)
             .await
             .map_err(|_| unreadable_name(&name))?;
-        let size = file
-            .metadata()
-            .await
-            .map_err(|_| unreadable_name(&name))?
-            .len();
         items.push(OutgoingItem {
             kind: ItemKind::File { name },
             size,
-            source: Box::new(file),
+            source: Box::new(source),
         });
     }
     let (peer, candidates) = lookup();

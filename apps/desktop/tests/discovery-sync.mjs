@@ -24,6 +24,7 @@ import { assertDeviceMenu } from "./device-menu.mjs";
 import { assertFileDrag } from "./file-drag.mjs";
 import { preparePairFiles, verifyFilePair } from "./transfer-pair.mjs";
 import { progressFrames, readDeviceProgress } from "./transfer-progress.mjs";
+import { assertPanel } from "./transfer-panel.mjs";
 
 // Run from the repository root with the Core --lib test binary.
 const executable = resolve("target/debug/local-first.exe");
@@ -407,7 +408,7 @@ function recordAnnouncements(observer, port, goodbyes) {
 
 // CDP installs this before React. The Tauri event probe also sees stale native IDs even
 // when no JS callback for them exists in this document.
-function installProbe(gateResponses, snapshotError) {
+function installProbe(gateResponses, snapshotError, interceptReveal) {
   if (window !== window.top) return;
   const event = "discovery-changed";
   const transferEvents = ["transfers-changed", "transfer-progress"];
@@ -420,6 +421,8 @@ function installProbe(gateResponses, snapshotError) {
   const drops = [];
   const dragListeners = new Set();
   const cancels = [];
+  const dismisses = [];
+  const reveals = [];
   let transferNativeListens = 0;
   let dragNative = 0;
   let holdNextSend = false;
@@ -528,6 +531,8 @@ function installProbe(gateResponses, snapshotError) {
       dragActive: dragListeners.size,
       dragNative,
       cancels,
+      dismisses,
+      reveals,
     }),
     release(index) {
       const release = gates.get(index);
@@ -616,6 +621,22 @@ function installProbe(gateResponses, snapshotError) {
         record.error = String(error);
       }
       return response;
+    }
+    if (command === "transfer_reveal") {
+      const args = JSON.parse(init.body);
+      reveals.push({ transferId: args.transferId });
+      if (interceptReveal) {
+        return new Response(JSON.stringify("文件已被移走或删除"), {
+          status: 200,
+          headers: { "Tauri-Response": "error", "Content-Type": "application/json" },
+        });
+      }
+      return nativeFetch(input, init);
+    }
+    if (command === "transfer_dismiss") {
+      const args = JSON.parse(init.body);
+      dismisses.push(args.transferId === undefined ? {} : { transferId: args.transferId });
+      return nativeFetch(input, init);
     }
     if (command === "transfer_cancel") {
       const args = JSON.parse(init.body);
@@ -1279,6 +1300,7 @@ async function assertTitlebar(cdp) {
   assert.equal(bar.height, 40);
   assert.equal(bar.iconHeight, 24);
   assert.deepEqual(bar.buttons, [
+    ["传输", 28],
     ["切换到深色主题", 28],
     ["最小化", 40],
     ["最大化", 40],
@@ -5053,6 +5075,7 @@ async function main() {
         : mode === "--pair" ||
             mode === "--progress" ||
             mode === "--menu" ||
+            mode === "--panel" ||
             (mode === "--cancel" && variant !== undefined)
           ? ["debug-exe", "release"].includes(variant)
           : variant === undefined &&
@@ -5067,7 +5090,7 @@ async function main() {
               "--drop",
               "--resend",
             ].includes(mode)),
-    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--drop|--resend|--retry|--recovery|--cancel [debug-exe|release]|--progress <debug-exe|release>|--pair <debug-exe|release>|--menu <debug-exe|release>|--acceptance <dev|release|debug-exe>]",
+    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--drop|--resend|--retry|--recovery|--cancel [debug-exe|release]|--progress <debug-exe|release>|--pair <debug-exe|release>|--panel <debug-exe|release>|--menu <debug-exe|release>|--acceptance <dev|release|debug-exe>]",
   );
   await access(peerExe);
   if (variant !== "dev") await access(variant === "release" ? releaseExecutable : executable);
@@ -5166,6 +5189,35 @@ async function main() {
       });
     }
     console.log(`T07 desktop cancel passed (${run})`);
+  } else if (mode === "--panel") {
+    const tools = {
+      installProbe,
+      reload,
+      readProbe,
+      readSnapshot,
+      twoFrames,
+      until,
+      readTransferSnapshot,
+      peerFound,
+      transferPortOf,
+      startSend,
+      startReceive,
+      waitCancelEnd,
+      waitDownloads,
+    };
+    for (const [scenario, pick] of [
+      ["ui", "cancel"],
+      ["duplex", "cancel-transfer"],
+      ["resend", "files"],
+      ["receive", "cancel"],
+    ]) {
+      await withDiscoveryFixture(peerExe, (fixture) => assertPanel(fixture, tools, scenario), {
+        acceptance: variant,
+        pick,
+        receive: true,
+      });
+    }
+    console.log(`T10 desktop panel passed (${variant})`);
   } else if (mode === "--progress") {
     await withDiscoveryFixture(peerExe, assertProgressUi, { acceptance: variant });
     await withDiscoveryFixture(peerExe, assertProgressDuplex, {

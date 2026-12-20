@@ -1,13 +1,21 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use local_first_core::transfer::{Incoming, IncomingItem, Item, ItemKind};
 use uuid::Uuid;
 
-use super::download::{Cleanups, DownloadSink};
+use super::download::{Cleanups, DownloadSink, FirstPath};
 use super::records::{OfferedFile, TransferRecord, TransferSnapshot};
+
+pub(super) struct FirstDownload {
+    pub(super) name: String,
+    pub(super) path: FirstPath,
+}
+
+pub(super) type Prepared = (Vec<IncomingItem>, FirstDownload);
 
 const EXPIRED: &str = "请求已失效";
 const BAD_INDEX: &str = "无效的文件序号";
@@ -91,9 +99,9 @@ impl Inbox {
     pub(super) fn finish(
         &mut self,
         id: Uuid,
-        items: io::Result<Vec<IncomingItem>>,
+        items: io::Result<Prepared>,
         now: Instant,
-    ) -> Result<(u32, u128), String> {
+    ) -> Result<(u32, u128, FirstDownload), String> {
         let Some(slot) = self.slots.get_mut(&id) else {
             return Err(EXPIRED.into());
         };
@@ -103,8 +111,8 @@ impl Inbox {
         if now >= slot.deadline {
             return Err(EXPIRED.into());
         }
-        let items = match items {
-            Ok(items) => items,
+        let (items, first) = match items {
+            Ok(prepared) => prepared,
             Err(_) => {
                 slot.preparing = None;
                 return Err(SAVE_FAILED.into());
@@ -115,7 +123,7 @@ impl Inbox {
         if !slot.incoming.accept(items) {
             return Err(EXPIRED.into());
         }
-        Ok((accepted_count, total_bytes))
+        Ok((accepted_count, total_bytes, first))
     }
 }
 
@@ -143,22 +151,43 @@ pub(super) fn prepare(
     id: Uuid,
     files: Vec<OfferedFile>,
     cleanups: Cleanups,
-) -> io::Result<Vec<IncomingItem>> {
+) -> io::Result<Prepared> {
     std::fs::create_dir_all(dir)?;
+    let first_index = files.iter().map(|file| file.index).min();
+    let first_name = first_index
+        .and_then(|index| {
+            files
+                .iter()
+                .find(|file| file.index == index)
+                .map(|file| file.name.clone())
+        })
+        .unwrap_or_default();
+    let first_path: FirstPath = Arc::new(OnceLock::new());
     let mut items = Vec::with_capacity(files.len());
     for file in files {
         match DownloadSink::create(dir, id, file.index, &file.name, file.size, cleanups.clone()) {
-            Ok(sink) => items.push(IncomingItem {
-                index: file.index,
-                sink: Box::new(sink),
-            }),
+            Ok(mut sink) => {
+                if Some(file.index) == first_index {
+                    sink.track_first(Arc::clone(&first_path));
+                }
+                items.push(IncomingItem {
+                    index: file.index,
+                    sink: Box::new(sink),
+                });
+            }
             Err(error) => {
                 drop(items);
                 return Err(error);
             }
         }
     }
-    Ok(items)
+    Ok((
+        items,
+        FirstDownload {
+            name: first_name,
+            path: first_path,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -166,7 +195,9 @@ mod tests {
     use super::{Inbox, prepare, select};
     use crate::transfer::download::Cleanups;
     use crate::transfer::queue::{Job, drive};
-    use crate::transfer::records::{CancelBy, Direction, RecordState, TransferSnapshot};
+    use crate::transfer::records::{
+        CancelBy, Direction, OfferedFile, RecordState, TransferSnapshot,
+    };
     use local_first_core::identity::{DeviceIdentity, Platform};
     use local_first_core::transfer::{
         CancelReason, Failure, Item, ItemKind, ListenConfig, Offer, OutgoingItem, RejectReason,
@@ -175,6 +206,7 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
+    use tokio::io::AsyncWriteExt;
     use tokio::sync::{mpsc, oneshot};
     use uuid::Uuid;
 
@@ -344,7 +376,7 @@ mod tests {
         let (dup_reply, duplicate) = oneshot::channel();
         tx.send(Job::Begin(id, vec![0], dup_reply)).unwrap();
         let duplicate = duplicate.await.unwrap();
-        let items = prepare(dir.path(), id, files, Cleanups::default()).unwrap();
+        let prepared = prepare(dir.path(), id, files, Cleanups::default());
         tx.send(Job::Event(TransferEvent::State {
             transfer_id: id,
             state: terminal,
@@ -352,7 +384,7 @@ mod tests {
         .unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         let (finish_reply, late_result) = oneshot::channel();
-        tx.send(Job::Finish(id, Ok(items), finish_reply)).unwrap();
+        tx.send(Job::Finish(id, prepared, finish_reply)).unwrap();
         let late_result = late_result.await.unwrap();
         tx.send(Job::Stop).unwrap();
         driver.await.unwrap();
@@ -432,6 +464,37 @@ mod tests {
         let (finish_reply, finished) = oneshot::channel();
         tx.send(Job::Finish(id, prepared, finish_reply)).unwrap();
         let result = finished.await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let remain = deadline.saturating_duration_since(Instant::now());
+            let event = tokio::time::timeout(remain, pair.events.recv())
+                .await
+                .expect("接收完成超时")
+                .expect("事件通道关闭");
+            let same = match &event {
+                TransferEvent::State { transfer_id, .. }
+                | TransferEvent::Progress { transfer_id, .. } => *transfer_id == id,
+                TransferEvent::Incoming(request) => request.offer.transfer_id == id,
+                _ => false,
+            };
+            if !same {
+                continue;
+            }
+            let done = matches!(
+                &event,
+                TransferEvent::State {
+                    transfer_id,
+                    state: TransferState::Completed
+                } if *transfer_id == id
+            );
+            tx.send(Job::Event(event)).unwrap();
+            if done {
+                break;
+            }
+        }
+        let (reveal_reply, revealed) = oneshot::channel();
+        tx.send(Job::Reveal(id, reveal_reply)).unwrap();
+        let path = revealed.await.unwrap();
         let current = snapshot.lock().unwrap().clone();
         tx.send(Job::Stop).unwrap();
         driver.await.unwrap();
@@ -442,6 +505,35 @@ mod tests {
             (r.accepted_count, r.total_bytes, r.pending.is_none()),
             (Some(1), 0, true)
         );
+        assert_eq!(path, Some(dir.path().join("空.txt")));
+    }
+
+    #[tokio::test]
+    async fn first_published_path() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("_CON.txt"), b"old").unwrap();
+        let files = vec![
+            OfferedFile {
+                index: 2,
+                name: "尾.txt".into(),
+                size: 0,
+            },
+            OfferedFile {
+                index: 1,
+                name: "CON.txt".into(),
+                size: 0,
+            },
+        ];
+        let (mut items, first) =
+            prepare(dir.path(), Uuid::new_v4(), files, Cleanups::default()).unwrap();
+        assert_eq!(first.name, "CON.txt");
+        assert!(first.path.get().is_none());
+        items.sort_by_key(|i| i.index);
+        for item in &mut items {
+            item.sink.shutdown().await.unwrap();
+            assert_eq!(first.path.get(), Some(&dir.path().join("_CON (1).txt")));
+        }
+        assert!(dir.path().join("尾.txt").is_file());
     }
 
     #[tokio::test]

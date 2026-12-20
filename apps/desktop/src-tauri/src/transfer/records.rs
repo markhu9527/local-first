@@ -117,7 +117,7 @@ impl RecordState {
         }
     }
 
-    fn is_terminal(&self) -> bool {
+    pub(super) fn is_terminal(&self) -> bool {
         matches!(
             self,
             Self::Completed | Self::Rejected { .. } | Self::Cancelled { .. } | Self::Failed { .. }
@@ -144,6 +144,8 @@ pub(crate) struct TransferRecord {
     pub(crate) ended_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) pending: Option<PendingOffer>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) had_later_send: bool,
 }
 
 impl TransferRecord {
@@ -184,6 +186,7 @@ impl TransferRecord {
                 files,
                 expires_at: started_at.saturating_add(60_000),
             }),
+            had_later_send: false,
         })
     }
 
@@ -346,6 +349,7 @@ mod tests {
             started_at: 1,
             ended_at: None,
             pending: None,
+            had_later_send: false,
         });
         snapshot
     }

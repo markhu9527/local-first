@@ -4,12 +4,13 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use local_first_core::transfer::{Incoming, IncomingItem, ItemKind, TransferEvent};
+use local_first_core::transfer::{Incoming, ItemKind, TransferEvent};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use super::receive::Inbox;
+use super::download::FirstPath;
+use super::receive::{Inbox, Prepared};
 use super::records::{
     Direction, OfferedFile, RecordState, TransferRecord, TransferSnapshot, Update,
 };
@@ -31,9 +32,11 @@ pub(super) enum Job {
     ),
     Finish(
         Uuid,
-        std::io::Result<Vec<IncomingItem>>,
+        std::io::Result<Prepared>,
         oneshot::Sender<Result<(), String>>,
     ),
+    Reveal(Uuid, oneshot::Sender<Option<std::path::PathBuf>>),
+    Dismiss(Option<Uuid>, oneshot::Sender<Result<(), String>>),
     Event(TransferEvent),
     Cancel(Uuid, oneshot::Sender<bool>),
     Stop,
@@ -63,6 +66,7 @@ pub(super) async fn drive<Fut, C>(
     C: Future<Output = bool> + Send + 'static,
 {
     let mut sources = HashMap::<Uuid, Vec<PathBuf>>::new();
+    let mut saved = HashMap::<Uuid, FirstPath>::new();
     let mut cancels = tokio::task::JoinSet::new();
     while let Some(job) = rx.recv().await {
         match job {
@@ -121,6 +125,7 @@ pub(super) async fn drive<Fut, C>(
                                 started_at,
                                 ended_at: None,
                                 pending: None,
+                                had_later_send: false,
                             });
                             records.changed()
                         };
@@ -179,7 +184,8 @@ pub(super) async fn drive<Fut, C>(
             Job::Finish(id, items, reply) => {
                 let result = inbox.finish(id, items, std::time::Instant::now());
                 match result {
-                    Ok((accepted_count, total_bytes)) => {
+                    Ok((accepted_count, total_bytes, first)) => {
+                        saved.insert(id, first.path);
                         let update = {
                             let mut records = snapshot.lock().expect("传输记录锁已损坏");
                             if let Some(record) = records
@@ -190,10 +196,36 @@ pub(super) async fn drive<Fut, C>(
                                 record.pending = None;
                                 record.accepted_count = Some(accepted_count);
                                 record.total_bytes = total_bytes;
+                                record.first_file_name = first.name;
                             }
                             records.changed()
                         };
                         publish(update);
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                }
+            }
+            Job::Reveal(id, reply) => {
+                let path = {
+                    let records = snapshot.lock().expect("传输记录锁已损坏");
+                    reveal_path(&records, &saved, id)
+                };
+                let _ = reply.send(path);
+            }
+            Job::Dismiss(id, reply) => {
+                let result = {
+                    let mut records = snapshot.lock().expect("传输记录锁已损坏");
+                    dismiss(&mut records, &mut sources, &mut saved, id)
+                };
+                match result {
+                    Ok(Some(update)) => {
+                        publish(update);
+                        let _ = reply.send(Ok(()));
+                    }
+                    Ok(None) => {
                         let _ = reply.send(Ok(()));
                     }
                     Err(error) => {
@@ -235,6 +267,26 @@ pub(super) async fn drive<Fut, C>(
                             sources.remove(&id);
                         }
                     }
+                    if let Some(id) = transfer_id {
+                        let release_saved = snapshot
+                            .lock()
+                            .expect("传输记录锁已损坏")
+                            .records
+                            .iter()
+                            .find(|record| record.transfer_id == id)
+                            .is_some_and(|record| {
+                                record.direction == Direction::Receive
+                                    && matches!(
+                                        record.state,
+                                        RecordState::Rejected { .. }
+                                            | RecordState::Cancelled { .. }
+                                            | RecordState::Failed { .. }
+                                    )
+                            });
+                        if release_saved {
+                            saved.remove(&id);
+                        }
+                    }
                     publish(update);
                 }
             }
@@ -263,11 +315,120 @@ pub(super) async fn drive<Fut, C>(
     while cancels.join_next().await.is_some() {}
 }
 
+const DISMISS_DENIED: &str = "该记录无法移除";
+
+fn mark_later_send(snapshot: &mut TransferSnapshot, index: usize) {
+    let record = &snapshot.records[index];
+    if record.direction != Direction::Send {
+        return;
+    }
+    let started = record.started_at;
+    let peer = record.peer.device_id.clone();
+    let removed = record.transfer_id;
+    for (other_index, other) in snapshot.records.iter_mut().enumerate() {
+        if other.transfer_id == removed || other.peer.device_id != peer {
+            continue;
+        }
+        let Some(ended) = other.ended_at else {
+            continue;
+        };
+        if ended < started || (ended == started && other_index < index) {
+            other.had_later_send = true;
+        }
+    }
+}
+
+pub(super) fn dismiss(
+    snapshot: &mut TransferSnapshot,
+    sources: &mut HashMap<Uuid, Vec<PathBuf>>,
+    saved: &mut HashMap<Uuid, FirstPath>,
+    id: Option<Uuid>,
+) -> Result<Option<Update>, String> {
+    match id {
+        Some(id) => {
+            let Some(index) = snapshot
+                .records
+                .iter()
+                .position(|record| record.transfer_id == id)
+            else {
+                return Err(DISMISS_DENIED.into());
+            };
+            if !snapshot.records[index].state.is_terminal() {
+                return Err(DISMISS_DENIED.into());
+            }
+            mark_later_send(snapshot, index);
+            snapshot.records.remove(index);
+            sources.remove(&id);
+            saved.remove(&id);
+            Ok(Some(snapshot.changed()))
+        }
+        None => {
+            let removed: Vec<(usize, Uuid, bool)> = snapshot
+                .records
+                .iter()
+                .enumerate()
+                .filter(|(_, record)| record.state.is_terminal())
+                .map(|(index, record)| {
+                    (
+                        index,
+                        record.transfer_id,
+                        record.direction == Direction::Send,
+                    )
+                })
+                .collect();
+            if removed.is_empty() {
+                return Ok(None);
+            }
+            for (index, _, is_send) in removed.iter().rev() {
+                if *is_send {
+                    mark_later_send(snapshot, *index);
+                }
+            }
+            for (_, id, _) in &removed {
+                sources.remove(id);
+                saved.remove(id);
+            }
+            snapshot
+                .records
+                .retain(|record| !record.state.is_terminal());
+            Ok(Some(snapshot.changed()))
+        }
+    }
+}
+
+pub(super) async fn dismiss_records(
+    jobs: &UnboundedSender<Job>,
+    id: Option<Uuid>,
+) -> Result<(), String> {
+    let (reply, result) = oneshot::channel();
+    jobs.send(Job::Dismiss(id, reply))
+        .map_err(|_| "无法移除记录".to_string())?;
+    result.await.map_err(|_| "无法移除记录".to_string())?
+}
+
+pub(super) fn reveal_path(
+    snapshot: &TransferSnapshot,
+    saved: &HashMap<Uuid, FirstPath>,
+    id: Uuid,
+) -> Option<std::path::PathBuf> {
+    let record = snapshot
+        .records
+        .iter()
+        .find(|record| record.transfer_id == id)?;
+    if record.direction != Direction::Receive || record.state != RecordState::Completed {
+        return None;
+    }
+    saved.get(&id)?.get().cloned()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Job, cancel_one, drive};
+    use super::{Job, cancel_one, dismiss, dismiss_records, drive, reveal_path};
+    use crate::transfer::download::FirstPath;
     use crate::transfer::receive::Inbox;
-    use crate::transfer::records::{Direction, RecordState, TransferRecord, TransferSnapshot};
+    use crate::transfer::records::{
+        Direction, FailReason, RecordState, TransferRecord, TransferSnapshot,
+    };
     use crate::transfer::send::Batch;
     use crate::transfer::{retry_source, start_paths};
     use local_first_core::discovery::DeviceInfo;
@@ -279,6 +440,7 @@ mod tests {
     use serde_json::json;
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::path::PathBuf;
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -621,6 +783,7 @@ mod tests {
                 started_at: 2,
                 ended_at: Some(2),
                 pending: None,
+                had_later_send: false,
             };
             snapshot.lock().unwrap().records.push(other.clone());
             let before = snapshot.lock().unwrap().clone();
@@ -895,5 +1058,393 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(cancel_one(&tx, a).await.unwrap_err(), "无法取消传输");
+    }
+
+    fn sample_record(id: Uuid, direction: Direction, state: RecordState) -> TransferRecord {
+        TransferRecord {
+            transfer_id: id,
+            direction,
+            peer: peer(),
+            file_count: 1,
+            first_file_name: "空.txt".into(),
+            accepted_count: Some(1),
+            transferred_bytes: 0,
+            total_bytes: 0,
+            state,
+            started_at: 1,
+            ended_at: Some(2),
+            pending: None,
+            had_later_send: false,
+        }
+    }
+
+    #[test]
+    fn reveal_requires_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("私有目录");
+        std::fs::create_dir(&private).unwrap();
+        let dst = private.join("空.txt");
+        std::fs::write(&dst, []).unwrap();
+        let slot: FirstPath = std::sync::Arc::new(OnceLock::new());
+        slot.set(dst.clone()).unwrap();
+
+        let sent = Uuid::from_u128(2);
+        let receiving = Uuid::from_u128(3);
+        let failed = Uuid::from_u128(4);
+        let completed = Uuid::from_u128(5);
+        let unknown = Uuid::from_u128(9);
+        let snapshot = TransferSnapshot {
+            sequence: 0,
+            records: vec![
+                sample_record(sent, Direction::Send, RecordState::Completed),
+                sample_record(receiving, Direction::Receive, RecordState::Receiving),
+                sample_record(
+                    failed,
+                    Direction::Receive,
+                    RecordState::Failed {
+                        reason: FailReason::Storage,
+                    },
+                ),
+                sample_record(completed, Direction::Receive, RecordState::Completed),
+            ],
+        };
+        let mut saved = std::collections::HashMap::new();
+        saved.insert(sent, slot.clone());
+        saved.insert(receiving, slot.clone());
+        saved.insert(failed, slot.clone());
+        saved.insert(completed, slot);
+
+        let unknown = reveal_path(&snapshot, &saved, unknown);
+        let sent = reveal_path(&snapshot, &saved, sent);
+        let receiving = reveal_path(&snapshot, &saved, receiving);
+        let failed = reveal_path(&snapshot, &saved, failed);
+        let completed = reveal_path(&snapshot, &saved, completed);
+        assert_eq!([unknown, sent, receiving, failed], [None, None, None, None]);
+        assert_eq!(completed, Some(dst.clone()));
+        assert!(
+            !serde_json::to_string(&snapshot)
+                .unwrap()
+                .contains("私有目录")
+        );
+    }
+
+    #[test]
+    fn dismiss_only_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("私有目录");
+        std::fs::create_dir(&private).unwrap();
+        let dst = private.join("空.txt");
+        std::fs::write(&dst, []).unwrap();
+        let slot: FirstPath = std::sync::Arc::new(OnceLock::new());
+        slot.set(dst.clone()).unwrap();
+
+        let waiting_id = Uuid::from_u128(1);
+        let live = Uuid::from_u128(2);
+        let old = Uuid::from_u128(3);
+        let got = Uuid::from_u128(4);
+        let rejected = Uuid::from_u128(5);
+        let cancelled = Uuid::from_u128(6);
+        let unknown = Uuid::from_u128(9);
+        let waiting = sample_record(waiting_id, Direction::Receive, RecordState::Waiting);
+        let mut sending = sample_record(live, Direction::Send, RecordState::Sending);
+        sending.transferred_bytes = 100;
+        sending.total_bytes = 100;
+        sending.ended_at = None;
+        let mut snapshot = TransferSnapshot {
+            sequence: 7,
+            records: vec![
+                waiting.clone(),
+                sending.clone(),
+                sample_record(
+                    old,
+                    Direction::Send,
+                    RecordState::Failed {
+                        reason: FailReason::Io,
+                    },
+                ),
+                sample_record(got, Direction::Receive, RecordState::Completed),
+                sample_record(
+                    rejected,
+                    Direction::Receive,
+                    RecordState::Rejected {
+                        reason: RejectReason::Declined,
+                    },
+                ),
+                sample_record(
+                    cancelled,
+                    Direction::Send,
+                    RecordState::Cancelled {
+                        by: crate::transfer::records::CancelBy::Local,
+                        reason: CancelReason::User,
+                    },
+                ),
+            ],
+        };
+        let mut sources = std::collections::HashMap::new();
+        sources.insert(live, vec![dst.clone()]);
+        sources.insert(old, vec![dst.clone()]);
+        let mut saved = std::collections::HashMap::new();
+        saved.insert(got, slot);
+
+        let denied = [
+            dismiss(&mut snapshot, &mut sources, &mut saved, Some(unknown)).unwrap_err(),
+            dismiss(&mut snapshot, &mut sources, &mut saved, Some(waiting_id)).unwrap_err(),
+            dismiss(&mut snapshot, &mut sources, &mut saved, Some(live)).unwrap_err(),
+        ];
+        assert_eq!(denied, ["该记录无法移除"; 3]);
+
+        let first = dismiss(&mut snapshot, &mut sources, &mut saved, Some(old))
+            .unwrap()
+            .unwrap();
+        let seq_after_one = snapshot.sequence;
+        let second = dismiss(&mut snapshot, &mut sources, &mut saved, None)
+            .unwrap()
+            .unwrap();
+        let seq_after_all = snapshot.sequence;
+        let third = dismiss(&mut snapshot, &mut sources, &mut saved, None).unwrap();
+        let sequences = [7, seq_after_one, seq_after_all, snapshot.sequence];
+        let changed = [
+            matches!(first, crate::transfer::records::Update::Changed(_)),
+            matches!(second, crate::transfer::records::Update::Changed(_)),
+            third.is_some(),
+        ];
+        assert_eq!(denied, ["该记录无法移除"; 3]);
+        assert_eq!(sequences, [7, 8, 9, 9]);
+        assert_eq!(changed, [true, true, false]);
+        if let crate::transfer::records::Update::Changed(frame) = &second {
+            assert_eq!(frame.records, snapshot.records);
+        }
+        assert!(!sources.contains_key(&old) && sources.contains_key(&live));
+        assert!(saved.is_empty() && dst.is_file());
+        assert_eq!(snapshot.records, vec![waiting, sending]);
+    }
+
+    #[tokio::test]
+    async fn dismiss_during_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_sample, _empty, paths) = sample_paths(dir.path());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let snapshot = Mutex::new(TransferSnapshot::default());
+        let submits = AtomicUsize::new(0);
+        let old = Uuid::from_u128(1);
+        let lookup = || {
+            (
+                Some(peer()),
+                vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9)],
+            )
+        };
+        let mut inbox = Inbox::default();
+        let frames = Mutex::new(Vec::<serde_json::Value>::new());
+        let caller = async {
+            let started = start_paths(&tx, paths.clone(), None, lookup).await.unwrap();
+            assert_eq!(started, old);
+            tx.send(Job::Event(TransferEvent::State {
+                transfer_id: old,
+                state: TransferState::Rejected(RejectReason::Declined),
+            }))
+            .unwrap();
+            let source = retry_source(&tx, old).await.unwrap();
+            frames.lock().unwrap().clear();
+            dismiss_records(&tx, Some(old)).await.unwrap();
+            submits.store(0, Ordering::SeqCst);
+            let late = start_paths(&tx, source.1, Some(old), lookup).await;
+            tx.send(Job::Event(TransferEvent::Progress {
+                transfer_id: old,
+                transferred_bytes: 3,
+                total_bytes: 3,
+            }))
+            .unwrap();
+            tx.send(Job::Event(TransferEvent::State {
+                transfer_id: old,
+                state: TransferState::Completed,
+            }))
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(late.unwrap_err(), "该记录无法重新发送");
+            assert!(retry_source(&tx, old).await.is_err());
+            let extra_submits = submits.load(Ordering::SeqCst);
+            assert_eq!(extra_submits, 0);
+            let frames_after_lookup = frames.lock().unwrap().clone();
+            assert_eq!(frames_after_lookup.len(), 1);
+            assert!(
+                frames_after_lookup[0]["records"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            tx.send(Job::Stop).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                drive(
+                    rx,
+                    &snapshot,
+                    |_: Batch| {
+                        submits.fetch_add(1, Ordering::SeqCst);
+                        async move { Ok(old) }
+                    },
+                    |update| {
+                        frames.lock().unwrap().push(json!(update));
+                    },
+                    &mut inbox,
+                    || {},
+                    |_| std::future::ready(false),
+                ),
+                caller
+            );
+        })
+        .await
+        .unwrap();
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let snapshot = Mutex::new(TransferSnapshot::default());
+        let new = Uuid::from_u128(2);
+        let next = Mutex::new([old, new].into_iter());
+        let mut inbox = Inbox::default();
+        let caller_tx = tx.clone();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                drive(
+                    rx,
+                    &snapshot,
+                    |_: Batch| {
+                        let id = next.lock().unwrap().next().unwrap();
+                        async move { Ok(id) }
+                    },
+                    |_| {},
+                    &mut inbox,
+                    || {},
+                    |_| std::future::ready(false),
+                ),
+                async {
+                    start_paths(&caller_tx, paths.clone(), None, lookup)
+                        .await
+                        .unwrap();
+                    caller_tx
+                        .send(Job::Event(TransferEvent::State {
+                            transfer_id: old,
+                            state: TransferState::Rejected(RejectReason::Declined),
+                        }))
+                        .unwrap();
+                    let source = retry_source(&caller_tx, old).await.unwrap();
+                    let replaced = start_paths(&caller_tx, source.1, Some(old), lookup)
+                        .await
+                        .unwrap();
+                    assert_eq!(replaced, new);
+                    let delete_replaced = dismiss_records(&caller_tx, Some(old)).await;
+                    let remaining_id = snapshot.lock().unwrap().records[0].transfer_id;
+                    assert_eq!(delete_replaced.unwrap_err(), "该记录无法移除");
+                    assert_eq!(remaining_id, new);
+                    caller_tx.send(Job::Stop).unwrap();
+                }
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dismissed_send_keeps_errors_cleared() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let snapshot = Mutex::new(TransferSnapshot::default());
+        let ids = [
+            Uuid::from_u128(1),
+            Uuid::from_u128(2),
+            Uuid::from_u128(3),
+            Uuid::from_u128(4),
+        ];
+        let next = Mutex::new(ids.into_iter());
+        let mut inbox = Inbox::default();
+        let caller_tx = tx.clone();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                drive(
+                    rx,
+                    &snapshot,
+                    |_: Batch| {
+                        let id = next.lock().unwrap().next().unwrap();
+                        async move { Ok(id) }
+                    },
+                    |_| {},
+                    &mut inbox,
+                    || {},
+                    |_| std::future::ready(false),
+                ),
+                async {
+                    for id in ids {
+                        register(&caller_tx, id).await.unwrap();
+                    }
+                    caller_tx
+                        .send(Job::Event(TransferEvent::State {
+                            transfer_id: ids[0],
+                            state: TransferState::Failed(Failure::Io(std::io::Error::other("io"))),
+                        }))
+                        .unwrap();
+                    caller_tx
+                        .send(Job::Event(TransferEvent::State {
+                            transfer_id: ids[1],
+                            state: TransferState::Completed,
+                        }))
+                        .unwrap();
+                    caller_tx
+                        .send(Job::Event(TransferEvent::State {
+                            transfer_id: ids[2],
+                            state: TransferState::Failed(Failure::Io(std::io::Error::other("io"))),
+                        }))
+                        .unwrap();
+                    loop {
+                        let ready = {
+                            let records = snapshot.lock().unwrap();
+                            records.records.len() == 4
+                                && records.records[..3]
+                                    .iter()
+                                    .all(|record| record.state.is_terminal())
+                        };
+                        if ready {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    caller_tx
+                        .send(Job::Event(TransferEvent::State {
+                            transfer_id: ids[3],
+                            state: TransferState::Failed(Failure::Io(std::io::Error::other("io"))),
+                        }))
+                        .unwrap();
+                    loop {
+                        if snapshot.lock().unwrap().records[3].state.is_terminal() {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    {
+                        let mut records = snapshot.lock().unwrap();
+                        records.records[0].ended_at = Some(10);
+                        records.records[1].started_at = 20;
+                        records.records[1].ended_at = Some(30);
+                        records.records[2].peer.device_id = "B".repeat(52);
+                        records.records[2].ended_at = Some(10);
+                        records.records[3].started_at = 40;
+                        records.records[3].ended_at = Some(50);
+                    }
+                    dismiss_records(&caller_tx, Some(ids[1])).await.unwrap();
+                    let current = snapshot.lock().unwrap().clone();
+                    let flags: Vec<bool> = current
+                        .records
+                        .iter()
+                        .map(|record| {
+                            json!(record)
+                                .get("hadLaterSend")
+                                .and_then(|value| value.as_bool())
+                                .unwrap_or(false)
+                        })
+                        .collect();
+                    assert_eq!(flags, [true, false, false]);
+                    caller_tx.send(Job::Stop).unwrap();
+                }
+            );
+        })
+        .await
+        .unwrap();
     }
 }

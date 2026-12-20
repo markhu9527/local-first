@@ -119,7 +119,7 @@ export function summarizePeer(
   let error: { record: TransferRecord; index: number } | undefined;
   let brief: { record: TransferRecord; index: number } | undefined;
   records.forEach((record, index) => {
-    if (isError(record) && !laterSendClears(records, record, index)) {
+    if (isError(record) && !record.hadLaterSend && !laterSendClears(records, record, index)) {
       error = newerTerminal(error, record, index);
       return;
     }

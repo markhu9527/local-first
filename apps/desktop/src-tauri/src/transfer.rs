@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::num::NonZeroU16;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,7 +25,7 @@ mod records;
 mod send;
 
 use download::Cleanups;
-use queue::{Job, cancel_one, drive};
+use queue::{Job, cancel_one, dismiss_records, drive};
 use receive::Inbox;
 use records::TransferSnapshot;
 use send::{enqueue, prepare};
@@ -33,6 +33,9 @@ use send::{enqueue, prepare};
 const DOWNLOAD_DIR_ENV: &str = "LOCAL_FIRST_DOWNLOAD_DIR";
 const RESPOND_FAILED: &str = "请求已失效";
 const SAVE_FAILED: &str = "保存失败";
+const REVEAL_DENIED: &str = "该记录无法在文件夹中显示";
+const REVEAL_FAILED: &str = "无法在文件夹中显示";
+const REVEAL_MOVED: &str = "文件已被移走或删除";
 
 pub(crate) struct TransferRuntime {
     jobs: mpsc::UnboundedSender<Job>,
@@ -261,6 +264,45 @@ pub(crate) async fn transfer_cancel(
     cancel_one(&state.jobs, transfer_id).await
 }
 
+fn reveal_saved(path: &Path, show: impl FnOnce(&Path) -> Result<(), ()>) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => show(path).map_err(|_| REVEAL_FAILED.to_string()),
+        Ok(_) => Err(REVEAL_FAILED.to_string()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(REVEAL_MOVED.to_string()),
+        Err(_) => Err(REVEAL_FAILED.to_string()),
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn transfer_dismiss(
+    state: State<'_, TransferRuntime>,
+    transfer_id: Option<Uuid>,
+) -> Result<(), String> {
+    dismiss_records(&state.jobs, transfer_id).await
+}
+
+#[tauri::command]
+pub(crate) async fn transfer_reveal(
+    state: State<'_, TransferRuntime>,
+    transfer_id: Uuid,
+) -> Result<(), String> {
+    let (reply, result) = oneshot::channel();
+    state
+        .jobs
+        .send(Job::Reveal(transfer_id, reply))
+        .map_err(|_| REVEAL_FAILED.to_string())?;
+    let Some(path) = result.await.map_err(|_| REVEAL_FAILED.to_string())? else {
+        return Err(REVEAL_DENIED.to_string());
+    };
+    tokio::task::spawn_blocking(move || {
+        reveal_saved(&path, |saved| {
+            tauri_plugin_opener::reveal_item_in_dir(saved).map_err(|_| ())
+        })
+    })
+    .await
+    .map_err(|_| REVEAL_FAILED.to_string())?
+}
+
 #[tauri::command]
 pub(crate) async fn transfer_respond(
     app: tauri::AppHandle,
@@ -329,6 +371,29 @@ mod tests {
         assert_eq!(
             test_files(Some(OsStr::new("bad"))).unwrap_err(),
             "无法选择文件"
+        );
+    }
+
+    #[test]
+    fn moved_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("空.txt");
+        std::fs::write(&dst, []).unwrap();
+        assert_eq!(
+            super::reveal_saved(&dst, |p| {
+                assert_eq!(p, dst.as_path());
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            super::reveal_saved(&dst, |_| Err(())).unwrap_err(),
+            "无法在文件夹中显示"
+        );
+        std::fs::rename(&dst, dst.with_extension("moved")).unwrap();
+        assert_eq!(
+            super::reveal_saved(&dst, |_| unreachable!()).unwrap_err(),
+            "文件已被移走或删除"
         );
     }
 }

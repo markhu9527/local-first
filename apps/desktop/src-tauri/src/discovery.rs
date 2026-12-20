@@ -1,10 +1,12 @@
 use std::ffi::OsStr;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use local_first_core::discovery::{DiscoveryConfig, DiscoveryService, DiscoverySnapshot};
+use local_first_core::discovery::{
+    DeviceInfo, DiscoveryConfig, DiscoveryService, DiscoverySnapshot,
+};
 use local_first_core::identity::DeviceIdentity;
 use tauri::{Manager, RunEvent, State};
 
@@ -114,6 +116,23 @@ pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Erro
         .service
         .start(config);
     Ok(())
+}
+
+impl DiscoveryState {
+    pub(crate) fn transfer_target(
+        &self,
+        device_id: &str,
+    ) -> (Option<DeviceInfo>, Vec<SocketAddrV4>) {
+        let runtime = self.runtime.lock().expect("设备发现服务锁已损坏");
+        let peer = runtime
+            .service
+            .snapshot()
+            .peers
+            .into_iter()
+            .find(|peer| peer.device_id == device_id);
+        let candidates = runtime.service.transfer_candidates(device_id);
+        (peer, candidates)
+    }
 }
 
 #[tauri::command]

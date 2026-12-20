@@ -103,7 +103,7 @@ Core 从 UDP 数据报取得来源 IPv4，为当前实例的每个来源分别�
 
 `DiscoverySnapshot` 包含递增序号 `sequence`、本机名称 `localName`、本机平台 `localPlatform`、服务状态 `status` 和在线列表 `peers`。每行只包含 `deviceId`、`displayName` 和 `platform`。侧栏和扫描图用设备 ID 作为行键，直接显示公告中的名称。
 
-设备增减、名称或平台变化、服务状态变化都会使序号递增，Tauri 随即推送完整快照。候选地址只在 Core 内使用。仅刷新心跳、更换实例 ID、更新端口、新增来源、调整地址顺序或部分地址过期时，快照序号保持不变，不产生 IPC 事件。
+设备增减、名称或平台变化、服务状态变化都会使序号递增，Tauri 随即推送完整快照。桌面 Rust 按完整设备 ID 查询候选地址后传给 Core，页面不接触这些地址。仅刷新心跳、更换实例 ID、更新端口、新增来源、调整地址顺序或部分地址过期时，快照序号保持不变，不产生 IPC 事件。
 
 ```mermaid
 sequenceDiagram

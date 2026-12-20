@@ -11,12 +11,14 @@ fn core_version() -> &'static str {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(discovery::setup)
         .invoke_handler(tauri::generate_handler![
             core_version,
             discovery::discovery_snapshot,
             discovery::discovery_retry,
-            transfer::transfer_snapshot
+            transfer::transfer_snapshot,
+            transfer::transfer_pick_and_send
         ])
         .build(tauri::generate_context!())
         .expect("无法启动 Local First")

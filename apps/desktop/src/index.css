@@ -222,14 +222,15 @@ button:focus-visible {
   min-width: 0;
 }
 .device-row {
+  position: relative;
   display: flex;
   flex: 1 1 auto;
   width: auto;
   min-width: 0;
-  min-height: 44px;
+  min-height: 54px;
   align-items: center;
   gap: 10px;
-  padding: 7px 9px;
+  padding: 7px 9px 10px;
   border: 1px solid transparent;
   border-radius: 8px;
   background: transparent;
@@ -296,6 +297,44 @@ button:focus-visible {
 .row-status[data-kind="failed"],
 .row-status[data-kind="cancelled"] {
   color: var(--danger);
+}
+.row-status[data-tone="danger"],
+.pin-status[data-tone="danger"] {
+  color: var(--danger);
+}
+.row-status[data-tone="muted"],
+.pin-status[data-tone="muted"] {
+  color: var(--muted);
+}
+.row-bar {
+  position: absolute;
+  right: 9px;
+  bottom: 5px;
+  left: 39px;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--ring);
+  pointer-events: none;
+}
+.row-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 250ms linear;
+}
+.row-bar[data-indeterminate] > span {
+  width: 35%;
+  animation: slide 1.4s ease-in-out infinite;
+}
+@keyframes slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(290%);
+  }
 }
 .sidebar-empty {
   padding: 7px 6px;
@@ -515,6 +554,7 @@ button:focus-visible {
   top: 83%;
 }
 .pin-marker {
+  position: relative;
   display: grid;
   width: 48px;
   height: 48px;
@@ -524,6 +564,75 @@ button:focus-visible {
   background: var(--surface);
   color: var(--accent-ink);
   box-shadow: var(--pin-shadow);
+}
+.pin-ring {
+  position: absolute;
+  top: -8px;
+  left: -8px;
+  width: 64px;
+  height: 64px;
+  overflow: visible;
+  pointer-events: none;
+}
+.pin-ring path {
+  fill: none;
+  stroke-width: 3;
+  stroke-linecap: round;
+}
+.pin-ring .track {
+  stroke: var(--ring);
+}
+.pin-ring .value {
+  stroke: var(--accent);
+  transition: stroke-dasharray 250ms linear;
+}
+.pin-ring .waiting {
+  stroke: var(--accent);
+  stroke-dasharray: 5 6;
+  stroke-width: 2.5;
+  animation: march 0.9s linear infinite;
+}
+@keyframes march {
+  to {
+    stroke-dashoffset: -11;
+  }
+}
+.pin-badge {
+  position: absolute;
+  top: -9px;
+  right: -9px;
+  display: grid;
+  width: 20px;
+  height: 20px;
+  place-items: center;
+  border: 2px solid var(--window);
+  border-radius: 50%;
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 1;
+  pointer-events: none;
+}
+.pin-badge.done {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.pin-badge.failed {
+  background: var(--danger);
+  color: var(--surface);
+}
+.pin-status {
+  max-width: 100%;
+  margin-top: -4px;
+  padding: 0 6px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--window);
+  color: var(--accent-ink);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
 }
 .pin .device-name {
   max-width: 100%;
@@ -681,6 +790,10 @@ button:focus-visible {
   .peers[data-dense="true"] .pin {
     max-width: 32%;
   }
+  .peers[data-dense="true"] .pin-status {
+    max-width: 100%;
+    padding-inline: 2px;
+  }
   .peers .pin:nth-child(1) {
     left: 19%;
     top: 15%;
@@ -710,6 +823,16 @@ button:focus-visible {
     width: 36px;
     height: 36px;
     border-radius: 11px;
+  }
+  .pin-ring {
+    top: -6px;
+    left: -6px;
+    width: 48px;
+    height: 48px;
+  }
+  .pin-status,
+  .row-status {
+    max-width: 100%;
   }
   .pin .device-name {
     padding: 1px 3px;
@@ -837,11 +960,17 @@ button:focus-visible {
 }
 @media (prefers-reduced-motion: reduce) {
   .workbench,
-  button {
+  button,
+  .pin-ring .value,
+  .row-bar > span {
     transition: none;
   }
-  .pulse {
+  .pulse,
+  .pin-ring .waiting,
+  .row-bar[data-indeterminate] > span {
     animation: none;
+  }
+  .pulse {
     opacity: 0;
   }
 }

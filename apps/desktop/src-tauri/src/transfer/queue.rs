@@ -119,6 +119,7 @@ pub(super) async fn drive<Fut, C>(
                                 total_bytes,
                                 state: RecordState::Connecting,
                                 started_at,
+                                ended_at: None,
                                 pending: None,
                             });
                             records.changed()
@@ -406,7 +407,9 @@ mod tests {
                 json!([3, 2, "100"])
             );
         }
+        assert!(updates[2]["records"][0].get("endedAt").is_none());
         assert_eq!(updates[3], json!({"transferId":id,"transferredBytes":"42"}));
+        assert!(updates[4]["records"][0]["endedAt"].is_u64());
         assert_eq!(updates[4]["sequence"], 4);
         assert_eq!(updates[4]["records"][0]["transferredBytes"], "100");
         assert_eq!(updates[4]["records"][0]["state"]["kind"], "completed");
@@ -616,6 +619,7 @@ mod tests {
                     reason: RejectReason::Declined,
                 },
                 started_at: 2,
+                ended_at: Some(2),
                 pending: None,
             };
             snapshot.lock().unwrap().records.push(other.clone());

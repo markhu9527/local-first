@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { compareFiles } from "./transfer-acceptance.mjs";
+import { summarize } from "./transfer-load.mjs";
 
 const SAMPLE = 1_048_577;
 
@@ -75,4 +76,15 @@ test("byte comparison", async () => {
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("progress clock", () => {
+  const G = 1_073_741_824;
+  const first = { at: 10, transferredBytes: "65536" };
+  const second = { at: 260, transferredBytes: "131072" };
+  assert.deepEqual(summarize(G, 2000, [first, second]), { mibS: 512, count: 2, hz: 4 });
+  assert.equal(summarize(G, 2000, [first]).hz, null);
+  assert.throws(() => summarize(G, 2000, [second, { ...first, at: 510 }]));
+  assert.throws(() => summarize(G, 0, [first]));
+  assert.throws(() => summarize(G, 2000, []));
 });

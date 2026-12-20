@@ -22,7 +22,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { assertDeviceMenu } from "./device-menu.mjs";
 import { assertFileDrag } from "./file-drag.mjs";
-import { runFlows } from "./transfer-acceptance.mjs";
+import { offer, runFlows } from "./transfer-acceptance.mjs";
+import { runLoad } from "./transfer-load.mjs";
 import { preparePairFiles, verifyFilePair } from "./transfer-pair.mjs";
 import { progressFrames, readDeviceProgress } from "./transfer-progress.mjs";
 import { assertPanel } from "./transfer-panel.mjs";
@@ -5083,26 +5084,28 @@ async function main() {
       !extra.length &&
       (mode === "--acceptance"
         ? ["dev", "release", "debug-exe"].includes(variant)
-        : mode === "--pair" ||
-            mode === "--progress" ||
-            mode === "--menu" ||
-            mode === "--panel" ||
-            (mode === "--cancel" && variant !== undefined)
-          ? ["debug-exe", "release"].includes(variant)
-          : variant === undefined &&
-            [
-              undefined,
-              "--retry",
-              "--recovery",
-              "--transfer",
-              "--send",
-              "--receive",
-              "--cancel",
-              "--drop",
-              "--resend",
-              "--pair-flow",
-            ].includes(mode)),
-    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--drop|--resend|--retry|--recovery|--cancel [debug-exe|release]|--progress <debug-exe|release>|--pair <debug-exe|release>|--pair-flow|--panel <debug-exe|release>|--menu <debug-exe|release>|--acceptance <dev|release|debug-exe>]",
+        : mode === "--pair-load"
+          ? variant === "release"
+          : mode === "--pair" ||
+              mode === "--progress" ||
+              mode === "--menu" ||
+              mode === "--panel" ||
+              (mode === "--cancel" && variant !== undefined)
+            ? ["debug-exe", "release"].includes(variant)
+            : variant === undefined &&
+              [
+                undefined,
+                "--retry",
+                "--recovery",
+                "--transfer",
+                "--send",
+                "--receive",
+                "--cancel",
+                "--drop",
+                "--resend",
+                "--pair-flow",
+              ].includes(mode)),
+    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--drop|--resend|--retry|--recovery|--cancel [debug-exe|release]|--progress <debug-exe|release>|--pair <debug-exe|release>|--pair-flow|--pair-load release|--panel <debug-exe|release>|--menu <debug-exe|release>|--acceptance <dev|release|debug-exe>]",
   );
   await access(peerExe);
   if (variant !== "dev") await access(variant === "release" ? releaseExecutable : executable);
@@ -5121,6 +5124,18 @@ async function main() {
       until,
     });
     console.log("T11 desktop flows passed (debug-exe)");
+  } else if (mode === "--pair-load") {
+    await runLoad({
+      withTransferPair,
+      readTransferSnapshot,
+      respond,
+      readSnapshot,
+      readDeviceProgress,
+      replaceNetworkState,
+      until,
+      offer,
+    });
+    console.log("T11 desktop load passed (release)");
   } else if (mode === "--menu") {
     const tools = {
       installProbe,

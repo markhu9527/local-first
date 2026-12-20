@@ -46,20 +46,20 @@ fn path_label(path: &Path) -> String {
 }
 
 pub(super) async fn prepare(
-    paths: Vec<PathBuf>,
+    paths: &[PathBuf],
     lookup: impl FnOnce() -> (Option<DeviceInfo>, Vec<SocketAddrV4>),
 ) -> Result<Batch, String> {
     let mut items = Vec::with_capacity(paths.len());
     for path in paths {
         let metadata = tokio::fs::metadata(&path)
             .await
-            .map_err(|_| unreadable_name(&path_label(&path)))?;
+            .map_err(|_| unreadable_name(&path_label(path)))?;
         if metadata.is_dir() {
             return Err("暂不支持发送文件夹".into());
         }
         let name = path
             .file_name()
-            .ok_or_else(|| unreadable_name(&path_label(&path)))
+            .ok_or_else(|| unreadable_name(&path_label(path)))
             .and_then(checked_name)?;
         if !metadata.is_file() {
             return Err(unreadable_name(&name));
@@ -167,7 +167,7 @@ mod tests {
         let peer = peer();
         let addr = addr();
         let target = || (Some(peer.clone()), vec![addr]);
-        let b = prepare(vec![ok.clone(), zero], target).await.unwrap();
+        let b = prepare(&[ok.clone(), zero], target).await.unwrap();
         assert_eq!(
             (&b.peer, b.candidates.as_slice()),
             (&peer, [addr].as_slice())
@@ -187,7 +187,7 @@ mod tests {
             (lost, "无法读取「丢失.txt」"),
         ] {
             assert_eq!(
-                prepare(vec![ok.clone(), bad], || panic!())
+                prepare(&[ok.clone(), bad], || panic!())
                     .await
                     .err()
                     .unwrap(),
@@ -196,7 +196,7 @@ mod tests {
         }
         #[cfg(windows)]
         assert_eq!(
-            prepare(vec![ok.clone(), long], || panic!())
+            prepare(&[ok.clone(), long], || panic!())
                 .await
                 .err()
                 .unwrap(),
@@ -204,7 +204,7 @@ mod tests {
         );
         for p in [Some(peer.clone()), None] {
             assert_eq!(
-                prepare(vec![ok.clone()], || (p, vec![]))
+                prepare(std::slice::from_ref(&ok), || (p, vec![]))
                     .await
                     .err()
                     .unwrap(),

@@ -1,11 +1,12 @@
 use std::ffi::OsStr;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::num::NonZeroU16;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use local_first_core::discovery::DeviceInfo;
 use local_first_core::identity::DeviceIdentity;
 use local_first_core::transfer::{ListenConfig, TransferEvent, TransferService};
 use tauri::{Manager, State};
@@ -110,12 +111,10 @@ impl TransferRuntime {
         device_id: &str,
         paths: Vec<PathBuf>,
     ) -> Result<Uuid, String> {
-        let batch = prepare(paths, || discovery.transfer_target(device_id)).await?;
-        let (reply, result) = oneshot::channel();
-        self.jobs
-            .send(Job::Start(batch, reply))
-            .map_err(|_| "无法开始发送".to_string())?;
-        result.await.map_err(|_| "无法开始发送".to_string())?
+        start_paths(&self.jobs, paths, None, || {
+            discovery.transfer_target(device_id)
+        })
+        .await
     }
 
     pub(crate) fn shutdown(&self) -> io::Result<()> {
@@ -166,9 +165,56 @@ async fn pick_files(app: &tauri::AppHandle) -> Result<Vec<PathBuf>, String> {
         .collect()
 }
 
+const RETRY_DENIED: &str = "该记录无法重新发送";
+const START_FAILED: &str = "无法开始发送";
+
+async fn retry_source(
+    jobs: &mpsc::UnboundedSender<Job>,
+    id: Uuid,
+) -> Result<(String, Vec<PathBuf>), String> {
+    let (reply, result) = oneshot::channel();
+    jobs.send(Job::RetrySource(id, reply))
+        .map_err(|_| START_FAILED.to_string())?;
+    result
+        .await
+        .map_err(|_| START_FAILED.to_string())?
+        .ok_or_else(|| RETRY_DENIED.to_string())
+}
+
+async fn start_paths(
+    jobs: &mpsc::UnboundedSender<Job>,
+    paths: Vec<PathBuf>,
+    replaces: Option<Uuid>,
+    lookup: impl FnOnce() -> (Option<DeviceInfo>, Vec<SocketAddrV4>),
+) -> Result<Uuid, String> {
+    let batch = prepare(&paths, lookup).await?;
+    let (reply, result) = oneshot::channel();
+    jobs.send(Job::Start {
+        batch,
+        paths,
+        replaces,
+        reply,
+    })
+    .map_err(|_| START_FAILED.to_string())?;
+    result.await.map_err(|_| START_FAILED.to_string())?
+}
+
 #[tauri::command]
 pub(crate) fn transfer_snapshot(state: State<'_, TransferRuntime>) -> TransferSnapshot {
     state.snapshot.lock().expect("传输记录锁已损坏").clone()
+}
+
+#[tauri::command]
+pub(crate) async fn transfer_retry(
+    state: State<'_, TransferRuntime>,
+    discovery: State<'_, DiscoveryState>,
+    transfer_id: Uuid,
+) -> Result<Uuid, String> {
+    let (device_id, paths) = retry_source(&state.jobs, transfer_id).await?;
+    start_paths(&state.jobs, paths, Some(transfer_id), || {
+        discovery.transfer_target(&device_id)
+    })
+    .await
 }
 
 fn request_attention(app: &tauri::AppHandle) {

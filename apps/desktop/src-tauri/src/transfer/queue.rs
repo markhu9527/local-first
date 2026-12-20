@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,7 +16,13 @@ use super::records::{
 use super::send::Batch;
 
 pub(super) enum Job {
-    Start(Batch, oneshot::Sender<Result<Uuid, String>>),
+    Start {
+        batch: Batch,
+        paths: Vec<PathBuf>,
+        replaces: Option<Uuid>,
+        reply: oneshot::Sender<Result<Uuid, String>>,
+    },
+    RetrySource(Uuid, oneshot::Sender<Option<(String, Vec<PathBuf>)>>),
     Incoming(Incoming, u64, std::time::Instant),
     Begin(
         Uuid,
@@ -40,9 +48,29 @@ pub(super) async fn drive<Fut>(
 ) where
     Fut: Future<Output = Result<Uuid, String>>,
 {
+    let mut sources = HashMap::<Uuid, Vec<PathBuf>>::new();
     while let Some(job) = rx.recv().await {
         match job {
-            Job::Start(batch, reply) => {
+            Job::Start {
+                batch,
+                paths,
+                replaces,
+                reply,
+            } => {
+                if let Some(old) = replaces {
+                    let allowed = {
+                        let records = snapshot.lock().expect("传输记录锁已损坏");
+                        records.records.iter().any(|record| {
+                            record.transfer_id == old
+                                && record.can_retry()
+                                && record.peer.device_id == batch.peer.device_id
+                        }) && sources.get(&old) == Some(&paths)
+                    };
+                    if !allowed {
+                        let _ = reply.send(Err("该记录无法重新发送".into()));
+                        continue;
+                    }
+                }
                 let peer = batch.peer.clone();
                 let file_count = u32::try_from(batch.items.len()).unwrap_or(u32::MAX);
                 let first_file_name = match batch.items.first().map(|item| &item.kind) {
@@ -52,12 +80,19 @@ pub(super) async fn drive<Fut>(
                 let total_bytes = batch.items.iter().map(|item| u128::from(item.size)).sum();
                 match submit(batch).await {
                     Ok(id) => {
+                        if let Some(old) = replaces {
+                            sources.remove(&old);
+                        }
+                        sources.insert(id, paths);
                         let started_at = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .map(|elapsed| elapsed.as_millis() as u64)
                             .unwrap_or(0);
                         let update = {
                             let mut records = snapshot.lock().expect("传输记录锁已损坏");
+                            if let Some(old) = replaces {
+                                records.records.retain(|record| record.transfer_id != old);
+                            }
                             records.records.push(TransferRecord {
                                 transfer_id: id,
                                 direction: Direction::Send,
@@ -80,6 +115,21 @@ pub(super) async fn drive<Fut>(
                         let _ = reply.send(Err(error));
                     }
                 }
+            }
+            Job::RetrySource(id, reply) => {
+                let source = {
+                    let records = snapshot.lock().expect("传输记录锁已损坏");
+                    records.records.iter().find_map(|record| {
+                        (record.transfer_id == id && record.can_retry())
+                            .then(|| {
+                                sources
+                                    .get(&id)
+                                    .map(|paths| (record.peer.device_id.clone(), paths.clone()))
+                            })
+                            .flatten()
+                    })
+                };
+                let _ = reply.send(source);
             }
             Job::Incoming(request, started_at, arrived) => {
                 let created = {
@@ -135,6 +185,11 @@ pub(super) async fn drive<Fut>(
                 }
             }
             Job::Event(event) => {
+                let transfer_id = match &event {
+                    TransferEvent::State { transfer_id, .. }
+                    | TransferEvent::Progress { transfer_id, .. } => Some(*transfer_id),
+                    _ => None,
+                };
                 if let TransferEvent::State { transfer_id, state } = &event
                     && !matches!(state, local_first_core::transfer::TransferState::Waiting)
                 {
@@ -142,6 +197,27 @@ pub(super) async fn drive<Fut>(
                 }
                 let update = snapshot.lock().expect("传输记录锁已损坏").apply(event);
                 if let Some(update) = update {
+                    if let Some(id) = transfer_id {
+                        let drop_paths = snapshot
+                            .lock()
+                            .expect("传输记录锁已损坏")
+                            .records
+                            .iter()
+                            .find(|record| record.transfer_id == id)
+                            .is_some_and(|record| {
+                                matches!(
+                                    record.state,
+                                    RecordState::Completed
+                                        | RecordState::Rejected {
+                                            reason:
+                                                local_first_core::transfer::RejectReason::Invalid
+                                        }
+                                )
+                            });
+                        if drop_paths {
+                            sources.remove(&id);
+                        }
+                    }
                     publish(update);
                 }
             }
@@ -154,15 +230,21 @@ pub(super) async fn drive<Fut>(
 mod tests {
     use super::{Job, drive};
     use crate::transfer::receive::Inbox;
-    use crate::transfer::records::TransferSnapshot;
+    use crate::transfer::records::{Direction, TransferRecord, TransferSnapshot};
     use crate::transfer::send::Batch;
+    use crate::transfer::{retry_source, start_paths};
     use local_first_core::discovery::DeviceInfo;
     use local_first_core::identity::Platform;
-    use local_first_core::transfer::{ItemKind, OutgoingItem, TransferEvent, TransferState};
+    use local_first_core::transfer::{
+        Failure, ItemKind, OutgoingItem, RejectReason, TransferEvent, TransferState,
+    };
     use serde_json::json;
     use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::path::PathBuf;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
     use std::time::Duration;
+    use tokio::io::AsyncReadExt;
     use tokio::sync::{mpsc, oneshot};
     use uuid::Uuid;
 
@@ -193,7 +275,13 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         let snapshot = Mutex::new(TransferSnapshot::default());
         let (reply, result) = oneshot::channel();
-        tx.send(Job::Start(batch(), reply)).unwrap();
+        tx.send(Job::Start {
+            batch: batch(),
+            paths: Vec::new(),
+            replaces: None,
+            reply,
+        })
+        .unwrap();
         let id = Uuid::from_u128(1);
         let mut updates = Vec::new();
         let submit_tx = tx.clone();
@@ -264,7 +352,13 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel();
         let snapshot = Mutex::new(TransferSnapshot::default());
         let (reply, result) = oneshot::channel();
-        tx.send(Job::Start(batch(), reply)).unwrap();
+        tx.send(Job::Start {
+            batch: batch(),
+            paths: Vec::new(),
+            replaces: None,
+            reply,
+        })
+        .unwrap();
         let submit_tx = tx.clone();
         let mut updates = Vec::new();
         let mut inbox = Inbox::default();
@@ -294,5 +388,261 @@ mod tests {
         .unwrap();
         assert!(result.await.unwrap().is_err() && updates.is_empty());
         assert_eq!(*snapshot.lock().unwrap(), TransferSnapshot::default());
+    }
+
+    fn sample_paths(root: &std::path::Path) -> (PathBuf, PathBuf, Vec<PathBuf>) {
+        let dir = root.join("私有目录");
+        std::fs::create_dir(&dir).unwrap();
+        let sample = dir.join("样本.bin");
+        let empty = dir.join("空.txt");
+        std::fs::write(&sample, b"old").unwrap();
+        std::fs::write(&empty, []).unwrap();
+        (sample.clone(), empty.clone(), vec![sample, empty])
+    }
+
+    #[tokio::test]
+    async fn retry_keeps_source_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_sample, empty, paths) = sample_paths(dir.path());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let snapshot = Mutex::new(TransferSnapshot::default());
+        let submits = AtomicUsize::new(0);
+        let offline = AtomicBool::new(false);
+        let old = Uuid::from_u128(1);
+        let lookup = || {
+            if offline.load(Ordering::SeqCst) {
+                (Some(peer()), vec![])
+            } else {
+                (
+                    Some(peer()),
+                    vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9)],
+                )
+            }
+        };
+        let mut inbox = Inbox::default();
+        let caller = async {
+            let started = start_paths(&tx, paths.clone(), None, lookup).await.unwrap();
+            assert_eq!(started, old);
+            tx.send(Job::Event(TransferEvent::State {
+                transfer_id: old,
+                state: TransferState::Rejected(RejectReason::Declined),
+            }))
+            .unwrap();
+            assert_eq!(
+                retry_source(&tx, old).await.unwrap(),
+                (peer().device_id, paths.clone())
+            );
+            let before = snapshot.lock().unwrap().clone();
+            let expected = [
+                "无法读取「空.txt」",
+                "暂不支持发送文件夹",
+                "对方不在线，或对方版本不支持接收",
+                "文件太多，请分批发送",
+                "无法开始发送",
+            ];
+            for i in 0..5 {
+                match i {
+                    0 => std::fs::rename(&empty, empty.with_extension("bak")).unwrap(),
+                    1 => {
+                        let _ = std::fs::remove_file(empty.with_extension("bak"));
+                        std::fs::create_dir(&empty).unwrap();
+                    }
+                    2 => {
+                        std::fs::remove_dir(&empty).unwrap();
+                        std::fs::write(&empty, []).unwrap();
+                        offline.store(true, Ordering::SeqCst);
+                    }
+                    3 => offline.store(false, Ordering::SeqCst),
+                    _ => {}
+                }
+                let source = retry_source(&tx, old).await.unwrap();
+                let result = start_paths(&tx, source.1, Some(old), lookup).await;
+                assert_eq!(result.unwrap_err(), expected[i]);
+                assert_eq!(submits.load(Ordering::SeqCst), [0, 0, 0, 1, 2][i]);
+                assert_eq!(*snapshot.lock().unwrap(), before);
+                assert_eq!(
+                    retry_source(&tx, old).await.unwrap(),
+                    (peer().device_id, paths.clone())
+                );
+                assert!(!serde_json::to_string(&before).unwrap().contains("私有目录"));
+            }
+            tx.send(Job::Stop).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                drive(
+                    rx,
+                    &snapshot,
+                    |_: Batch| {
+                        let snapshot = &snapshot;
+                        let submits = &submits;
+                        async move {
+                            assert!(snapshot.try_lock().is_ok());
+                            let n = submits.load(Ordering::SeqCst);
+                            if n == 0 && snapshot.lock().unwrap().records.is_empty() {
+                                Ok(old)
+                            } else {
+                                let retry = submits.fetch_add(1, Ordering::SeqCst);
+                                if retry == 0 {
+                                    Err("文件太多，请分批发送".into())
+                                } else {
+                                    Err("无法开始发送".into())
+                                }
+                            }
+                        }
+                    },
+                    |update| {
+                        assert!(snapshot.try_lock().is_ok());
+                        let _ = json!(update);
+                    },
+                    &mut inbox,
+                    || {},
+                ),
+                caller
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_replaces_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sample, _empty, paths) = sample_paths(dir.path());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let snapshot = Mutex::new(TransferSnapshot::default());
+        let submits = AtomicUsize::new(0);
+        let port = AtomicU16::new(9);
+        let collecting = AtomicBool::new(false);
+        let old = Uuid::from_u128(1);
+        let new = Uuid::from_u128(2);
+        let lookup = || {
+            (
+                Some(peer()),
+                vec![SocketAddrV4::new(
+                    Ipv4Addr::LOCALHOST,
+                    port.load(Ordering::SeqCst),
+                )],
+            )
+        };
+        let mut inbox = Inbox::default();
+        let updates = Mutex::new(Vec::<serde_json::Value>::new());
+        let caller = async {
+            let started = start_paths(&tx, paths.clone(), None, lookup).await.unwrap();
+            assert_eq!(started, old);
+            tx.send(Job::Event(TransferEvent::State {
+                transfer_id: old,
+                state: TransferState::Rejected(RejectReason::Declined),
+            }))
+            .unwrap();
+            retry_source(&tx, old).await.unwrap();
+            let other = TransferRecord {
+                transfer_id: Uuid::from_u128(9),
+                direction: Direction::Receive,
+                peer: peer(),
+                file_count: 1,
+                first_file_name: "其他.bin".into(),
+                accepted_count: None,
+                transferred_bytes: 0,
+                total_bytes: 1,
+                state: crate::transfer::records::RecordState::Rejected {
+                    reason: RejectReason::Declined,
+                },
+                started_at: 2,
+                pending: None,
+            };
+            snapshot.lock().unwrap().records.push(other.clone());
+            let before = snapshot.lock().unwrap().clone();
+            let first_source = retry_source(&tx, old).await.unwrap();
+            let second_source = retry_source(&tx, old).await.unwrap();
+            std::fs::write(&sample, b"fresh!").unwrap();
+            port.store(10, Ordering::SeqCst);
+            collecting.store(true, Ordering::SeqCst);
+            let first = start_paths(&tx, first_source.1, Some(old), lookup).await;
+            let second = start_paths(&tx, second_source.1, Some(old), lookup).await;
+            let new_id = first.unwrap();
+            assert_ne!(new_id, old);
+            assert_eq!(second.unwrap_err(), "该记录无法重新发送");
+            assert_eq!(submits.load(Ordering::SeqCst), 1);
+            let published = updates.lock().unwrap().clone();
+            let frame = &published[0];
+            assert_eq!(frame["sequence"], before.sequence + 1);
+            assert_eq!(frame["records"].as_array().unwrap().len(), 2);
+            assert_eq!(frame["records"][0], json!(other));
+            let r = &frame["records"][1];
+            assert_eq!(r["transferId"], json!(new));
+            assert_eq!(r["state"]["kind"], "connecting");
+            assert_eq!(r["transferredBytes"], "0");
+            assert_eq!(r["totalBytes"], "6");
+            assert!(r["acceptedCount"].is_null() && r.get("pending").is_none());
+            assert_eq!(published[1]["records"][1]["state"]["kind"], "waiting");
+            assert_eq!(published.len(), 2);
+            assert!(
+                !serde_json::to_string(&published)
+                    .unwrap()
+                    .contains("私有目录")
+            );
+            assert!(retry_source(&tx, old).await.is_err());
+            assert!(retry_source(&tx, new).await.is_err());
+            tx.send(Job::Event(TransferEvent::State {
+                transfer_id: new,
+                state: TransferState::Failed(Failure::PeerStorage),
+            }))
+            .unwrap();
+            assert_eq!(retry_source(&tx, new).await.unwrap().1, paths);
+            tx.send(Job::Stop).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                drive(
+                    rx,
+                    &snapshot,
+                    |mut batch: Batch| {
+                        let snapshot = &snapshot;
+                        let submits = &submits;
+                        let tx = tx.clone();
+                        async move {
+                            assert!(snapshot.try_lock().is_ok());
+                            if snapshot.lock().unwrap().records.is_empty() {
+                                return Ok(old);
+                            }
+                            submits.fetch_add(1, Ordering::SeqCst);
+                            assert_eq!((batch.candidates[0].port(), batch.items[0].size), (10, 6));
+                            let mut bytes = Vec::new();
+                            batch.items[0].source.read_to_end(&mut bytes).await.unwrap();
+                            assert_eq!(bytes.as_slice(), b"fresh!");
+                            tx.send(Job::Event(TransferEvent::State {
+                                transfer_id: new,
+                                state: TransferState::Waiting,
+                            }))
+                            .unwrap();
+                            tx.send(Job::Event(TransferEvent::State {
+                                transfer_id: old,
+                                state: TransferState::Completed,
+                            }))
+                            .unwrap();
+                            tx.send(Job::Event(TransferEvent::Progress {
+                                transfer_id: old,
+                                transferred_bytes: 3,
+                                total_bytes: 3,
+                            }))
+                            .unwrap();
+                            Ok(new)
+                        }
+                    },
+                    |update| {
+                        assert!(snapshot.try_lock().is_ok());
+                        if collecting.load(Ordering::SeqCst) {
+                            updates.lock().unwrap().push(json!(update));
+                        }
+                    },
+                    &mut inbox,
+                    || {},
+                ),
+                caller
+            );
+        })
+        .await
+        .unwrap();
     }
 }

@@ -175,6 +175,19 @@ impl TransferRecord {
             }),
         })
     }
+
+    pub(super) fn can_retry(&self) -> bool {
+        self.direction == Direction::Send
+            && match &self.state {
+                RecordState::Rejected { reason } => *reason != RejectReason::Invalid,
+                RecordState::Failed { .. } | RecordState::Cancelled { .. } => true,
+                RecordState::Connecting
+                | RecordState::Waiting
+                | RecordState::Sending
+                | RecordState::Receiving
+                | RecordState::Completed => false,
+            }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -263,7 +276,7 @@ impl TransferSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::{Direction, RecordState, TransferSnapshot, Update};
+    use super::{CancelBy, Direction, FailReason, RecordState, TransferSnapshot, Update};
     use local_first_core::discovery::DeviceInfo;
     use local_first_core::identity::Platform;
     use local_first_core::transfer::{
@@ -577,5 +590,117 @@ mod tests {
                 .get("pending")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn retry_scope() {
+        let mut record = sending_snapshot().records.remove(0);
+        let cases = [
+            (
+                RecordState::Rejected {
+                    reason: RejectReason::Declined,
+                },
+                true,
+            ),
+            (
+                RecordState::Rejected {
+                    reason: RejectReason::Timeout,
+                },
+                true,
+            ),
+            (
+                RecordState::Rejected {
+                    reason: RejectReason::Busy,
+                },
+                true,
+            ),
+            (
+                RecordState::Rejected {
+                    reason: RejectReason::Invalid,
+                },
+                false,
+            ),
+            (
+                RecordState::Cancelled {
+                    by: CancelBy::Local,
+                    reason: CancelReason::User,
+                },
+                true,
+            ),
+            (
+                RecordState::Cancelled {
+                    by: CancelBy::Peer,
+                    reason: CancelReason::User,
+                },
+                true,
+            ),
+            (
+                RecordState::Cancelled {
+                    by: CancelBy::Peer,
+                    reason: CancelReason::Shutdown,
+                },
+                true,
+            ),
+            (
+                RecordState::Failed {
+                    reason: FailReason::Connect,
+                },
+                true,
+            ),
+            (
+                RecordState::Failed {
+                    reason: FailReason::Storage,
+                },
+                true,
+            ),
+            (
+                RecordState::Failed {
+                    reason: FailReason::PeerStorage,
+                },
+                true,
+            ),
+            (
+                RecordState::Failed {
+                    reason: FailReason::Io,
+                },
+                true,
+            ),
+            (
+                RecordState::Failed {
+                    reason: FailReason::Protocol,
+                },
+                true,
+            ),
+            (
+                RecordState::Failed {
+                    reason: FailReason::DecisionTimeout,
+                },
+                true,
+            ),
+            (
+                RecordState::Failed {
+                    reason: FailReason::DecisionDropped,
+                },
+                true,
+            ),
+            (
+                RecordState::Failed {
+                    reason: FailReason::Unknown,
+                },
+                true,
+            ),
+            (RecordState::Connecting, false),
+            (RecordState::Waiting, false),
+            (RecordState::Sending, false),
+            (RecordState::Receiving, false),
+            (RecordState::Completed, false),
+        ];
+        for (state, allowed) in cases {
+            record.state = state;
+            record.direction = Direction::Send;
+            assert_eq!(record.can_retry(), allowed);
+            record.direction = Direction::Receive;
+            assert!(!record.can_retry());
+        }
     }
 }

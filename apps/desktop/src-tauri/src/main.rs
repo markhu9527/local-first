@@ -12,6 +12,7 @@ fn core_version() -> &'static str {
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(discovery::setup)
         .manage(transfer::drag::DragState::default())
         .on_window_event(transfer::drag::on_window_event)
@@ -24,7 +25,8 @@ fn main() {
             transfer::transfer_respond,
             transfer::transfer_retry,
             transfer::drag::transfer_send_drop,
-            transfer::transfer_cancel
+            transfer::transfer_cancel,
+            transfer::transfer_reveal
         ])
         .build(tauri::generate_context!())
         .expect("无法启动 Local First")

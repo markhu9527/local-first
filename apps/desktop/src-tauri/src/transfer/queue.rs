@@ -4,12 +4,13 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use local_first_core::transfer::{Incoming, IncomingItem, ItemKind, TransferEvent};
+use local_first_core::transfer::{Incoming, ItemKind, TransferEvent};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use super::receive::Inbox;
+use super::download::FirstPath;
+use super::receive::{Inbox, Prepared};
 use super::records::{
     Direction, OfferedFile, RecordState, TransferRecord, TransferSnapshot, Update,
 };
@@ -31,9 +32,10 @@ pub(super) enum Job {
     ),
     Finish(
         Uuid,
-        std::io::Result<Vec<IncomingItem>>,
+        std::io::Result<Prepared>,
         oneshot::Sender<Result<(), String>>,
     ),
+    Reveal(Uuid, oneshot::Sender<Option<std::path::PathBuf>>),
     Event(TransferEvent),
     Cancel(Uuid, oneshot::Sender<bool>),
     Stop,
@@ -63,6 +65,7 @@ pub(super) async fn drive<Fut, C>(
     C: Future<Output = bool> + Send + 'static,
 {
     let mut sources = HashMap::<Uuid, Vec<PathBuf>>::new();
+    let mut saved = HashMap::<Uuid, FirstPath>::new();
     let mut cancels = tokio::task::JoinSet::new();
     while let Some(job) = rx.recv().await {
         match job {
@@ -179,7 +182,8 @@ pub(super) async fn drive<Fut, C>(
             Job::Finish(id, items, reply) => {
                 let result = inbox.finish(id, items, std::time::Instant::now());
                 match result {
-                    Ok((accepted_count, total_bytes)) => {
+                    Ok((accepted_count, total_bytes, first)) => {
+                        saved.insert(id, first.path);
                         let update = {
                             let mut records = snapshot.lock().expect("传输记录锁已损坏");
                             if let Some(record) = records
@@ -190,6 +194,7 @@ pub(super) async fn drive<Fut, C>(
                                 record.pending = None;
                                 record.accepted_count = Some(accepted_count);
                                 record.total_bytes = total_bytes;
+                                record.first_file_name = first.name;
                             }
                             records.changed()
                         };
@@ -200,6 +205,13 @@ pub(super) async fn drive<Fut, C>(
                         let _ = reply.send(Err(error));
                     }
                 }
+            }
+            Job::Reveal(id, reply) => {
+                let path = {
+                    let records = snapshot.lock().expect("传输记录锁已损坏");
+                    reveal_path(&records, &saved, id)
+                };
+                let _ = reply.send(path);
             }
             Job::Event(event) => {
                 let transfer_id = match &event {
@@ -235,6 +247,26 @@ pub(super) async fn drive<Fut, C>(
                             sources.remove(&id);
                         }
                     }
+                    if let Some(id) = transfer_id {
+                        let release_saved = snapshot
+                            .lock()
+                            .expect("传输记录锁已损坏")
+                            .records
+                            .iter()
+                            .find(|record| record.transfer_id == id)
+                            .is_some_and(|record| {
+                                record.direction == Direction::Receive
+                                    && matches!(
+                                        record.state,
+                                        RecordState::Rejected { .. }
+                                            | RecordState::Cancelled { .. }
+                                            | RecordState::Failed { .. }
+                                    )
+                            });
+                        if release_saved {
+                            saved.remove(&id);
+                        }
+                    }
                     publish(update);
                 }
             }
@@ -263,11 +295,29 @@ pub(super) async fn drive<Fut, C>(
     while cancels.join_next().await.is_some() {}
 }
 
+pub(super) fn reveal_path(
+    snapshot: &TransferSnapshot,
+    saved: &HashMap<Uuid, FirstPath>,
+    id: Uuid,
+) -> Option<std::path::PathBuf> {
+    let record = snapshot
+        .records
+        .iter()
+        .find(|record| record.transfer_id == id)?;
+    if record.direction != Direction::Receive || record.state != RecordState::Completed {
+        return None;
+    }
+    saved.get(&id)?.get().cloned()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Job, cancel_one, drive};
+    use super::{Job, cancel_one, drive, reveal_path};
+    use crate::transfer::download::FirstPath;
     use crate::transfer::receive::Inbox;
-    use crate::transfer::records::{Direction, RecordState, TransferRecord, TransferSnapshot};
+    use crate::transfer::records::{
+        Direction, FailReason, RecordState, TransferRecord, TransferSnapshot,
+    };
     use crate::transfer::send::Batch;
     use crate::transfer::{retry_source, start_paths};
     use local_first_core::discovery::DeviceInfo;
@@ -279,6 +329,7 @@ mod tests {
     use serde_json::json;
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::path::PathBuf;
+    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -895,5 +946,70 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(cancel_one(&tx, a).await.unwrap_err(), "无法取消传输");
+    }
+
+    fn sample_record(id: Uuid, direction: Direction, state: RecordState) -> TransferRecord {
+        TransferRecord {
+            transfer_id: id,
+            direction,
+            peer: peer(),
+            file_count: 1,
+            first_file_name: "空.txt".into(),
+            accepted_count: Some(1),
+            transferred_bytes: 0,
+            total_bytes: 0,
+            state,
+            started_at: 1,
+            ended_at: Some(2),
+            pending: None,
+        }
+    }
+
+    #[test]
+    fn reveal_requires_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join("私有目录");
+        std::fs::create_dir(&private).unwrap();
+        let dst = private.join("空.txt");
+        std::fs::write(&dst, []).unwrap();
+        let slot: FirstPath = std::sync::Arc::new(OnceLock::new());
+        slot.set(dst.clone()).unwrap();
+
+        let sent = Uuid::from_u128(2);
+        let receiving = Uuid::from_u128(3);
+        let failed = Uuid::from_u128(4);
+        let completed = Uuid::from_u128(5);
+        let unknown = Uuid::from_u128(9);
+        let mut snapshot = TransferSnapshot::default();
+        snapshot.records = vec![
+            sample_record(sent, Direction::Send, RecordState::Completed),
+            sample_record(receiving, Direction::Receive, RecordState::Receiving),
+            sample_record(
+                failed,
+                Direction::Receive,
+                RecordState::Failed {
+                    reason: FailReason::Storage,
+                },
+            ),
+            sample_record(completed, Direction::Receive, RecordState::Completed),
+        ];
+        let mut saved = std::collections::HashMap::new();
+        saved.insert(sent, slot.clone());
+        saved.insert(receiving, slot.clone());
+        saved.insert(failed, slot.clone());
+        saved.insert(completed, slot);
+
+        let unknown = reveal_path(&snapshot, &saved, unknown);
+        let sent = reveal_path(&snapshot, &saved, sent);
+        let receiving = reveal_path(&snapshot, &saved, receiving);
+        let failed = reveal_path(&snapshot, &saved, failed);
+        let completed = reveal_path(&snapshot, &saved, completed);
+        assert_eq!([unknown, sent, receiving, failed], [None, None, None, None]);
+        assert_eq!(completed, Some(dst.clone()));
+        assert!(
+            !serde_json::to_string(&snapshot)
+                .unwrap()
+                .contains("私有目录")
+        );
     }
 }

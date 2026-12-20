@@ -1,7 +1,7 @@
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 
 use tokio::io::AsyncWrite;
@@ -11,6 +11,7 @@ use uuid::Uuid;
 const MAX_NAME_BYTES: usize = 255;
 
 pub(super) type Cleanups = Arc<Mutex<JoinSet<()>>>;
+pub(super) type FirstPath = Arc<OnceLock<PathBuf>>;
 
 pub(super) struct DownloadSink {
     file: Option<tokio::fs::File>,
@@ -22,6 +23,7 @@ pub(super) struct DownloadSink {
     published: bool,
     failed: bool,
     cleanups: Cleanups,
+    first_path: Option<FirstPath>,
 }
 
 impl DownloadSink {
@@ -48,7 +50,12 @@ impl DownloadSink {
             published: false,
             failed: false,
             cleanups,
+            first_path: None,
         })
+    }
+
+    pub(super) fn track_first(&mut self, path: FirstPath) {
+        self.first_path = Some(path);
     }
 
     fn fail(&mut self, error: io::Error) -> io::Error {
@@ -157,7 +164,10 @@ impl AsyncWrite for DownloadSink {
             return Poll::Ready(Err(self.fail(io::Error::other("临时文件已释放"))));
         };
         match publish(temp, &self.dir, &self.name) {
-            Ok(_) => {
+            Ok(dst) => {
+                if let Some(first) = &self.first_path {
+                    let _ = first.set(dst);
+                }
                 self.published = true;
                 Poll::Ready(Ok(()))
             }

@@ -20,6 +20,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual, promisify } from "node:util";
+import { preparePairFiles, verifyFilePair } from "./transfer-pair.mjs";
 
 // Run from the repository root with the Core --lib test binary.
 const executable = resolve("target/debug/local-first.exe");
@@ -122,6 +123,24 @@ async function stopProcess(proc, label, stop) {
 }
 
 async function attach(app, debugPort, { timeout, inspect } = {}) {
+  const origin =
+    app.desktopPath?.toLowerCase() === releaseExecutable.toLowerCase() ? releaseOrigin : devUrl;
+  await until(
+    async () => {
+      requireRunning(app, "A");
+      await inspect?.();
+      const listeners = await tcpListeners(debugPort);
+      return listeners.length ? listeners : undefined;
+    },
+    "WebView2 DevTools endpoint",
+    timeout,
+  );
+  const owned = await ownedProcesses(app);
+  const desktops = owned.filter((entry) => isDesktopProcess(app, entry));
+  assert.equal(desktops.length, 1, `native desktop in launcher ${app.child.pid} tree: ${app.desktopPath}`);
+  [app.desktop] = desktops;
+  const listener = await assertDesktopAndLoopback(app.desktop.pid, debugPort);
+  await assertCdpListener(app, listener);
   const target = await until(
     async () => {
       requireRunning(app, "A");
@@ -129,13 +148,19 @@ async function attach(app, debugPort, { timeout, inspect } = {}) {
       const response = await fetch(`http://${loopback}:${debugPort}/json/list`, {
         signal: AbortSignal.timeout(800),
       }).catch(() => undefined);
-      if (response?.ok) {
-        return (await response.json()).find(
-          (tab) => tab.type === "page" && tab.webSocketDebuggerUrl,
-        );
-      }
+      if (!response?.ok) return;
+      const pages = (await response.json()).filter((tab) => {
+        if (tab.type !== "page" || !tab.webSocketDebuggerUrl || !tab.url) return false;
+        try {
+          return new URL(tab.url).origin === origin;
+        } catch {
+          return false;
+        }
+      });
+      assert.ok(pages.length <= 1, `multiple DevTools pages for ${origin}`);
+      return pages[0];
     },
-    "WebView2 DevTools endpoint",
+    "WebView2 DevTools page",
     timeout,
   );
   const url = new URL(target.webSocketDebuggerUrl);
@@ -172,7 +197,7 @@ async function attach(app, debugPort, { timeout, inspect } = {}) {
       socket.send(JSON.stringify({ id, method, params }));
     });
   }
-  return {
+  const cdp = {
     command,
     attachedUrl: target.url,
     async evaluate(expression) {
@@ -190,6 +215,12 @@ async function attach(app, debugPort, { timeout, inspect } = {}) {
     },
     close: () => socket.close(),
   };
+  const href = await until(async () => {
+    const value = await cdp.evaluate("location.href").catch(() => undefined);
+    return value || undefined;
+  }, "page origin");
+  assert.equal(new URL(href).origin, origin, "page origin");
+  return cdp;
 }
 
 async function netstat(protocol) {
@@ -3958,6 +3989,111 @@ async function assertSend(fixture, scenario) {
   assert.deepEqual(records.map(r => r.acceptedCount), [2, null]);
 }
 
+async function withTransferPair(variant, prepareFiles, verify) {
+  assert.ok(["debug-exe", "release"].includes(variant), `pair variant ${variant}`);
+  const vite = await tcpListeners(devPort);
+  if (variant === "release") assert.deepEqual(vite, [], `TCP ${devPort} already occupied`);
+  else assert.ok(vite.length, `Vite ${devPort} is not listening`);
+  const temp = await realpath(tmpdir());
+  const prefix = "local-first-t04-pair-";
+  const observers = [];
+  const sides = [];
+  let port;
+  let failure;
+  const cleanupErrors = [];
+  async function observeNetwork() {
+    const observer = createSocket({ type: "udp4", reuseAddr: true });
+    observers.push(observer);
+    const bound = await bind(observer, "0.0.0.0");
+    const goodbyes = [];
+    const packets = recordAnnouncements(observer, bound, goodbyes);
+    observer.addMembership(group, loopback);
+    return { port: bound, packets };
+  }
+  async function launchSide(label) {
+    const profile = await mkdtemp(join(temp, `${prefix}${label}-`));
+    const sourceDir = join(profile, "source");
+    const downloads = join(profile, "downloads");
+    await mkdir(sourceDir);
+    await mkdir(downloads);
+    const files = await prepareFiles(label, sourceDir);
+    const debugPort = await freeDebugPort();
+    const app = launchDesktop(
+      profile,
+      debugPort,
+      {
+        [discoveryPort]: String(port),
+        LOCAL_FIRST_DOWNLOAD_DIR: downloads,
+      },
+      variant,
+      JSON.stringify(files),
+    );
+    const side = { app, profile, downloads, files, debugPort, label };
+    sides.push(side);
+    const timeout = variant === "release" ? 30_000 : 60_000;
+    side.cdp = await attach(app, debugPort, { timeout });
+    side.pid = app.desktop.pid;
+    side.transferPort = await transferPortOf(side.pid);
+    await access(join(profile, "identity-a", "ed25519.pk8"));
+    return side;
+  }
+  try {
+    const network = await observeNetwork();
+    port = network.port;
+    const { packets } = network;
+    const a = await launchSide("A");
+    const b = await launchSide("B");
+    for (const side of [a, b]) {
+      const packet = await until(() => {
+        return packets.find((entry) => JSON.parse(entry.wire).transferPort === side.transferPort);
+      }, `${side.label} announcement with transfer port`);
+      side.device = packet.device;
+      await assertSingleEndpoint(side.pid, port, side.label);
+    }
+    for (const [self, other] of [
+      [a, b],
+      [b, a],
+    ]) {
+      const timeOrigin = await self.cdp.evaluate("performance.timeOrigin");
+      const snapshot = await until(async () => {
+        const current = await readSnapshot(self.cdp);
+        return current.peers?.length === 1 ? current : undefined;
+      }, `${self.label} sees only the other desktop`);
+      assert.deepEqual(snapshot.peers, [rowOf(other.device)]);
+      await observeRendered(self.cdp, timeOrigin, [rowOf(other.device)]);
+    }
+    await verify({ a, b, port, until });
+  } catch (error) {
+    failure = error;
+  } finally {
+    for (const side of sides) side.cdp?.close();
+    const results = await Promise.allSettled([
+      ...sides.map((side) => stopAcceptanceDesktop(side.app, side.label)),
+      ...observers.map(closeSocket),
+    ]);
+    cleanupErrors.push(
+      ...results.filter(({ status }) => status === "rejected").map(({ reason }) => reason),
+    );
+    for (const side of sides) {
+      try {
+        if (side.pid) {
+          const leftover = await ipv4ListenersFor(side.pid);
+          assert.deepEqual(leftover, [], `${side.label} TCP listeners after cleanup`);
+        }
+        await removeProfile(side.profile, temp, prefix);
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+    }
+  }
+  if (cleanupErrors.length) {
+    const cleanupError = new AggregateError(cleanupErrors, "pair fixture cleanup failed");
+    if (!failure) throw cleanupError;
+    console.error(cleanupError);
+  }
+  if (failure) throw failure;
+}
+
 async function main() {
   assert.equal(process.platform, "win32", "this acceptance test uses Windows and WebView2");
   const [, , peerExe, mode, variant, ...extra] = process.argv;
@@ -3966,14 +4102,21 @@ async function main() {
       !extra.length &&
       (mode === "--acceptance"
         ? ["dev", "release", "debug-exe"].includes(variant)
-        : variant === undefined &&
-          [undefined, "--retry", "--recovery", "--transfer", "--send", "--receive"].includes(mode)),
-    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--retry|--recovery|--acceptance <dev|release|debug-exe>]",
+        : mode === "--pair"
+          ? ["debug-exe", "release"].includes(variant)
+          : variant === undefined &&
+            [undefined, "--retry", "--recovery", "--transfer", "--send", "--receive"].includes(
+              mode,
+            )),
+    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--retry|--recovery|--pair <debug-exe|release>|--acceptance <dev|release|debug-exe>]",
   );
   await access(peerExe);
   if (variant !== "dev") await access(variant === "release" ? releaseExecutable : executable);
 
-  if (mode === "--acceptance") {
+  if (mode === "--pair") {
+    await withTransferPair(variant, preparePairFiles, verifyFilePair);
+    console.log(`T04 desktop pair passed (${variant})`);
+  } else if (mode === "--acceptance") {
     await withDiscoveryFixture(peerExe, (fixture) => assertOfflineLifecycle(fixture, variant), {
       acceptance: variant,
     });

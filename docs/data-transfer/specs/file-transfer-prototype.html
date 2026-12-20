@@ -1,0 +1,1818 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Local First · 文件发送交互原型</title>
+    <style>
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+      button {
+        font: inherit;
+        color: inherit;
+        cursor: pointer;
+      }
+      body {
+        min-height: 100vh;
+        padding: 24px;
+        background: #e8e4de;
+        color: #202020;
+        font:
+          14px / 1.5 "Segoe UI",
+          "Microsoft YaHei UI",
+          "PingFang SC",
+          sans-serif;
+      }
+      .page {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 24px;
+        justify-content: center;
+        align-items: flex-start;
+      }
+      .stage {
+        display: grid;
+        gap: 14px;
+      }
+      .stage h1 {
+        font-size: 18px;
+      }
+      .sub {
+        color: #5c564e;
+        font-size: 13px;
+      }
+      .scenarios {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        max-width: 800px;
+      }
+      .scenarios button {
+        padding: 5px 12px;
+        border: 1px solid #cfc8be;
+        border-radius: 999px;
+        background: #fff;
+        font-size: 13px;
+      }
+      .scenarios button[aria-pressed="true"] {
+        border-color: #b26b06;
+        background: #ffefcc;
+        color: #6f3a02;
+        font-weight: 600;
+      }
+      .scenarios .theme-toggle {
+        margin-left: auto;
+      }
+      .notes {
+        width: 360px;
+        padding: 18px 20px;
+        border-radius: 12px;
+        background: #fff;
+        box-shadow: 0 1px 3px #0001;
+      }
+      .notes h2 {
+        margin-bottom: 4px;
+        font-size: 16px;
+      }
+      .notes p {
+        margin-top: 10px;
+        color: #3b3733;
+        font-size: 13px;
+      }
+      .notes .try {
+        margin-top: 16px;
+        padding-top: 12px;
+        border-top: 1px solid #eee;
+        color: #6a645c;
+      }
+
+      /* ---------- 应用窗口，令牌取自 apps/desktop/src/index.css ---------- */
+      .app {
+        --window: #fafafa;
+        --sidebar: #f5f5f5;
+        --surface: #fff;
+        --ink: #202020;
+        --muted: #606060;
+        --line: #dfdfdf;
+        --hover: #e8e8e8;
+        --accent: #f59e0b;
+        --on-accent: #422600;
+        --accent-ink: #8c4a03;
+        --selected: #fff0ce;
+        --selected-line: #eec370;
+        --ring: #f1d8ab;
+        --pulse: #eab452;
+        --danger: #9f3228;
+        --pin-shadow: 0 2px 7px #00000014;
+        position: relative;
+        display: grid;
+        grid-template-rows: 40px minmax(0, 1fr);
+        width: 800px;
+        height: 540px;
+        overflow: hidden;
+        border-radius: 8px;
+        box-shadow:
+          0 12px 40px #0003,
+          0 0 0 1px #0002;
+        background: var(--window);
+        color: var(--ink);
+        color-scheme: light;
+        user-select: none;
+      }
+      .app[data-theme="dark"] {
+        color-scheme: dark;
+        --window: #121212;
+        --sidebar: #181818;
+        --surface: #202020;
+        --ink: #f5f5f5;
+        --muted: #b0b0b0;
+        --line: #343434;
+        --hover: #2e2e2e;
+        --accent: #ffc35c;
+        --on-accent: #512b08;
+        --accent-ink: #ffcf7b;
+        --selected: #523615;
+        --selected-line: #a8752e;
+        --ring: #5d4625;
+        --pulse: #b7803b;
+        --danger: #ffafa2;
+        --pin-shadow: 0 2px 7px #0003;
+      }
+      .app button {
+        transition:
+          background-color 150ms,
+          border-color 150ms,
+          color 150ms;
+      }
+      .app button:disabled {
+        cursor: not-allowed;
+        opacity: 0.45;
+      }
+
+      .titlebar {
+        display: flex;
+        align-items: center;
+        padding-left: 17px;
+        box-shadow: inset 0 -1px var(--line);
+        background: var(--surface);
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        font-size: 15px;
+        font-weight: 650;
+        white-space: nowrap;
+      }
+      .tb-button {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        height: 28px;
+        padding: 0 10px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--surface);
+        font-size: 12px;
+      }
+      .tb-button:hover {
+        background: var(--hover);
+      }
+      .transfers-button {
+        margin-left: auto;
+      }
+      .transfers-button[aria-expanded="true"] {
+        border-color: var(--selected-line);
+        background: var(--selected);
+        color: var(--accent-ink);
+      }
+      .badge-count {
+        min-width: 16px;
+        height: 16px;
+        padding: 0 4px;
+        border-radius: 8px;
+        background: var(--accent);
+        color: var(--on-accent);
+        font-size: 11px;
+        font-weight: 700;
+        line-height: 16px;
+        text-align: center;
+      }
+      .mini-ring circle {
+        fill: none;
+        stroke-width: 2.4;
+      }
+      .mini-ring .track {
+        stroke: var(--ring);
+      }
+      .mini-ring .value {
+        stroke: var(--accent);
+        stroke-linecap: round;
+      }
+      .theme-button {
+        margin: 0 17px 0 8px;
+      }
+      .theme-icon {
+        position: relative;
+        width: 12px;
+        height: 12px;
+        border: 1.5px solid currentColor;
+        border-radius: 50%;
+      }
+      .theme-icon::after {
+        position: absolute;
+        inset: -3px 3px 3px -3px;
+        border-radius: 50%;
+        background: var(--surface);
+        content: "";
+      }
+      [data-theme="dark"] .theme-icon::after {
+        content: none;
+      }
+      .window-controls {
+        display: flex;
+        align-self: stretch;
+      }
+      .window-button {
+        display: grid;
+        width: 46px;
+        place-items: center;
+        border: 0;
+        background: transparent;
+        cursor: default;
+      }
+      .window-button:hover {
+        background: var(--hover);
+      }
+
+      .workbench {
+        display: grid;
+        grid-template-columns: 208px minmax(0, 1fr);
+        min-height: 0;
+      }
+      .sidebar {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+        overflow: hidden;
+        padding: 16px 11px;
+        border-right: 1px solid var(--line);
+        background: var(--sidebar);
+      }
+      .sidebar-header {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        min-height: 30px;
+        margin-bottom: 14px;
+      }
+      .sidebar-header h2 {
+        white-space: nowrap;
+        font-size: 13px;
+        font-weight: 650;
+      }
+      .count {
+        margin-inline-start: 4px;
+        color: var(--muted);
+        font-size: 12px;
+        font-weight: 500;
+      }
+      .sidebar-toggle {
+        display: grid;
+        flex: 0 0 29px;
+        height: 29px;
+        place-items: center;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--surface);
+        color: var(--muted);
+      }
+      .panel-icon {
+        width: 14px;
+        height: 12px;
+        border: 1.5px solid currentColor;
+        border-radius: 2.5px;
+        background: linear-gradient(to right, currentColor 1px, transparent 1px) 4px 0 / 1px 100%
+          no-repeat;
+      }
+      .device-list {
+        display: grid;
+        gap: 5px;
+        padding: 2px;
+        list-style: none;
+      }
+      .device-row {
+        position: relative;
+        display: flex;
+        width: 100%;
+        min-height: 44px;
+        align-items: center;
+        gap: 10px;
+        padding: 7px 6px 7px 9px;
+        border: 1px solid transparent;
+        border-radius: 8px;
+        cursor: default;
+      }
+      .device-row:hover {
+        background: var(--hover);
+      }
+      .device-row[aria-pressed="true"] {
+        border-color: var(--selected-line);
+        background: var(--selected);
+      }
+      .device-row.has-status {
+        min-height: 54px;
+        padding-bottom: 11px;
+      }
+      .row-text {
+        display: grid;
+        flex: 1;
+        min-width: 0;
+      }
+      .row-text .device-name,
+      .row-status {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .row-status {
+        color: var(--accent-ink);
+        font-size: 11px;
+        line-height: 1.35;
+        font-variant-numeric: tabular-nums;
+      }
+      [data-tone="danger"] {
+        --tone: var(--danger);
+      }
+      .row-status[data-tone="danger"],
+      .pin-status[data-tone="danger"] {
+        color: var(--danger);
+      }
+      .row-status[data-tone="muted"],
+      .pin-status[data-tone="muted"] {
+        color: var(--muted);
+      }
+      .row-bar {
+        position: absolute;
+        right: 9px;
+        bottom: 5px;
+        left: 39px;
+        height: 3px;
+        overflow: hidden;
+        border-radius: 2px;
+        background: var(--ring);
+      }
+      .row-bar > span,
+      .t-bar > span {
+        display: block;
+        height: 100%;
+        border-radius: inherit;
+        background: var(--accent);
+        transition: width 250ms linear;
+      }
+      [data-indeterminate] > span {
+        width: 35%;
+        animation: slide 1.4s ease-in-out infinite;
+      }
+      @keyframes slide {
+        from {
+          transform: translateX(-100%);
+        }
+        to {
+          transform: translateX(290%);
+        }
+      }
+      .row-action {
+        display: grid;
+        flex: 0 0 24px;
+        height: 24px;
+        place-items: center;
+        border: 0;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--muted);
+      }
+      .row-action:hover {
+        background: #0000000f;
+        color: var(--ink);
+      }
+      [data-theme="dark"] .row-action:hover {
+        background: #ffffff14;
+      }
+
+      .radar {
+        display: grid;
+        grid-template-rows: 63px minmax(0, 1fr);
+        min-width: 0;
+      }
+      .radar-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 0 24px;
+      }
+      .radar-header h1 {
+        font-size: 18px;
+        font-weight: 650;
+      }
+      .header-tools {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+      }
+      .status {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        color: var(--accent-ink);
+        font-size: 12px;
+        white-space: nowrap;
+      }
+      .status::before {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: currentColor;
+        content: "";
+      }
+      .send-button {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        height: 30px;
+        padding: 0 12px;
+        border: 0;
+        border-radius: 8px;
+        background: var(--accent);
+        color: var(--on-accent);
+        font-size: 13px;
+        font-weight: 600;
+        white-space: nowrap;
+      }
+      .send-button:enabled:hover {
+        filter: brightness(1.06);
+      }
+
+      .radar-plot {
+        position: relative;
+        overflow: hidden;
+        transition: background-color 150ms;
+      }
+      .app[data-drag="files"] .radar-plot {
+        background: color-mix(in srgb, var(--selected) 45%, transparent);
+      }
+      .radar-field {
+        position: absolute;
+        top: 201px;
+        left: 50%;
+        width: 350px;
+        height: 350px;
+        transform: translate(-50%, -50%);
+      }
+      .rings,
+      .peers {
+        position: absolute;
+        inset: 0;
+      }
+      .radar-ring,
+      .pulse {
+        position: absolute;
+        border: 1px solid var(--ring);
+        border-radius: 50%;
+      }
+      .radar-ring:nth-child(1) {
+        inset: 0;
+      }
+      .radar-ring:nth-child(2) {
+        inset: 13%;
+      }
+      .radar-ring:nth-child(3) {
+        inset: 26%;
+      }
+      .radar-ring:nth-child(4) {
+        inset: 39%;
+      }
+      .pulse {
+        inset: 0;
+        border-color: var(--pulse);
+        animation: scan 5.5s ease-out infinite;
+      }
+      @keyframes scan {
+        0% {
+          opacity: 0;
+          transform: scale(0.2);
+        }
+        16% {
+          opacity: 0.7;
+        }
+        90%,
+        100% {
+          opacity: 0;
+          transform: scale(1.08);
+        }
+      }
+      .pin {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        display: grid;
+        width: max-content;
+        max-width: 115px;
+        justify-items: center;
+        gap: 6px;
+        transform: translate(-50%, -24px);
+        white-space: nowrap;
+        cursor: default;
+        transition: opacity 150ms;
+      }
+      .peers .pin:nth-child(1) {
+        left: 13%;
+        top: 25%;
+      }
+      .peers .pin:nth-child(2) {
+        left: 88%;
+        top: 30%;
+      }
+      .peers .pin:nth-child(3) {
+        left: 77%;
+        top: 82%;
+      }
+      .peers .pin:nth-child(4) {
+        left: 16%;
+        top: 79%;
+      }
+      .pin-marker {
+        position: relative;
+        display: grid;
+        width: 48px;
+        height: 48px;
+        place-items: center;
+        border: 1px solid var(--line);
+        border-radius: 15px;
+        background: var(--surface);
+        color: var(--accent-ink);
+        box-shadow: var(--pin-shadow);
+        transition:
+          transform 150ms,
+          border-color 150ms,
+          background-color 150ms;
+      }
+      .pin .device-name {
+        max-width: 100%;
+        overflow: hidden;
+        padding: 2px 7px;
+        border-radius: 6px;
+        background: var(--window);
+        text-overflow: ellipsis;
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .local .pin-marker {
+        border-color: transparent;
+        background: var(--accent);
+        color: var(--on-accent);
+      }
+      .local {
+        z-index: 1;
+      }
+      .local-label {
+        margin-top: -7px;
+        color: var(--muted);
+        font-size: 11px;
+      }
+      .peers .pin:hover > .pin-marker {
+        border-color: var(--selected-line);
+      }
+      .pin[aria-pressed="true"] .pin-marker {
+        border-color: var(--accent);
+        background: var(--selected);
+      }
+      .pin[aria-pressed="true"] .device-name {
+        background: var(--selected);
+        color: var(--accent-ink);
+      }
+      .device-icon {
+        display: block;
+        flex: 0 0 auto;
+        width: 20px;
+        height: 18px;
+        color: var(--accent-ink);
+      }
+      .pin-marker .device-icon {
+        color: inherit;
+      }
+
+      .pin-ring {
+        position: absolute;
+        top: -8px;
+        left: -8px;
+        width: 64px;
+        height: 64px;
+        overflow: visible;
+        pointer-events: none;
+      }
+      .pin-ring path {
+        fill: none;
+        stroke-width: 3;
+        stroke-linecap: round;
+      }
+      .pin-ring .track {
+        stroke: var(--ring);
+      }
+      .pin-ring .value {
+        stroke: var(--accent);
+        transition: stroke-dasharray 250ms linear;
+      }
+      .pin-ring .waiting {
+        stroke: var(--accent);
+        stroke-dasharray: 5 6;
+        stroke-width: 2.5;
+        animation: march 0.9s linear infinite;
+      }
+      @keyframes march {
+        to {
+          stroke-dashoffset: -11;
+        }
+      }
+      .pin-badge {
+        position: absolute;
+        top: -9px;
+        right: -9px;
+        display: grid;
+        width: 20px;
+        height: 20px;
+        place-items: center;
+        border: 2px solid var(--window);
+        border-radius: 50%;
+        font-size: 12px;
+        font-weight: 800;
+        line-height: 1;
+      }
+      .pin-badge.done {
+        background: var(--accent);
+        color: var(--on-accent);
+      }
+      .pin-badge.failed {
+        background: var(--danger);
+        color: var(--surface);
+      }
+      .pin-status {
+        margin-top: -4px;
+        padding: 0 6px;
+        border-radius: 6px;
+        background: var(--window);
+        color: var(--accent-ink);
+        font-size: 11px;
+        font-weight: 600;
+        line-height: 1.5;
+        font-variant-numeric: tabular-nums;
+      }
+
+      /* 拖放 */
+      .app[data-drag="files"] .peers .pin-marker {
+        border-style: dashed;
+        border-color: var(--selected-line);
+      }
+      .app[data-drag="files"] .device-row {
+        border-style: dashed;
+        border-color: var(--selected-line);
+      }
+      .app[data-drag] .peers .pin[data-drop-target] .pin-marker {
+        transform: scale(1.14);
+        border: 2px solid var(--accent);
+        background: var(--selected);
+      }
+      .app[data-drag] .device-row[data-drop-target] {
+        border: 1px solid var(--accent);
+        background: var(--selected);
+      }
+      .app[data-drag="folder"] .peers .pin,
+      .app[data-drag="folder"] .device-row {
+        opacity: 0.45;
+      }
+      .drop-hint {
+        position: absolute;
+        top: 10px;
+        left: 50%;
+        z-index: 3;
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        padding: 5px 12px;
+        border: 1px solid var(--selected-line);
+        border-radius: 999px;
+        background: var(--surface);
+        color: var(--accent-ink);
+        font-size: 12px;
+        font-weight: 600;
+        white-space: nowrap;
+        box-shadow: var(--pin-shadow);
+        transform: translateX(-50%);
+      }
+      .drop-hint[data-tone="danger"] {
+        border-color: var(--danger);
+        color: var(--danger);
+      }
+      .drop-tip {
+        position: absolute;
+        bottom: calc(100% + 14px);
+        left: 50%;
+        z-index: 4;
+        padding: 3px 9px;
+        border-radius: 6px;
+        background: var(--ink);
+        color: var(--window);
+        font-size: 12px;
+        font-weight: 600;
+        white-space: nowrap;
+        transform: translateX(-50%);
+      }
+      .drop-tip::after {
+        position: absolute;
+        top: 100%;
+        left: 50%;
+        border: 5px solid transparent;
+        border-top-color: var(--ink);
+        content: "";
+        transform: translateX(-50%);
+      }
+      .drag-ghost {
+        position: absolute;
+        top: 10px;
+        left: calc(50% + 30px);
+        z-index: 4;
+        display: grid;
+        width: 30px;
+        height: 36px;
+        place-items: center;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: var(--surface);
+        color: var(--accent-ink);
+        box-shadow: 0 6px 16px #0003;
+        transform: rotate(-8deg);
+        pointer-events: none;
+      }
+      .drag-ghost b {
+        position: absolute;
+        top: -8px;
+        right: -9px;
+        min-width: 18px;
+        height: 18px;
+        padding: 0 5px;
+        border-radius: 9px;
+        background: var(--accent);
+        color: var(--on-accent);
+        font-size: 11px;
+        line-height: 18px;
+        text-align: center;
+      }
+
+      /* 右键菜单 */
+      .menu {
+        position: absolute;
+        z-index: 5;
+        min-width: 176px;
+        padding: 4px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--surface);
+        box-shadow: 0 8px 24px #0002;
+        font-size: 13px;
+      }
+      .menu-title {
+        padding: 4px 10px 6px;
+        border-bottom: 1px solid var(--line);
+        margin-bottom: 4px;
+        color: var(--muted);
+        font-size: 11px;
+      }
+      .menu button {
+        display: flex;
+        width: 100%;
+        align-items: center;
+        gap: 9px;
+        padding: 6px 10px;
+        border: 0;
+        border-radius: 5px;
+        background: transparent;
+        text-align: left;
+      }
+      .menu button:enabled:hover {
+        background: var(--hover);
+      }
+      .menu button:disabled {
+        cursor: default;
+        opacity: 0.4;
+      }
+
+      /* 传输面板 */
+      .panel {
+        position: absolute;
+        top: 38px;
+        z-index: 6;
+        width: 340px;
+        overflow: hidden;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        background: var(--surface);
+        box-shadow: 0 12px 32px #0003;
+      }
+      .panel > header {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        padding: 10px 14px;
+        border-bottom: 1px solid var(--line);
+        font-size: 13px;
+        font-weight: 650;
+      }
+      .panel .muted {
+        color: var(--muted);
+        font-size: 11px;
+        font-weight: 400;
+      }
+      .panel h3 {
+        padding: 8px 14px 0;
+        color: var(--muted);
+        font-size: 11px;
+        font-weight: 600;
+      }
+      .panel .empty {
+        padding: 18px 14px;
+        color: var(--muted);
+        font-size: 12px;
+        text-align: center;
+      }
+      .transfer {
+        display: grid;
+        grid-template-columns: 24px minmax(0, 1fr) 24px;
+        column-gap: 10px;
+        row-gap: 3px;
+        align-items: center;
+        padding: 8px 10px 8px 14px;
+      }
+      .transfer .dir {
+        display: grid;
+        grid-row: 1 / span 3;
+        align-self: start;
+        width: 24px;
+        height: 24px;
+        place-items: center;
+        border-radius: 7px;
+        background: var(--selected);
+        color: var(--accent-ink);
+      }
+      .transfer[data-tone="danger"] .dir {
+        background: color-mix(in srgb, var(--danger) 14%, transparent);
+        color: var(--danger);
+      }
+      .transfer[data-tone="muted"] .dir {
+        background: var(--hover);
+        color: var(--muted);
+      }
+      .t-title {
+        grid-row: 1;
+        grid-column: 2;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        font-size: 13px;
+        font-weight: 600;
+      }
+      .t-action {
+        grid-row: 1 / span 3;
+        grid-column: 3;
+        align-self: start;
+      }
+      .t-meta {
+        grid-row: 2;
+        grid-column: 2;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: var(--muted);
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+      }
+      .transfer[data-tone="danger"] .t-meta {
+        color: var(--danger);
+      }
+      .t-bar {
+        grid-row: 3;
+        grid-column: 2;
+        height: 4px;
+        overflow: hidden;
+        border-radius: 2px;
+        background: var(--ring);
+      }
+      .panel > footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 7px 10px 7px 14px;
+        border-top: 1px solid var(--line);
+        color: var(--muted);
+        font-size: 11px;
+      }
+      .panel > footer button {
+        padding: 3px 8px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: var(--surface);
+        font-size: 11px;
+      }
+
+      /* 接收确认 */
+      .scrim {
+        position: absolute;
+        inset: 40px 0 0;
+        z-index: 7;
+        display: grid;
+        place-items: center;
+        background: #0000002e;
+      }
+      [data-theme="dark"] .scrim {
+        background: #00000070;
+      }
+      .dialog {
+        width: 380px;
+        overflow: hidden;
+        border: 1px solid var(--line);
+        border-radius: 12px;
+        background: var(--surface);
+        box-shadow: 0 16px 40px #0004;
+      }
+      .dialog-head {
+        display: grid;
+        grid-template-columns: 40px minmax(0, 1fr);
+        column-gap: 12px;
+        align-items: center;
+        padding: 16px 18px 12px;
+      }
+      .dialog-head .pin-marker {
+        grid-row: span 2;
+        width: 40px;
+        height: 40px;
+        border-radius: 12px;
+      }
+      .dialog-head strong {
+        font-size: 15px;
+      }
+      .dialog-head span {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .file-list {
+        max-height: 168px;
+        overflow: auto;
+        margin: 0 14px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+      }
+      .file-item {
+        display: grid;
+        grid-template-columns: 16px minmax(0, 1fr) auto;
+        gap: 10px;
+        align-items: center;
+        padding: 7px 10px;
+        font-size: 13px;
+        cursor: default;
+      }
+      .file-item + .file-item {
+        border-top: 1px solid var(--line);
+      }
+      .file-item.all {
+        background: var(--sidebar);
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .file-item input {
+        width: 15px;
+        height: 15px;
+        accent-color: var(--accent);
+      }
+      .file-item .name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .file-item .size {
+        color: var(--muted);
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+      }
+      .dialog-foot {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 12px 18px 16px;
+      }
+      .dialog-foot .info {
+        color: var(--muted);
+        font-size: 11px;
+        line-height: 1.5;
+      }
+      .dialog-foot .buttons {
+        display: flex;
+        gap: 8px;
+      }
+      .ghost-button {
+        height: 30px;
+        padding: 0 14px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--surface);
+        font-size: 13px;
+      }
+      .ghost-button:hover {
+        background: var(--hover);
+      }
+
+      .toast {
+        position: absolute;
+        bottom: 14px;
+        left: 50%;
+        z-index: 4;
+        padding: 6px 12px;
+        border-radius: 8px;
+        background: var(--ink);
+        color: var(--window);
+        font-size: 12px;
+        white-space: nowrap;
+        box-shadow: 0 6px 18px #0003;
+        transform: translateX(-50%);
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .pulse,
+        .pin-ring .waiting,
+        [data-indeterminate] > span {
+          animation: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="page">
+      <div class="stage">
+        <div>
+          <h1>文件发送 · 交互原型</h1>
+          <p class="sub">
+            按 800 × 540 默认窗口绘制，配色取自 apps/desktop/src/index.css。只用于确认交互，不是实现代码。
+          </p>
+        </div>
+        <div class="scenarios" id="scenarios"></div>
+        <div class="app" id="app" data-theme="light"></div>
+      </div>
+      <aside class="notes" id="notes"></aside>
+    </div>
+
+    <script>
+      const LOGO = `<svg width="24" height="24" viewBox="0 0 64 64" aria-hidden="true"><defs><clipPath id="tile"><rect width="64" height="64" rx="15"/></clipPath></defs><rect width="64" height="64" rx="15" fill="#ffc35c"/><g clip-path="url(#tile)"><path d="M11 46.5c.5-7 5-11.5 12-12.5h20c7 1 11.5 5.5 12 12.5z" fill="#566c8e"/><rect x="-1" y="46" width="66" height="4.6" fill="#fff0ce"/><g fill="#566c8e"><rect x="17.5" y="40" width="8.6" height="18" rx="4.3"/><rect x="36.5" y="40" width="8.6" height="13.5" rx="4.3"/></g><g transform="rotate(-6 32 25)"><path d="M18.5 20 19 9.5l7.5 5zM45.5 20 45 9.5l-7.5 5z" fill="#566c8e" stroke="#566c8e" stroke-linejoin="round" stroke-width="4"/><path d="M16 26.5c0-8.5 7-13.5 16-13.5s16 5 16 13.5c0 6.5-7 11-16 11s-16-4.5-16-11z" fill="#566c8e"/><circle cx="25.5" cy="25.5" r="3.3" fill="#ffc35c"/><circle cx="38.5" cy="25.5" r="3.3" fill="#ffc35c"/><circle cx="25.6" cy="25.7" r="2.2" fill="#2a1a08"/><circle cx="38.6" cy="25.7" r="2.2" fill="#2a1a08"/></g></g></svg>`;
+
+      const PLATFORMS = {
+        windows: "M2 5 22 2v20L2 19ZM2 12h20M10.5 4v16",
+        macos:
+          "M6 2h12q4 0 4 4v12q0 4-4 4H6q-4 0-4-4V6q0-4 4-4ZM14 2c-2 3-3 6-3 10h3c-1 4-1 7 0 10M7 8v2M18 8v2M7 15q5 4 10 0",
+        linux:
+          "M6 18c-4 0-3-4 0-8 1-1 0-8 6-8s5 7 6 8c3 4 4 8 0 8M6 18q0-5 3-7m6 0q3 2 3 7M10 7h.1M14 7h.1M10 10l2 1 2-1M3 21l3-3 3 3h6l3-3 3 3",
+      };
+
+      const ICON = {
+        send: "M12 15V3m0 0L7.5 7.5M12 3l4.5 4.5M4 14v4a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-4",
+        arrows: "M7 20V4m0 0L3 8m4-4 4 4M17 4v16m0 0-4-4m4 4 4-4",
+        x: "M6 6l12 12M18 6 6 18",
+        retry: "M20 12a8 8 0 1 1-2.34-5.66L20 8.5M20 3.5v5h-5",
+        check: "M5 12.5 10 17.5 19 7",
+        file: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5",
+        folder: "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
+        up: "M12 19V5m0 0-6 6m6-6 6 6",
+        down: "M12 5v14m0 0-6-6m6 6 6-6",
+      };
+
+      // 圆角方形进度路径，从正上方中点顺时针绕一圈，与 48px 图标的 15px 圆角同心。
+      const RING =
+        "M32,3 H41 A20,20 0 0 1 61,23 V41 A20,20 0 0 1 41,61 H23 A20,20 0 0 1 3,41 V23 A20,20 0 0 1 23,3 Z";
+
+      const devices = [
+        { id: "K7QD", name: "Windows · K7QD", platform: "windows" },
+        { id: "3FQA", name: "macOS · 3FQA", platform: "macos" },
+        { id: "B2MX", name: "Linux · B2MX", platform: "linux" },
+        { id: "Q9TC", name: "Windows · Q9TC", platform: "windows" },
+      ];
+
+      const basePayloads = {
+        K7QD: { title: "设计稿.fig 等 3 个文件", count: 3, total: 30 },
+        "3FQA": {
+          title: "会议纪要.docx 等 3 个文件",
+          count: 3,
+          total: 12.4,
+          files: [
+            ["会议纪要.docx", 1.2],
+            ["现场照片.jpg", 8.9],
+            ["录音.m4a", 2.3],
+          ],
+        },
+        B2MX: { title: "照片等 12 个文件", count: 12, total: 48.2 },
+        Q9TC: { title: "安装包.zip", count: 1, total: 210 },
+      };
+
+      const mixed = { K7QD: "sending", "3FQA": "waiting", B2MX: "done", Q9TC: "rejected" };
+      const FLOWING = ["sending", "receiving"];
+      const ACTIVE = ["sending", "waiting", "receiving", "incoming"];
+
+      const scenarios = {
+        overview: { label: "进度总览", states: mixed, selected: "K7QD" },
+        idle: { label: "未选设备", states: {}, selected: null },
+        drag: { label: "拖放文件", states: { K7QD: "sending" }, drag: "files", target: "B2MX", ghost: true },
+        folder: { label: "拖入文件夹", states: { K7QD: "sending" }, drag: "folder" },
+        menu: { label: "右键菜单", states: mixed, selected: "K7QD", menu: "K7QD" },
+        receive: {
+          label: "收到请求",
+          states: { K7QD: "sending", "3FQA": "incoming", B2MX: "receiving", Q9TC: "received" },
+          dialog: "3FQA",
+        },
+        panel: {
+          label: "传输面板",
+          states: { K7QD: "sending", "3FQA": "receiving", B2MX: "received", Q9TC: "rejected" },
+          selected: "K7QD",
+          panel: true,
+        },
+      };
+
+      const notes = {
+        overview: `<h2>进度总览</h2>
+          <p><b>雷达图</b>　设备图标外圈就是进度环，从正上方顺时针填满，名称下方显示方向和百分比（↑ 发送，↓ 接收）。连接和等待对方确认时，外圈是流动的虚线。</p>
+          <p><b>侧栏</b>　名称下方加一行状态，行底是一条细进度条。进行中的发送可以直接点 × 取消，被拒或失败的可以点 ↻ 重新发送。</p>
+          <p><b>结束后</b>　送达时图标右上角显示对勾，5 秒后设备恢复常态，记录留在传输面板里。自己取消的 3 秒后恢复。被拒或失败的标记一直保留，直到重新发送、再次发送或在面板中清除。</p>
+          <p><b>同一设备多笔</b>　环和百分比按字节合并显示，逐笔明细在传输面板里看。</p>`,
+        idle: `<h2>未选设备</h2>
+          <p>标题行右侧的「发送文件」按钮常驻，第一次使用的人也能找到入口。没有选中设备时按钮置灰，悬停提示「先在扫描图或列表中选择设备，也可以把文件直接拖到设备上」。</p>
+          <p>选中设备后按钮可用，点击打开系统文件选择框，选好文件即发送，不再弹二次确认。对方仍要逐笔确认，发送方在等待阶段可以随时取消。</p>
+          <p>这条路径只用键盘也能走完：Tab 到设备，回车选中，再 Tab 到按钮。</p>`,
+        drag: `<h2>拖放文件</h2>
+          <p>文件拖进窗口后，扫描图底色变浅，所有在线设备都显示虚线描边，顶部提示「拖到设备上发送 3 个文件」。</p>
+          <p>悬停的设备放大高亮，上方提示「松开发送给 Linux · B2MX」。侧栏的设备行同样可以放置，悬停时扫描图上的同一台设备也会高亮。</p>
+          <p>松开即发送。落在设备以外的区域不发送，只提示「请把文件拖到设备上」。正在发送的设备也可以继续接收新的拖放，会作为新的一笔。</p>
+          <p>实现上用 Tauri 的原生拖放事件取得文件路径和坐标，页面按坐标找到设备。文件内容不经过页面，由 Rust 直接按块读取。</p>`,
+        folder: `<h2>拖入文件夹</h2>
+          <p>当前协议只接受单层文件名，不能表达目录结构。v0.4 只支持文件。拖入内容只要含文件夹，整个拖放都不发送，设备变暗不响应，顶部提示不支持。</p>
+          <p>Tauri 在拖入窗口时就给出全部路径，所以悬停阶段即可提示，不必等到松开。</p>`,
+        menu: `<h2>右键菜单</h2>
+          <p>在扫描图或侧栏的设备上右键弹出，键盘上按 Shift+F10 或菜单键也能打开。右键同时选中这台设备，和标题行按钮的目标保持一致。</p>
+          <p>菜单项随状态变化：「发送文件…」始终可用，进行中可以「取消发送」，被拒、失败或取消后可以「重新发送」。</p>
+          <p>右键是熟练用户的快捷方式，和按钮、拖放共用同一套发送流程。</p>`,
+        receive: `<h2>收到请求</h2>
+          <p>收到请求时，窗口中央弹出确认框，背景变暗。窗口不在前台时，任务栏图标闪烁提醒。发送方的设备显示「请求发送」和流动虚线。</p>
+          <p>名称里的 4 位代码取自连接握手验证过的设备 ID，不使用对方在请求里自报的名称。</p>
+          <p>可以逐个勾选文件，只接收其中一部分。全部取消勾选时「接收」不可用。底部显示保存位置和倒计时，60 秒内不处理就按超时拒绝。同时有多个请求时排队，一次处理一个。</p>
+          <p>接收中的设备显示 ↓ 和进度，与发送共用同一套进度环和状态行。文件先以临时名写入「下载」，写完再改成正式名，重名时追加「 (1)」。取消或失败时删除临时文件。</p>`,
+        panel: `<h2>传输面板</h2>
+          <p>标题栏的「传输」按钮显示进行中的笔数，有数据在传时图标换成总进度环。点击展开面板，按笔列出本次运行内的全部收发，可以查看文件、对方设备、字节数和速度，也可以取消、重发、在文件夹中显示或清除。</p>
+          <p>设备在传输途中下线时，扫描图和侧栏不再显示它，但 TCP 连接不受影响，传输会继续。这时面板是唯一能看到进度和取消的地方。</p>
+          <p>记录只保存在内存里，关闭应用后清空。持久化的传输历史属于 v0.6。</p>`,
+      };
+
+      const app = document.getElementById("app");
+      const scenariosEl = document.getElementById("scenarios");
+      const notesEl = document.getElementById("notes");
+      const q = (sel) => app.querySelector(sel);
+      let dark = false;
+      let current = "overview";
+      let lastDragOver = 0;
+      let view;
+
+      const svg = (d, size = 16, extra = "") =>
+        `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ${extra}><path d="${d}"/></svg>`;
+      const platformIcon = (p) =>
+        `<svg class="device-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${PLATFORMS[p]}"/></svg>`;
+      const actButton = (act, id, icon, label) =>
+        `<button class="row-action" data-act="${act}" data-id="${id}" title="${label}" aria-label="${label}">${svg(icon, 14)}</button>`;
+
+      function load(name) {
+        current = name;
+        const sc = scenarios[name];
+        view = {
+          states: { ...sc.states },
+          progress: { K7QD: 42, "3FQA": 23, B2MX: 67 },
+          payloads: structuredClone(basePayloads),
+          selected: sc.selected ?? null,
+          drag: sc.drag ?? null,
+          target: sc.target ?? null,
+          ghost: !!sc.ghost,
+          menu: sc.menu ?? null,
+          menuAt: null,
+          panel: !!sc.panel,
+          loop: new Set(Object.keys(sc.states).filter((id) => FLOWING.includes(sc.states[id]))),
+          hidden: new Set(),
+          startAt: {},
+          clearAt: {},
+          dirOf: {},
+          toast: null,
+          realDrag: false,
+          dragCount: 3,
+          dialog: sc.dialog
+            ? {
+                id: sc.dialog,
+                deadline: Date.now() + 54_000,
+                files: basePayloads[sc.dialog].files.map(([name, size]) => ({ name, size, checked: true })),
+              }
+            : null,
+        };
+        renderScenarioButtons();
+        notesEl.innerHTML =
+          notes[name] +
+          `<p class="try">原型可以直接操作：点选设备后点「发送文件」模拟一次发送；在设备上右键；从资源管理器把文件拖到窗口里的设备上（拖入文件夹会提示不支持）。</p>`;
+        render();
+      }
+
+      function describe(id) {
+        const s = view.states[id];
+        if (!s) return null;
+        const p = Math.floor(view.progress[id] ?? 0);
+        const pay = view.payloads[id];
+        const amount = `${((pay.total * p) / 100).toFixed(1)} / ${pay.total.toFixed(1)} MB · 8.4 MB/s`;
+        switch (s) {
+          case "sending":
+            return {
+              s, p, dir: "up", pin: `↑ ${p}%`, row: `发送中 · ${p}%`, tone: "accent", ring: "value", action: "cancel",
+              active: true, meta: amount,
+            };
+          case "waiting":
+            return {
+              s, p: 0, dir: "up", pin: "等待确认", row: "等待对方确认", tone: "muted", ring: "waiting", action: "cancel",
+              active: true, indeterminate: true, meta: "等待对方确认",
+            };
+          case "done":
+            return {
+              s, p: 100, dir: "up", pin: "已送达", row: `已送达 ${pay.count} 个文件`, tone: "accent", ring: "full",
+              badge: "done", meta: `已送达 · ${pay.total.toFixed(1)} MB`,
+            };
+          case "rejected":
+            return {
+              s, dir: "up", pin: "已拒绝", row: "对方已拒绝", tone: "danger", badge: "failed", action: "retry",
+              meta: "对方已拒绝",
+            };
+          case "incoming":
+            return {
+              s, p: 0, dir: "down", pin: "请求发送", row: `请求发送 ${pay.count} 个文件`, tone: "accent", ring: "waiting",
+              active: true, indeterminate: true, meta: "等待你确认",
+            };
+          case "receiving":
+            return {
+              s, p, dir: "down", pin: `↓ ${p}%`, row: `接收中 · ${p}%`, tone: "accent", ring: "value", action: "cancel",
+              active: true, meta: amount,
+            };
+          case "received":
+            return {
+              s, p: 100, dir: "down", pin: "已接收", row: `已接收 ${pay.count} 个文件`, tone: "accent", ring: "full",
+              badge: "done", action: "reveal", meta: `已保存到「下载」 · ${pay.total.toFixed(1)} MB`,
+            };
+          case "cancelled": {
+            const dir = view.dirOf[id] ?? "up";
+            return {
+              s, dir, pin: "已取消", row: "已取消", tone: "muted", action: dir === "up" ? "retry" : null, meta: "你已取消",
+            };
+          }
+        }
+      }
+
+      function actionButton(i, id, fallback = "") {
+        switch (i?.action) {
+          case "cancel":
+            return actButton("cancel", id, ICON.x, i.dir === "down" ? "取消接收" : "取消发送");
+          case "retry":
+            return actButton("retry", id, ICON.retry, "重新发送");
+          case "reveal":
+            return actButton("reveal", id, ICON.folder, "在文件夹中显示");
+          default:
+            return fallback;
+        }
+      }
+
+      const indicator = (id) => (view.hidden.has(id) ? null : describe(id));
+
+      function overall() {
+        let done = 0;
+        let total = 0;
+        for (const d of devices) {
+          if (!FLOWING.includes(view.states[d.id])) continue;
+          const t = view.payloads[d.id].total;
+          done += (t * view.progress[d.id]) / 100;
+          total += t;
+        }
+        return total ? Math.floor((done / total) * 100) : 0;
+      }
+
+      function pinHTML(d) {
+        const i = indicator(d.id);
+        const target = view.target === d.id;
+        let ring = "";
+        if (i?.ring === "value")
+          ring = `<path class="track" d="${RING}"/><path class="value" data-ring-for="${d.id}" pathLength="100" stroke-dasharray="${i.p} 100" d="${RING}"/>`;
+        else if (i?.ring === "waiting") ring = `<path class="waiting" d="${RING}"/>`;
+        else if (i?.ring === "full") ring = `<path class="value" d="${RING}"/>`;
+        const badge =
+          i?.badge === "done"
+            ? `<span class="pin-badge done">${svg(ICON.check, 11, 'stroke-width="3.4"')}</span>`
+            : i?.badge === "failed"
+              ? `<span class="pin-badge failed">!</span>`
+              : "";
+        return `<div class="pin" role="button" data-device="${d.id}" aria-pressed="${view.selected === d.id}" ${target ? "data-drop-target" : ""}>
+          ${target && view.drag === "files" ? `<span class="drop-tip">松开发送给 ${d.name}</span>` : ""}
+          <span class="pin-marker">${ring ? `<svg class="pin-ring" viewBox="0 0 64 64">${ring}</svg>` : ""}${platformIcon(d.platform)}${badge}</span>
+          ${target && view.ghost ? `<span class="drag-ghost">${svg(ICON.file, 16)}<b>${view.dragCount}</b></span>` : ""}
+          <span class="device-name">${d.name}</span>
+          ${i ? `<span class="pin-status" data-tone="${i.tone}" data-pin-text-for="${d.id}">${i.pin}</span>` : ""}
+        </div>`;
+      }
+
+      function rowHTML(d) {
+        const i = indicator(d.id);
+        const target = view.target === d.id && view.drag === "files";
+        const statusText = target ? `松开发送 ${view.dragCount} 个文件` : i?.row;
+        const tone = target ? "accent" : i?.tone;
+        let bar = "";
+        if (i?.ring === "value")
+          bar = `<span class="row-bar"><span data-bar-for="${d.id}" style="width:${i.p}%"></span></span>`;
+        else if (i?.indeterminate) bar = `<span class="row-bar" data-indeterminate><span></span></span>`;
+        const action = actionButton(i, d.id);
+        return `<li><div class="device-row ${statusText ? "has-status" : ""}" role="button" data-device="${d.id}" aria-pressed="${view.selected === d.id}" ${target ? "data-drop-target" : ""}>
+          ${platformIcon(d.platform)}
+          <span class="row-text"><span class="device-name">${d.name}</span>${statusText ? `<span class="row-status" data-tone="${tone}" data-row-text-for="${d.id}">${i?.badge === "done" && !target ? "✓ " : ""}${statusText}</span>` : ""}</span>
+          ${target ? "" : action}${target ? "" : bar}
+        </div></li>`;
+      }
+
+      function transfersButton() {
+        const flowing = devices.some((d) => FLOWING.includes(view.states[d.id]));
+        const active = devices.filter((d) => ACTIVE.includes(view.states[d.id])).length;
+        const icon = flowing
+          ? `<svg class="mini-ring" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><circle class="track" cx="8" cy="8" r="6"/><circle id="mini-value" class="value" cx="8" cy="8" r="6" pathLength="100" stroke-dasharray="${overall()} 100" transform="rotate(-90 8 8)"/></svg>`
+          : svg(ICON.arrows, 14);
+        return `<button class="tb-button transfers-button" data-act="panel" aria-expanded="${view.panel}">${icon}传输${active ? `<span class="badge-count">${active}</span>` : ""}</button>`;
+      }
+
+      function dropHint() {
+        if (view.drag === "files")
+          return `<div class="drop-hint">${svg(ICON.file, 15)}拖到设备上发送 ${view.dragCount} 个文件</div>`;
+        if (view.drag === "folder")
+          return `<div class="drop-hint" data-tone="danger">${svg(ICON.folder, 15)}暂不支持发送文件夹，请只拖入文件</div>`;
+        return "";
+      }
+
+      function menuHTML() {
+        if (!view.menu) return "";
+        const d = devices.find((x) => x.id === view.menu);
+        const i = describe(d.id);
+        const cancellable = i?.action === "cancel";
+        return `<div class="menu" id="menu" role="menu">
+          <div class="menu-title">${d.name}</div>
+          <button role="menuitem" data-act="menu-send" data-id="${d.id}">${svg(ICON.send, 14)}发送文件…</button>
+          <button role="menuitem" data-act="cancel" data-id="${d.id}" ${cancellable ? "" : "disabled"}>${svg(ICON.x, 14)}${i?.dir === "down" ? "取消接收" : "取消发送"}</button>
+          <button role="menuitem" data-act="retry" data-id="${d.id}" ${i?.action === "retry" ? "" : "disabled"}>${svg(ICON.retry, 14)}重新发送</button>
+        </div>`;
+      }
+
+      function panelHTML() {
+        if (!view.panel) return "";
+        const entries = devices.map((d) => ({ d, i: describe(d.id) })).filter((e) => e.i);
+        const active = entries.filter((e) => e.i.active);
+        const ended = entries.filter((e) => !e.i.active);
+        const item = ({ d, i }) => {
+          const action = actionButton(i, d.id, i.active ? "" : actButton("dismiss", d.id, ICON.x, "移除记录"));
+          const bar =
+            i.ring === "value"
+              ? `<span class="t-bar"><span data-pbar-for="${d.id}" style="width:${i.p}%"></span></span>`
+              : i.indeterminate
+                ? `<span class="t-bar" data-indeterminate><span></span></span>`
+                : "";
+          return `<div class="transfer" data-tone="${i.tone}">
+            <span class="dir">${svg(i.dir === "down" ? ICON.down : ICON.up, 14)}</span>
+            <span class="t-title">${view.payloads[d.id].title}</span>
+            <span class="t-action">${action}</span>
+            <span class="t-meta">${i.dir === "down" ? "来自" : "发送给"} ${d.name} · <span data-pmeta-for="${d.id}">${i.meta}</span></span>
+            ${bar}
+          </div>`;
+        };
+        return `<div class="panel" id="panel">
+          <header>传输<span class="muted">本次运行</span></header>
+          ${active.length ? `<h3>进行中</h3>${active.map(item).join("")}` : ""}
+          ${ended.length ? `<h3>已结束</h3>${ended.map(item).join("")}` : ""}
+          ${entries.length ? "" : `<p class="empty">暂无传输</p>`}
+          <footer><span>关闭应用后清空</span><button data-act="clear-ended" ${ended.length ? "" : "disabled"}>清除已结束</button></footer>
+        </div>`;
+      }
+
+      function dialogHTML() {
+        const dl = view.dialog;
+        if (!dl) return "";
+        const d = devices.find((x) => x.id === dl.id);
+        const chosen = dl.files.filter((f) => f.checked);
+        const all = chosen.length === dl.files.length;
+        const total = dl.files.reduce((sum, f) => sum + f.size, 0);
+        const left = Math.max(0, Math.ceil((dl.deadline - Date.now()) / 1000));
+        return `<div class="scrim"><div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+          <div class="dialog-head">
+            <span class="pin-marker">${platformIcon(d.platform)}</span>
+            <strong id="dialog-title">${d.name} 想发送 ${dl.files.length} 个文件</strong>
+            <span>共 ${total.toFixed(1)} MB</span>
+          </div>
+          <div class="file-list">
+            <label class="file-item all" data-act="toggle-all"><input type="checkbox" ${all ? "checked" : ""} /><span class="name">全选</span><span class="size">已选 ${chosen.length} / ${dl.files.length}</span></label>
+            ${dl.files
+              .map(
+                (f, i) =>
+                  `<label class="file-item" data-act="toggle-item" data-index="${i}"><input type="checkbox" ${f.checked ? "checked" : ""} /><span class="name">${f.name}</span><span class="size">${f.size.toFixed(1)} MB</span></label>`,
+              )
+              .join("")}
+          </div>
+          <div class="dialog-foot">
+            <span class="info">保存到「下载」<br /><span id="countdown">${left} 秒后自动拒绝</span></span>
+            <span class="buttons">
+              <button class="ghost-button" data-act="reject">拒绝</button>
+              <button class="send-button" data-act="accept" ${chosen.length ? "" : "disabled"}>接收${chosen.length && !all ? ` ${chosen.length} 个` : ""}</button>
+            </span>
+          </div>
+        </div></div>`;
+      }
+
+      function render() {
+        app.dataset.theme = dark ? "dark" : "light";
+        if (view.drag) app.dataset.drag = view.drag;
+        else delete app.dataset.drag;
+        const sendTitle = view.selected
+          ? `发送给 ${devices.find((d) => d.id === view.selected).name}`
+          : "先在扫描图或列表中选择设备，也可以把文件直接拖到设备上";
+        app.innerHTML = `
+          <header class="titlebar">
+            <div class="brand">${LOGO}Local First</div>
+            ${transfersButton()}
+            <button class="tb-button theme-button" data-act="theme"><span class="theme-icon" aria-hidden="true"></span>${dark ? "浅色" : "深色"}</button>
+            <div class="window-controls">
+              <button class="window-button" aria-label="最小化"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor"><path d="M2 7.5h10"/></svg></button>
+              <button class="window-button" aria-label="最大化"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor"><path d="M2.5 2.5h9v9h-9z"/></svg></button>
+              <button class="window-button" aria-label="关闭"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor"><path d="M2 2l10 10M12 2 2 12"/></svg></button>
+            </div>
+          </header>
+          <div class="workbench">
+            <aside class="sidebar">
+              <div class="sidebar-header">
+                <button class="sidebar-toggle" aria-label="收起设备列表"><span class="panel-icon" aria-hidden="true"></span></button>
+                <h2>在线设备 <span class="count">${devices.length}</span></h2>
+              </div>
+              <ul class="device-list">${devices.map(rowHTML).join("")}</ul>
+            </aside>
+            <section class="radar">
+              <header class="radar-header">
+                <h1>局域网设备</h1>
+                <div class="header-tools">
+                  <p class="status">发现中</p>
+                  <button class="send-button" data-act="send" title="${sendTitle}" ${view.selected ? "" : "disabled"}>${svg(ICON.send, 15)}发送文件</button>
+                </div>
+              </header>
+              <section class="radar-plot">
+                ${dropHint()}
+                <div class="radar-field">
+                  <div class="rings" aria-hidden="true"><span class="radar-ring"></span><span class="radar-ring"></span><span class="radar-ring"></span><span class="radar-ring"></span><span class="pulse"></span></div>
+                  <div class="local pin"><span class="pin-marker">${platformIcon("windows")}</span><strong class="device-name">Windows · M3RA</strong><span class="local-label">本机</span></div>
+                  <div class="peers">${devices.map(pinHTML).join("")}</div>
+                </div>
+                ${view.toast ? `<div class="toast">${view.toast.text}</div>` : ""}
+              </section>
+            </section>
+          </div>
+          ${menuHTML()}
+          ${panelHTML()}
+          ${dialogHTML()}`;
+        positionOverlays();
+        const allBox = q(".file-item.all input");
+        if (allBox) {
+          const n = view.dialog.files.filter((f) => f.checked).length;
+          allBox.indeterminate = n > 0 && n < view.dialog.files.length;
+        }
+      }
+
+      function positionOverlays() {
+        const ar = app.getBoundingClientRect();
+        const menu = q("#menu");
+        if (menu) {
+          let x;
+          let y;
+          if (view.menuAt) ({ x, y } = view.menuAt);
+          else {
+            const m = q(`.pin[data-device="${view.menu}"] .pin-marker`).getBoundingClientRect();
+            x = m.right - ar.left + 12;
+            y = m.top - ar.top;
+          }
+          menu.style.left = `${Math.min(x, ar.width - menu.offsetWidth - 8)}px`;
+          menu.style.top = `${Math.min(y, ar.height - menu.offsetHeight - 8)}px`;
+        }
+        const panel = q("#panel");
+        if (panel) {
+          const b = q(".transfers-button").getBoundingClientRect();
+          panel.style.right = `${ar.right - b.right}px`;
+        }
+      }
+
+      function updateProgress() {
+        const set = (sel, text) => {
+          const el = q(sel);
+          if (el) el.textContent = text;
+        };
+        for (const d of devices) {
+          const i = describe(d.id);
+          if (!FLOWING.includes(i?.s)) continue;
+          q(`[data-ring-for="${d.id}"]`)?.setAttribute("stroke-dasharray", `${i.p} 100`);
+          set(`[data-pin-text-for="${d.id}"]`, i.pin);
+          if (view.target !== d.id) set(`[data-row-text-for="${d.id}"]`, i.row);
+          set(`[data-pmeta-for="${d.id}"]`, i.meta);
+          for (const sel of [`[data-bar-for="${d.id}"]`, `[data-pbar-for="${d.id}"]`]) {
+            const el = q(sel);
+            if (el) el.style.width = `${i.p}%`;
+          }
+        }
+        q("#mini-value")?.setAttribute("stroke-dasharray", `${overall()} 100`);
+      }
+
+      function toast(text) {
+        view.toast = { text, until: Date.now() + 2600 };
+      }
+
+      function startSend(id, n, keep = false) {
+        if (!keep)
+          view.payloads[id] = {
+            title: n === 1 ? "新文件.pdf" : `新文件.pdf 等 ${n} 个文件`,
+            count: n,
+            total: 6.5 * n,
+          };
+        view.states[id] = "waiting";
+        view.progress[id] = 0;
+        view.loop.delete(id);
+        view.hidden.delete(id);
+        delete view.clearAt[id];
+        view.startAt[id] = Date.now() + 1800;
+        render();
+      }
+
+      function cancel(id) {
+        view.dirOf[id] = describe(id)?.dir ?? "up";
+        view.states[id] = "cancelled";
+        view.loop.delete(id);
+        delete view.startAt[id];
+        view.clearAt[id] = Date.now() + 3000;
+        render();
+      }
+
+      function handleAct(act, id, el) {
+        const dl = view.dialog;
+        switch (act) {
+          case "toggle-item": {
+            const f = dl.files[Number(el.dataset.index)];
+            f.checked = !f.checked;
+            break;
+          }
+          case "toggle-all": {
+            const all = dl.files.every((f) => f.checked);
+            for (const f of dl.files) f.checked = !all;
+            break;
+          }
+          case "accept": {
+            const chosen = dl.files.filter((f) => f.checked);
+            view.payloads[dl.id] = {
+              title: chosen.length === 1 ? chosen[0].name : `${chosen[0].name} 等 ${chosen.length} 个文件`,
+              count: chosen.length,
+              total: chosen.reduce((sum, f) => sum + f.size, 0),
+            };
+            view.states[dl.id] = "receiving";
+            view.progress[dl.id] = 0;
+            view.loop.delete(dl.id);
+            view.dialog = null;
+            break;
+          }
+          case "reject":
+            toast(`已拒绝 ${devices.find((d) => d.id === dl.id).name} 的请求`);
+            delete view.states[dl.id];
+            view.dialog = null;
+            break;
+          case "reveal":
+            toast("示意：在资源管理器中打开「下载」并选中收到的文件");
+            break;
+          case "send":
+            view.menu = null;
+            toast("示意：打开系统文件选择框，选好 2 个文件后立即发送");
+            startSend(view.selected, 2);
+            return;
+          case "menu-send":
+            view.menu = null;
+            view.selected = id;
+            toast("示意：打开系统文件选择框，选好 2 个文件后立即发送");
+            startSend(id, 2);
+            return;
+          case "cancel":
+            view.menu = null;
+            cancel(id);
+            return;
+          case "retry":
+            view.menu = null;
+            startSend(id, view.payloads[id].count, true);
+            return;
+          case "dismiss":
+            delete view.states[id];
+            view.hidden.delete(id);
+            break;
+          case "clear-ended":
+            for (const d of devices) {
+              const s = view.states[d.id];
+              if (s && s !== "sending" && s !== "waiting") {
+                delete view.states[d.id];
+                view.hidden.delete(d.id);
+              }
+            }
+            break;
+          case "panel":
+            view.panel = !view.panel;
+            view.menu = null;
+            break;
+          case "theme":
+            dark = !dark;
+            renderScenarioButtons();
+            break;
+          default:
+            return;
+        }
+        render();
+      }
+
+      app.addEventListener("click", (e) => {
+        const act = e.target.closest("[data-act]");
+        if (act) {
+          // 勾选状态由原型数据决定，阻止标签和复选框自行切换。
+          if (act.tagName === "LABEL") e.preventDefault();
+          handleAct(act.dataset.act, act.dataset.id, act);
+          return;
+        }
+        if (e.target.closest(".scrim")) return;
+        const dev = e.target.closest("[data-device]");
+        view.menu = null;
+        if (dev) view.selected = view.selected === dev.dataset.device ? null : dev.dataset.device;
+        else if (!e.target.closest(".panel")) view.panel = false;
+        render();
+      });
+
+      app.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        if (view.dialog) return;
+        const dev = e.target.closest("[data-device]");
+        if (!dev) {
+          view.menu = null;
+          render();
+          return;
+        }
+        const r = app.getBoundingClientRect();
+        view.menu = dev.dataset.device;
+        view.selected = dev.dataset.device;
+        view.panel = false;
+        view.menuAt = { x: e.clientX - r.left, y: e.clientY - r.top };
+        render();
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if (e.key !== "Escape" || view.dialog) return;
+        if (view.menu || view.panel) {
+          view.menu = null;
+          view.panel = false;
+        } else view.selected = null;
+        render();
+      });
+
+      const hasFiles = (e) => [...(e.dataTransfer?.types ?? [])].includes("Files");
+      app.addEventListener("dragenter", (e) => {
+        if (!hasFiles(e) || view.dialog) return;
+        e.preventDefault();
+        lastDragOver = Date.now();
+        if (view.realDrag) return;
+        Object.assign(view, {
+          realDrag: true,
+          drag: "files",
+          ghost: false,
+          dragCount: e.dataTransfer.items.length || 1,
+          target: null,
+          menu: null,
+          panel: false,
+        });
+        render();
+      });
+      app.addEventListener("dragover", (e) => {
+        if (!view.realDrag) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+        lastDragOver = Date.now();
+        const t = e.target.closest?.("[data-device]")?.dataset.device ?? null;
+        if (t !== view.target) {
+          view.target = t;
+          render();
+        }
+      });
+      app.addEventListener("drop", (e) => {
+        e.preventDefault();
+        const t = view.target;
+        const hasDir = [...e.dataTransfer.items].some((i) => i.webkitGetAsEntry?.()?.isDirectory);
+        const n = e.dataTransfer.files.length;
+        Object.assign(view, { realDrag: false, drag: null, target: null });
+        if (hasDir) toast("暂不支持发送文件夹，请只拖入文件");
+        else if (!t) toast("请把文件拖到设备上");
+        else {
+          view.selected = t;
+          startSend(t, n);
+          return;
+        }
+        render();
+      });
+      window.addEventListener("dragover", (e) => e.preventDefault());
+      window.addEventListener("drop", (e) => e.preventDefault());
+
+      setInterval(() => {
+        const now = Date.now();
+        let structural = false;
+        let progressed = false;
+        for (const { id } of devices) {
+          if (view.startAt[id] && now >= view.startAt[id]) {
+            view.states[id] = "sending";
+            view.progress[id] = 0;
+            delete view.startAt[id];
+            structural = true;
+          }
+          if (FLOWING.includes(view.states[id])) {
+            const loop = view.loop.has(id);
+            let p = view.progress[id] + (loop ? 0.6 : 2.2);
+            if (loop && p > 96) p = 14;
+            if (p >= 100) {
+              p = 100;
+              view.states[id] = view.states[id] === "sending" ? "done" : "received";
+              view.clearAt[id] = now + 5000;
+              structural = true;
+            }
+            view.progress[id] = p;
+            progressed = true;
+          }
+          if (view.clearAt[id] && now >= view.clearAt[id]) {
+            const s = view.states[id];
+            if (s === "cancelled") delete view.states[id];
+            else view.hidden.add(id);
+            delete view.clearAt[id];
+            structural = true;
+          }
+        }
+        if (view.dialog) {
+          const left = Math.ceil((view.dialog.deadline - now) / 1000);
+          if (left <= 0) {
+            toast("超过 60 秒未处理，已自动拒绝");
+            delete view.states[view.dialog.id];
+            view.dialog = null;
+            structural = true;
+          } else {
+            const el = q("#countdown");
+            if (el) el.textContent = `${left} 秒后自动拒绝`;
+          }
+        }
+        if (view.toast && now >= view.toast.until) {
+          view.toast = null;
+          structural = true;
+        }
+        if (view.realDrag && now - lastDragOver > 400) {
+          Object.assign(view, { realDrag: false, drag: null, target: null });
+          structural = true;
+        }
+        if (structural) render();
+        else if (progressed) updateProgress();
+      }, 250);
+
+      function renderScenarioButtons() {
+        scenariosEl.innerHTML =
+          Object.entries(scenarios)
+            .map(([k, s]) => `<button data-scenario="${k}" aria-pressed="${k === current}">${s.label}</button>`)
+            .join("") + `<button class="theme-toggle" data-theme-toggle aria-pressed="${dark}">深色主题</button>`;
+      }
+      scenariosEl.addEventListener("click", (e) => {
+        const b = e.target.closest("button");
+        if (!b) return;
+        if (b.dataset.scenario) load(b.dataset.scenario);
+        else {
+          dark = !dark;
+          renderScenarioButtons();
+          render();
+        }
+      });
+
+      const initial = location.hash.slice(1);
+      load(scenarios[initial] ? initial : "overview");
+    </script>
+  </body>
+</html>

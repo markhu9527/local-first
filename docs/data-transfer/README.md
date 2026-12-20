@@ -33,7 +33,7 @@ Core 分块读写，落地端写入受阻时最多前读一帧，以限制缓冲
 
 1. 用同一份 `DeviceIdentity` 启动传输和发现服务。`TransferService::start` 使用启用了网络和时间驱动的 Tokio 运行时。将 `Some(service.port())` 填入 `DiscoveryConfig.transfer_port`，使公告携带实际监听端口。[设备发现与候选地址](../device-discovery/README.md#发现与离线判定)
 2. 用目标设备的完整 ID 获取 `transfer_candidates`，将 ID、候选地址和 `OutgoingItem` 清单传给 `send_candidates`。每项提供条目类型、字节数和 `AsyncRead` 数据源。已知单个地址与端口时可用 `send`。入队成功后返回传输 ID。
-3. 接收方通过 `TransferEvent::Incoming` 取得清单和经握手认证的对端 ID。为每个选中条目构造含原序号和 `AsyncWrite` 落地端的 `IncomingItem`，交给 `Incoming::accept`。空选等同于 `reject`。答复句柄只用一次，返回值表示答复是否已递交。[服务接口](../../crates/core/src/transfer/service.rs)
+3. 接收方通过 `TransferEvent::Incoming` 取得清单和经握手认证的对端 ID。为每个选中条目构造含原序号和 `AsyncWrite` 落地端的 `IncomingItem`，交给 `Incoming::accept`。空选等同于 `reject`。答复句柄只用一次，返回值表示答复是否已递交。发送方在答复通过校验后进入 `Sending`，该状态携带已校验的升序原序号和获准条目的净字节总量；收到全部回执才算完成。[服务接口](../../crates/core/src/transfer/service.rs)
 
 `cancel(id)` 按传输 ID 取消。`shutdown()` 停止接入并等待监听与会话释放。取消或失败时，Core 释放未完成的落地端，保留已完成条目。
 
@@ -52,7 +52,7 @@ Core 分块读写，落地端写入受阻时最多前读一帧，以限制缓冲
 | 发送方 | `Connecting` → `Waiting` → `Sending` → `Completed` |
 | 接收方 | `Waiting` → `Receiving` → `Completed` |
 
-状态变化即时上报，其他终态为 `Rejected`、`Cancelled` 和 `Failed`。进度只计获准条目的净字节，发送方在数据帧刷出后累计，接收方在整块写入后累计。首块完成立即上报，之后同一笔传输的两次进度至少间隔 250 毫秒。传输结果以终态为准。
+状态变化即时上报，其他终态为 `Rejected`、`Cancelled` 和 `Failed`。发送方的 `Sending` 携带已校验的升序原序号和获准总字节，进度总量与该值相同。进度只计获准条目的净字节，发送方在数据帧刷出后累计，接收方在整块写入后累计。首块完成立即上报，之后同一笔传输的两次进度至少间隔 250 毫秒。发送方收到全部回执才进入 `Completed`，传输结果以终态为准。
 
 ## 验证范围
 

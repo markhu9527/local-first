@@ -265,14 +265,17 @@ fn discovered_roundtrip() {
                 }
                 TransferEvent::Progress { transfer_id, .. } => {
                     assert_eq!(transfer_id, id);
-                    assert!(matches!(states.as_slice(), [Connecting, Waiting, Sending]));
+                    assert!(matches!(
+                        states.as_slice(),
+                        [Connecting, Waiting, Sending { .. }]
+                    ));
                 }
                 TransferEvent::Incoming(_) => panic!("发送端不应收到入站请求"),
             }
         }
         assert!(matches!(
             states.as_slice(),
-            [Connecting, Waiting, Sending, Completed]
+            [Connecting, Waiting, Sending { .. }, Completed]
         ));
         assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
         id

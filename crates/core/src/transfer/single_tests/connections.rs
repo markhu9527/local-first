@@ -58,7 +58,10 @@ impl<'a> Traces<'a> {
                 total_bytes,
                 ..
             } => {
-                assert!(matches!(trace.states.last(), Some(Sending | Receiving)));
+                assert!(matches!(
+                    trace.states.last(),
+                    Some(Sending { .. } | Receiving)
+                ));
                 trace.progress.push((transferred_bytes, total_bytes));
             }
             TransferEvent::Incoming(req) => {
@@ -159,15 +162,21 @@ async fn three_way() {
         tokio::try_join!(two_reached, rev_reached).unwrap();
         at_a.drain();
         at_b.drain();
-        assert!(matches!(at_a.states(two), [Connecting, Waiting, Sending]));
-        assert!(matches!(at_b.states(rev), [Connecting, Waiting, Sending]));
+        assert!(matches!(
+            at_a.states(two),
+            [Connecting, Waiting, Sending { .. }]
+        ));
+        assert!(matches!(
+            at_b.states(rev),
+            [Connecting, Waiting, Sending { .. }]
+        ));
         assert!(two_writes.lock().unwrap().published.is_empty());
         assert!(rev_writes.lock().unwrap().published.is_empty());
 
         rev_release.send(()).unwrap();
         tokio::join!(at_b.terminal(rev), at_a.terminal(rev));
         at_a.drain();
-        assert!(matches!(at_a.states(two).last(), Some(Sending)));
+        assert!(matches!(at_a.states(two).last(), Some(Sending { .. })));
         two_release.send(()).unwrap();
         tokio::join!(at_a.terminal(two), at_b.terminal(two));
         at_b.drain();
@@ -179,7 +188,10 @@ async fn three_way() {
         assert!(req_one.accept(vec![one_sink]));
         one_reached.await.unwrap();
         at_a.drain();
-        assert!(matches!(at_a.states(one), [Connecting, Waiting, Sending]));
+        assert!(matches!(
+            at_a.states(one),
+            [Connecting, Waiting, Sending { .. }]
+        ));
         assert!(one_writes.lock().unwrap().published.is_empty());
         one_release.send(()).unwrap();
         tokio::join!(at_a.terminal(one), at_b.terminal(one));
@@ -202,7 +214,7 @@ async fn three_way() {
             assert_eq!(writes.lock().unwrap().published, input);
             assert!(matches!(
                 sender.states(id),
-                [Connecting, Waiting, Sending, Completed]
+                [Connecting, Waiting, Sending { .. }, Completed]
             ));
             assert!(matches!(
                 receiver.states(id),
@@ -279,7 +291,10 @@ async fn cancel_round(by: TransferSide) {
         (y, &at_a, &at_b, &y_writes),
         (z, &at_b, &at_a, &z_writes),
     ] {
-        assert!(matches!(sender.states(id), [Connecting, Waiting, Sending]));
+        assert!(matches!(
+            sender.states(id),
+            [Connecting, Waiting, Sending { .. }]
+        ));
         assert!(matches!(receiver.states(id), [Waiting, Receiving]));
         assert!(writes.lock().unwrap().published.is_empty());
     }
@@ -295,7 +310,7 @@ async fn cancel_round(by: TransferSide) {
     assert_eq!(first_b, x, "{by:?}: B 的首个终态不是 X");
     assert!(matches!(
         at_a.states(x),
-        [Connecting, Waiting, Sending, Cancelled { by: side, reason: CancelReason::User }]
+        [Connecting, Waiting, Sending { .. }, Cancelled { by: side, reason: CancelReason::User }]
             if *side == by
     ));
     assert!(matches!(
@@ -313,7 +328,10 @@ async fn cancel_round(by: TransferSide) {
     tokio::join!(at_b.terminal(z), at_a.terminal(z));
     at_a.drain();
     at_b.drain();
-    assert!(matches!(at_a.states(y), [Connecting, Waiting, Sending]));
+    assert!(matches!(
+        at_a.states(y),
+        [Connecting, Waiting, Sending { .. }]
+    ));
     assert!(matches!(at_b.states(y), [Waiting, Receiving]));
     assert!(y_writes.lock().unwrap().published.is_empty());
     y_release.send(()).unwrap();
@@ -346,7 +364,7 @@ async fn cancel_round(by: TransferSide) {
         assert_eq!(w.discarded, 0);
         assert!(matches!(
             sender.states(id),
-            [Connecting, Waiting, Sending, Completed]
+            [Connecting, Waiting, Sending { .. }, Completed]
         ));
         assert!(matches!(
             receiver.states(id),

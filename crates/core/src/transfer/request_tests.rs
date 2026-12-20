@@ -69,7 +69,7 @@ pub(super) fn state_notifier(
         match &event {
             TransferEvent::State {
                 transfer_id,
-                state: TransferState::Sending | TransferState::Receiving,
+                state: TransferState::Sending { .. } | TransferState::Receiving,
             } => {
                 active.insert(*transfer_id);
             }

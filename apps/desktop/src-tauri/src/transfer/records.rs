@@ -75,7 +75,7 @@ impl RecordState {
         match state {
             TransferState::Connecting => Self::Connecting,
             TransferState::Waiting => Self::Waiting,
-            TransferState::Sending => Self::Sending,
+            TransferState::Sending { .. } => Self::Sending,
             TransferState::Receiving => Self::Receiving,
             TransferState::Completed => Self::Completed,
             TransferState::Rejected(reason) => Self::Rejected { reason },
@@ -310,7 +310,13 @@ mod tests {
             json!({"kind":"waiting"})
         );
         assert_eq!(
-            mapped(Direction::Send, TransferState::Sending),
+            mapped(
+                Direction::Send,
+                TransferState::Sending {
+                    accepted_indices: vec![0],
+                    total_bytes: 100,
+                },
+            ),
             json!({"kind":"sending"})
         );
         assert_eq!(
@@ -438,7 +444,10 @@ mod tests {
             Some(Update::Changed(_))
         ));
         assert!(matches!(
-            s.apply(state(TransferState::Sending)),
+            s.apply(state(TransferState::Sending {
+                accepted_indices: vec![0],
+                total_bytes: 100,
+            })),
             Some(Update::Changed(_))
         ));
         let p = s.apply(progress(42)).unwrap();

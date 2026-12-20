@@ -211,7 +211,10 @@ mod tests {
                         for state in [
                             TransferState::Connecting,
                             TransferState::Waiting,
-                            TransferState::Sending,
+                            TransferState::Sending {
+                                accepted_indices: vec![0],
+                                total_bytes: 100,
+                            },
                         ] {
                             submit_tx
                                 .send(Job::Event(TransferEvent::State {

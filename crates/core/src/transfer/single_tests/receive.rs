@@ -105,7 +105,7 @@ async fn text_and_named_file() {
             assert_eq!(counts.lock().unwrap().published, input);
             assert!(matches!(
                 states(&mut sending, id, 4).await.as_slice(),
-                [Connecting, Waiting, Sending, Completed]
+                [Connecting, Waiting, Sending { .. }, Completed]
             ));
         }
     })
@@ -355,7 +355,12 @@ async fn storage_failure_discards_prefix() {
             assert!(
                 matches!(
                     sent.as_slice(),
-                    [Connecting, Waiting, Sending, Failed(Failure::PeerStorage)]
+                    [
+                        Connecting,
+                        Waiting,
+                        Sending { .. },
+                        Failed(Failure::PeerStorage)
+                    ]
                 ),
                 "{sent:?}"
             );

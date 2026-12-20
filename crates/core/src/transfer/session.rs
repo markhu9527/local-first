@@ -824,12 +824,16 @@ async fn send_after_offer(
         Ok(items) => items,
         Err(e) => return Err(session.fail(e).await),
     };
-    report(TransferState::Sending);
-    session.progress = Some(Progress::new(
+    let progress = Progress::new(
         transfer_id,
         selected.iter().map(|(_, item)| item.size),
         emit.clone(),
-    ));
+    );
+    report(TransferState::Sending {
+        accepted_indices: selected.iter().map(|(index, _)| *index).collect(),
+        total_bytes: progress.total_bytes(),
+    });
+    session.progress = Some(progress);
     session.send_items(selected).await?;
     Ok(TransferState::Completed)
 }

@@ -61,7 +61,7 @@ async fn isolated_ids() {
         ));
         assert!(matches!(
             states(&mut sending, second, 2).await.as_slice(),
-            [Sending, Completed]
+            [Sending { .. }, Completed]
         ));
         assert_eq!(counts.lock().unwrap().published, b"abc");
     })
@@ -237,7 +237,7 @@ async fn cancel_in_flight() {
             assert!(req.accept(vec![item]));
             assert!(matches!(
                 states(&mut sending, id, 3).await.as_slice(),
-                [Connecting, Waiting, Sending]
+                [Connecting, Waiting, Sending { .. }]
             ));
             assert!(matches!(state(&mut receiving, id).await, Receiving));
             reached.await.unwrap();
@@ -263,7 +263,7 @@ async fn cancel_in_flight() {
         assert!(req.accept(vec![first, second, third]));
         assert!(matches!(
             states(&mut sending, id, 3).await.as_slice(),
-            [Connecting, Waiting, Sending]
+            [Connecting, Waiting, Sending { .. }]
         ));
         assert!(matches!(state(&mut receiving, id).await, Receiving));
         reached.await.unwrap();

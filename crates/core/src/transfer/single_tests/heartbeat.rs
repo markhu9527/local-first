@@ -526,7 +526,7 @@ async fn receiver_gone() {
                 [
                     Connecting,
                     Waiting,
-                    Sending,
+                    Sending { .. },
                     Cancelled {
                         reason: CancelReason::User,
                         ..
@@ -536,7 +536,7 @@ async fn receiver_gone() {
         } else {
             assert!(matches!(
                 states.as_slice(),
-                [Connecting, Waiting, Sending, Failed(Failure::Io(_))]
+                [Connecting, Waiting, Sending { .. }, Failed(Failure::Io(_))]
             ));
         }
         assert!(start.elapsed() <= s(15));
@@ -559,7 +559,10 @@ async fn receiver_gone() {
     })
     .await
     .unwrap();
-    assert!(matches!(prefix.as_slice(), [Connecting, Waiting, Sending]));
+    assert!(matches!(
+        prefix.as_slice(),
+        [Connecting, Waiting, Sending { .. }]
+    ));
     pause();
     advance(s(15)).await;
     resume();
@@ -609,7 +612,7 @@ async fn cancel_during_heartbeat(by: TransferSide) {
         reached.await.unwrap();
         assert_eq!(counts.lock().unwrap().written, 2);
         assert!(matches!(state(&mut receiving, id).await, Receiving));
-        assert!(matches!(state(&mut sending, id).await, Sending));
+        assert!(matches!(state(&mut sending, id).await, Sending { .. }));
         advance(s(5) + MS).await;
         let service = match by {
             TransferSide::Sender => &tx,

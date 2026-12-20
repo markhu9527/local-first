@@ -38,6 +38,7 @@ async fn mixed_roundtrip() {
             assert_eq!(serde_json::to_value(&req.offer.items).unwrap(), manifest());
             let (targets, records) = sinks(indices, None);
             assert!(req.accept(targets));
+            let expected: Vec<_> = indices.iter().rev().copied().collect();
             if indices.is_empty() {
                 assert!(matches!(
                     states(&mut receiving, id, 1).await.as_slice(),
@@ -52,12 +53,18 @@ async fn mixed_roundtrip() {
                     states(&mut receiving, id, 2).await.as_slice(),
                     [Receiving, Completed]
                 ));
+                let total = match expected.len() {
+                    5 => 65_550,
+                    4 => 65_546,
+                    1 => 0,
+                    _ => unreachable!(),
+                };
                 assert!(matches!(
                     states(&mut sending, id, 4).await.as_slice(),
-                    [Connecting, Waiting, Sending, Completed]
+                    [Connecting, Waiting, Sending { accepted_indices, total_bytes }, Completed]
+                    if accepted_indices == &expected && *total_bytes == total
                 ));
             }
-            let expected: Vec<_> = indices.iter().rev().copied().collect();
             check_outputs(&records, &expected, &[]);
             for (i, r) in reads.iter().enumerate() {
                 if i == 3 || !indices.contains(&(i as u32)) {

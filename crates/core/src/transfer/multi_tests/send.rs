@@ -67,13 +67,17 @@ async fn delayed_first() {
         );
         acknowledge(&mut peer, &[4, 3, 2]).await;
         let mut seen = states(&mut events, id, 3).await;
-        assert!(matches!(seen.as_slice(), [Connecting, Waiting, Sending]));
+        assert!(matches!(
+            seen.as_slice(),
+            [Connecting, Waiting, Sending { accepted_indices, total_bytes: 65_546 }]
+                if accepted_indices.as_slice() == [0, 2, 3, 4]
+        ));
         assert_quiet(&mut peer).await;
         acknowledge(&mut peer, &[0]).await;
         seen.extend(states(&mut events, id, 1).await);
         assert!(matches!(
             seen.as_slice(),
-            [Connecting, Waiting, Sending, Completed]
+            [Connecting, Waiting, Sending { .. }, Completed]
         ));
         assert_closed(&mut peer).await;
         assert_no_events(&mut events);
@@ -128,7 +132,7 @@ async fn missing_or_invalid_receipt() {
             }
             assert!(matches!(
                 states(&mut events, id, 3).await.as_slice(),
-                [Connecting, Waiting, Sending]
+                [Connecting, Waiting, Sending { .. }]
             ));
             assert_quiet(&mut peer).await;
             peer.shutdown().await.unwrap();
@@ -153,7 +157,12 @@ async fn missing_or_invalid_receipt() {
             assert_cancel(&mut peer, "protocol").await;
             assert!(matches!(
                 states(&mut events, id, 4).await.as_slice(),
-                [Connecting, Waiting, Sending, Failed(Failure::Protocol)]
+                [
+                    Connecting,
+                    Waiting,
+                    Sending { .. },
+                    Failed(Failure::Protocol)
+                ]
             ));
         }
     })

@@ -2097,6 +2097,13 @@ async function withDiscoveryFixture(
       await writeFile(zeroPath, Buffer.alloc(0));
       pickFiles = JSON.stringify([samplePath, zeroPath]);
     }
+    if (pick === "folder") {
+      const samplePath = join(profile, "样本.bin");
+      const folderPath = join(profile, "资料");
+      await writeFile(samplePath, Buffer.from(Array.from({ length: 65539 }, (_, i) => i % 251)));
+      await mkdir(folderPath);
+      pickFiles = JSON.stringify([samplePath, folderPath]);
+    }
     app = launchDesktop(
       profile,
       debugPort,
@@ -3502,6 +3509,89 @@ async function pressKey(cdp, key, windowsVirtualKeyCode) {
   });
 }
 
+async function assertSendErrorLayout(cdp) {
+  const measure = () =>
+    cdp.evaluate(`(() => {
+      const title = document.querySelector(".radar-header h1");
+      const button = document.querySelector(".send-button");
+      const error = document.querySelector(".send-error");
+      const header = document.querySelector(".radar-header");
+      const titleBox = title.getBoundingClientRect();
+      const buttonBox = button.getBoundingClientRect();
+      const errorBox = error.getBoundingClientRect();
+      const headerBox = header.getBoundingClientRect();
+      const overlap = !(
+        errorBox.bottom <= buttonBox.top ||
+        errorBox.top >= buttonBox.bottom ||
+        errorBox.right <= buttonBox.left ||
+        errorBox.left >= buttonBox.right
+      );
+      const original = error.textContent;
+      error.textContent = "无法读取「这是一段用来检查折行的超长文件名称ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789」";
+      const longWraps = error.scrollWidth <= error.clientWidth + 1 && error.getBoundingClientRect().height > 16;
+      error.textContent = original;
+      return {
+        titleHorizontal: titleBox.width > titleBox.height && titleBox.height < 32,
+        errorOwnRow: errorBox.top >= Math.max(titleBox.bottom, buttonBox.bottom) - 1,
+        errorWide: errorBox.width >= headerBox.width * 0.7,
+        overlapsButton: overlap,
+        overflow:
+          document.documentElement.scrollWidth > document.documentElement.clientWidth + 1 ||
+          document.body.scrollWidth > document.body.clientWidth + 1,
+        longWraps,
+      };
+    })()`);
+
+  const viewports = [
+    [800, 540],
+    [320, 400],
+  ];
+  try {
+    for (const [width, height] of viewports) {
+      await cdp.command("Emulation.setDeviceMetricsOverride", {
+        width,
+        height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      await twoFrames(cdp);
+      for (const theme of ["light", "dark"]) {
+        const current = await cdp.evaluate(`document.querySelector(".app")?.dataset.theme`);
+        if (current !== theme) {
+          await cdp.evaluate(`document.querySelector(".theme-button")?.click()`);
+          await twoFrames(cdp);
+        }
+        const layout = await measure();
+        assert.equal(
+          layout.titleHorizontal,
+          true,
+          `${width}x${height} ${theme} title stays horizontal`,
+        );
+        assert.equal(
+          layout.errorOwnRow,
+          true,
+          `${width}x${height} ${theme} error occupies its own row`,
+        );
+        assert.equal(layout.errorWide, true, `${width}x${height} ${theme} error spans the header`);
+        assert.equal(
+          layout.overlapsButton,
+          false,
+          `${width}x${height} ${theme} error does not cover send`,
+        );
+        assert.equal(layout.overflow, false, `${width}x${height} ${theme} no horizontal overflow`);
+        assert.equal(layout.longWraps, true, `${width}x${height} ${theme} long error wraps`);
+      }
+    }
+  } finally {
+    await cdp.command("Emulation.clearDeviceMetricsOverride");
+    const theme = await cdp.evaluate(`document.querySelector(".app")?.dataset.theme`);
+    if (theme === "dark") {
+      await cdp.evaluate(`document.querySelector(".theme-button")?.click()`);
+      await twoFrames(cdp);
+    }
+  }
+}
+
 async function readSendButton(cdp) {
   return cdp.evaluate(`(() => {
     const button = document.querySelector(".send-button");
@@ -3569,7 +3659,7 @@ async function assertSend(fixture, scenario) {
     assert.equal(held.sends.length, 1);
     await cdp.evaluate("window.__discoverySyncProbe.releaseSend()");
   }
-  if (scenario === "cancel" || scenario === "no-port") {
+  if (scenario === "cancel" || scenario === "no-port" || scenario === "folder") {
     await until(async () => {
       const probe = await readProbe(cdp);
       return probe.sends[0].result !== undefined || probe.sends[0].error !== undefined
@@ -3584,6 +3674,8 @@ async function assertSend(fixture, scenario) {
     if (scenario === "cancel")
       assert.deepEqual([probe.sends[0].result, buttonAfter.alert], [null, undefined]);
     if (scenario === "no-port") assert.equal(buttonAfter.alert, "对方不在线，或对方版本不支持接收");
+    if (scenario === "folder") assert.equal(buttonAfter.alert, "暂不支持发送文件夹");
+    if (scenario === "no-port" || scenario === "folder") await assertSendErrorLayout(cdp);
     return;
   }
   const readRowStatus = () =>
@@ -3699,6 +3791,9 @@ async function main() {
     });
     await withDiscoveryFixture(peerExe, (fixture) => assertSend(fixture, "no-port"), {
       pick: "no-port",
+    });
+    await withDiscoveryFixture(peerExe, (fixture) => assertSend(fixture, "folder"), {
+      pick: "folder",
     });
     await withDiscoveryFixture(peerExe, (fixture) => assertSend(fixture, "files"), {
       pick: "files",

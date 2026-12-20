@@ -274,12 +274,15 @@ button:focus-visible {
 
 .radar {
   display: grid;
-  grid-template-rows: var(--radar-header-height) minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
   min-width: 0;
 }
 .radar-header {
+  flex-wrap: wrap;
+  align-content: center;
   justify-content: space-between;
   gap: 10px;
+  min-height: var(--radar-header-height);
   padding: 0 24px;
 }
 .header-tools {
@@ -322,8 +325,10 @@ button:focus-visible {
   overflow-wrap: anywhere;
 }
 .radar-header h1 {
+  flex-shrink: 0;
   font-size: 18px;
   font-weight: 650;
+  white-space: nowrap;
 }
 .status {
   gap: 7px;
@@ -624,8 +629,6 @@ button:focus-visible {
     overflow-wrap: anywhere;
   }
   .radar-header {
-    flex-wrap: wrap;
-    align-content: center;
     gap: 1px 10px;
   }
   .radar-header h1 {

@@ -440,8 +440,8 @@ export function DeviceList({
   const errorMessage = status?.kind === "failed" ? status.message : readError;
   const selected = peers.find((peer) => peer.deviceId === selectedId);
   const menuPeer = peers.find((peer) => peer.deviceId === menuTarget?.deviceId);
-  const menuBlocked =
-    !!drag || pendingReceives(records).length > 0 || !!document.querySelector("dialog[open]");
+  const menuBlocked = !!drag || pendingReceives(records).length > 0;
+  const menuDomBlocked = () => menuBlocked || !!document.querySelector("dialog[open]");
 
   async function handleSend(deviceId: string) {
     if (sendPending.current) return;
@@ -468,7 +468,7 @@ export function DeviceList({
   }
 
   function openMenu(target: DeviceMenuTarget) {
-    if (menuBlocked) return;
+    if (menuDomBlocked()) return;
     if (!peers.some((peer) => peer.deviceId === target.deviceId)) return;
     if (!target.trigger.isConnected || target.trigger.getClientRects().length === 0) return;
     keyboardMenu.current = target.point === undefined ? target.trigger : null;
@@ -477,7 +477,7 @@ export function DeviceList({
   }
 
   function runMenuAction(item: ReturnType<typeof deviceMenuItems>[number]) {
-    if (item.disabled || !menuTarget || menuBlocked) return;
+    if (item.disabled || !menuTarget || menuDomBlocked()) return;
     const deviceId = menuTarget.deviceId;
     closeMenu(false);
     if (item.key === "send") void handleSend(deviceId);

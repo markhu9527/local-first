@@ -582,6 +582,21 @@ async function boundsAndInterlocks(ctx) {
     [0, 0, true, 0],
   );
 
+  const pinSelector = `.peers .pin[data-device-id="${b.deviceId}"]`;
+  const pinVisible = await cdp.evaluate(
+    `document.querySelector(${JSON.stringify(pinSelector)})?.getClientRects().length ?? 0`,
+  );
+  const reopen = await contextMenu(pinSelector);
+  const reopenMenu = await readMenu(cdp);
+  assert.equal(pinVisible, 1);
+  assert.deepEqual([reopen.prevented, reopen.missing, reopenMenu.count], [true, false, 1]);
+  await keyOnActive("Escape");
+  await cdp.evaluate(`document.querySelector(${JSON.stringify(pinSelector)})?.focus()`);
+  const keyboardPrevented = await keyOnActive("ContextMenu");
+  const keyboardMenu = await readMenu(cdp);
+  assert.deepEqual([keyboardPrevented, keyboardMenu.count], [true, 1]);
+  await keyOnActive("Escape");
+
   const collapsedNow = await cdp.evaluate(
     `document.querySelector(".workbench")?.getAttribute("data-collapsed") === "true"`,
   );
@@ -954,6 +969,8 @@ async function assertDuplex(fixture, tools) {
   }))`);
   await twoFrames(cdp);
   const before = await readMenu(cdp);
+  assert.equal(before.count, 1);
+  assert.deepEqual([before.labels[1], before.disabled[1]], ["取消收发", false]);
   await cdp.evaluate(`document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", {
     key: "ArrowDown",
     bubbles: true,

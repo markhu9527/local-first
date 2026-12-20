@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mergeTransfer, pickAndSend, subscribeTransfers } from "../src/transfer.ts";
+import {
+  latestByPeer,
+  mergeTransfer,
+  pickAndSend,
+  subscribeTransfers,
+  transferStatus,
+} from "../src/transfer.ts";
 
 const id = "00000000-0000-0000-0000-000000000001";
 
@@ -132,4 +138,55 @@ test("pickOnlyUsesDeviceId", async () => {
   } finally {
     globalThis.window = originalWindow;
   }
+});
+
+test("sendLabels", () => {
+  const r = snapshot(1, "42").records[0];
+  const label = (state) => transferStatus({ ...r, state });
+  assert.equal(label({ kind: "connecting" }), "连接中");
+  assert.equal(label({ kind: "waiting" }), "等待对方确认");
+  assert.equal(transferStatus(r), "↑ 42%");
+  assert.equal(label({ kind: "completed" }), "已送达");
+  for (const [reason, text] of Object.entries({
+    declined: "对方已拒绝",
+    timeout: "对方未响应",
+    busy: "对方正忙",
+    invalid: "对方无法接收这些文件",
+  }))
+    assert.equal(label({ kind: "rejected", reason }), text);
+  for (const [reason, text] of Object.entries({
+    connect: "无法连接对方",
+    storage: "读取文件失败",
+    peerStorage: "对方保存失败",
+    io: "连接中断",
+    protocol: "连接中断",
+    decisionTimeout: "对方未响应",
+    decisionDropped: "连接中断",
+    unknown: "连接中断",
+  }))
+    assert.equal(label({ kind: "failed", reason }), text);
+  for (const [by, reason, text] of [
+    ["local", "user", "已取消"],
+    ["peer", "user", "对方已取消"],
+    ["peer", "shutdown", "对方已退出"],
+  ])
+    assert.equal(label({ kind: "cancelled", by, reason }), text);
+});
+
+test("latestAndBytes", () => {
+  const r = snapshot(1, "42").records[0];
+  const next = { ...r, transferId: "next", transferredBytes: "0" };
+  const other = { ...r, transferId: "other", peer: { ...r.peer, deviceId: "B".repeat(52) } };
+  const latest = latestByPeer([{ ...r, transferredBytes: "99" }, next, other]);
+  assert.equal(latest.get(r.peer.deviceId), next);
+  assert.equal(latest.get(other.peer.deviceId), other);
+  assert.equal(transferStatus({ ...next, totalBytes: "0" }), "↑ 0%");
+  assert.equal(
+    transferStatus({
+      ...r,
+      transferredBytes: "9007199254740992",
+      totalBytes: "9007199254740993",
+    }),
+    "↑ 99%",
+  );
 });

@@ -10,7 +10,7 @@ import "./index.css";
 function App() {
   const [dark, setDark] = useState(false);
   const nextTheme = dark ? "浅色" : "深色";
-  useTransfers();
+  const transfers = useTransfers();
 
   return (
     <main className="app" data-theme={dark ? "dark" : "light"}>
@@ -30,7 +30,7 @@ function App() {
         </button>
         {isTauri() && <WindowControls />}
       </header>
-      <DeviceList />
+      <DeviceList records={transfers?.records ?? []} />
     </main>
   );
 }

@@ -243,6 +243,29 @@ button:focus-visible {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.row-text {
+  display: grid;
+  min-width: 0;
+  gap: 1px;
+}
+.row-status {
+  overflow: hidden;
+  color: var(--accent-ink);
+  font-size: 11px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.row-status[data-kind="waiting"],
+.row-status[data-kind="connecting"] {
+  color: var(--muted);
+}
+.row-status[data-kind="rejected"],
+.row-status[data-kind="failed"],
+.row-status[data-kind="cancelled"] {
+  color: var(--danger);
+}
 .sidebar-empty {
   padding: 7px 6px;
   color: var(--muted);

@@ -70,6 +70,56 @@ export function pickAndSend(deviceId: string): Promise<string | null> {
   return invoke<string | null>("transfer_pick_and_send", { deviceId });
 }
 
+export function latestByPeer(records: readonly TransferRecord[]): Map<string, TransferRecord> {
+  const latest = new Map<string, TransferRecord>();
+  for (const record of records) latest.set(record.peer.deviceId, record);
+  return latest;
+}
+
+function sendPercent(record: TransferRecord) {
+  const total = BigInt(record.totalBytes);
+  if (total === BigInt(0)) return 0;
+  const percent = (BigInt(record.transferredBytes) * BigInt(100)) / total;
+  return percent > BigInt(100) ? 100 : Number(percent);
+}
+
+export function transferStatus(record: TransferRecord): string | undefined {
+  if (record.direction !== "send") return undefined;
+  switch (record.state.kind) {
+    case "connecting":
+      return "连接中";
+    case "waiting":
+      return "等待对方确认";
+    case "sending":
+      return `↑ ${sendPercent(record)}%`;
+    case "completed":
+      return "已送达";
+    case "rejected":
+      return {
+        declined: "对方已拒绝",
+        timeout: "对方未响应",
+        busy: "对方正忙",
+        invalid: "对方无法接收这些文件",
+      }[record.state.reason];
+    case "failed":
+      return {
+        connect: "无法连接对方",
+        storage: "读取文件失败",
+        peerStorage: "对方保存失败",
+        io: "连接中断",
+        protocol: "连接中断",
+        decisionTimeout: "对方未响应",
+        decisionDropped: "连接中断",
+        unknown: "连接中断",
+      }[record.state.reason];
+    case "cancelled":
+      if (record.state.by === "local") return "已取消";
+      return record.state.reason === "shutdown" ? "对方已退出" : "对方已取消";
+    default:
+      return undefined;
+  }
+}
+
 export function mergeTransfer(
   current: TransferSnapshot | undefined,
   next: TransferSnapshot | TransferProgress,

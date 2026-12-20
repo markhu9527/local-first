@@ -619,7 +619,7 @@ function inspectUi() {
   const devices = (selector) =>
     [...document.querySelectorAll(selector)].map((button) => ({
       visible: visible(button),
-      name: button.textContent.trim(),
+      name: button.querySelector(".device-name")?.textContent.trim(),
       title: button.title,
       iconVisible: visible(button.querySelector("svg.device-icon")),
       platform: button.querySelector("svg.device-icon")?.dataset.platform,
@@ -3586,24 +3586,52 @@ async function assertSend(fixture, scenario) {
     if (scenario === "no-port") assert.equal(buttonAfter.alert, "对方不在线，或对方版本不支持接收");
     return;
   }
+  const readRowStatus = () =>
+    cdp.evaluate(`document.querySelector(".device-row .row-status")?.textContent.trim()`);
+  const first =
+    firstProbe.sends[0].result ??
+    (await until(async () => (await readProbe(cdp)).sends[0].result, "first send result"));
   const firstPendingId = await peer.waitFor("PENDING", 22_000);
+  const waiting = await until(async () => {
+    const text = await readRowStatus();
+    return text === "等待对方确认" ? text : undefined;
+  }, "waiting status");
+  assert.equal(waiting, "等待对方确认");
   peer.send("ACCEPT");
   await peer.waitFor("RECEIVING", 22_000);
+  const sending = await until(async () => {
+    const text = await readRowStatus();
+    return /^↑ (?:99|100)%$/u.test(text ?? "") ? text : undefined;
+  }, "sending percent");
+  assert.match(sending, /^↑ (?:99|100)%$/u);
   peer.send("DRAIN");
   const receivedId = await peer.waitFor("RECEIVED", 22_000);
+  const doneStatus = await until(async () => {
+    const text = await readRowStatus();
+    return text === "已送达" ? text : undefined;
+  }, "completed status");
+  timeOrigin = await reload(cdp, timeOrigin);
+  const restored = await until(async () => {
+    const text = await readRowStatus();
+    return text === "已送达" ? text : undefined;
+  }, "restored completed status");
   peer.send("NEXT");
   await cdp.evaluate(`document.querySelector(".send-button")?.click()`);
   const secondPendingId = await peer.waitFor("PENDING", 22_000);
   peer.send("DECLINE");
   const rejectedId = await peer.waitFor("REJECTED", 22_000);
+  const refused = await until(async () => {
+    const text = await readRowStatus();
+    return text === "对方已拒绝" ? text : undefined;
+  }, "declined status");
+  assert.deepEqual([doneStatus, restored, refused], ["已送达", "已送达", "对方已拒绝"]);
   const done = await until(async () => {
     const probe = await readProbe(cdp);
-    return probe.sends.length === 2 && probe.sends[1].result ? probe : undefined;
+    return probe.sends.length === 1 && probe.sends[0].result ? probe : undefined;
   }, "second send finished");
-  const first =
-    firstProbe.sends[0].result ??
-    (await until(async () => (await readProbe(cdp)).sends[0].result, "first send result"));
-  const second = done.sends[1].result;
+  assert.equal(done.transfer.reads.length, 1);
+  assert.equal(done.transfer.nativeListens, 0);
+  const second = done.sends[0].result;
   assert.deepEqual([first, second], [firstPendingId, secondPendingId]);
   assert.deepEqual([first, second], [receivedId, rejectedId]);
   assert.notEqual(first, second);

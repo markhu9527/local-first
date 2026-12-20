@@ -8,7 +8,7 @@ import {
   retryDiscovery,
   subscribeDiscovery,
 } from "@/discovery";
-import { pickAndSend } from "@/transfer";
+import { latestByPeer, pickAndSend, transferStatus, type TransferRecord } from "@/transfer";
 
 const statusLabels = {
   starting: "正在启动发现服务",
@@ -101,10 +101,12 @@ type PeerButtonProps = {
   peer: DeviceInfo;
   selected: boolean;
   pin?: boolean;
+  transfer?: TransferRecord;
   onClick: () => void;
 };
 
-function PeerButton({ peer, selected, pin, onClick }: PeerButtonProps) {
+function PeerButton({ peer, selected, pin, transfer, onClick }: PeerButtonProps) {
+  const status = transfer ? transferStatus(transfer) : undefined;
   return (
     <button
       type="button"
@@ -115,7 +117,18 @@ function PeerButton({ peer, selected, pin, onClick }: PeerButtonProps) {
       onClick={onClick}
     >
       {pin ? <PinMarker platform={peer.platform} /> : <DeviceIcon platform={peer.platform} />}
-      <span className="device-name">{peer.displayName}</span>
+      {pin ? (
+        <span className="device-name">{peer.displayName}</span>
+      ) : (
+        <span className="row-text">
+          <span className="device-name">{peer.displayName}</span>
+          {status && (
+            <span className="row-status" data-kind={transfer?.state.kind}>
+              {status}
+            </span>
+          )}
+        </span>
+      )}
     </button>
   );
 }
@@ -204,8 +217,9 @@ function SendIcon() {
   );
 }
 
-export function DeviceList() {
+export function DeviceList({ records }: { records: readonly TransferRecord[] }) {
   const { view, togglePeer, showPage, handleRetry, retrying, retryError } = useDeviceView();
+  const latest = latestByPeer(records);
   const { snapshot, selectedId, page, readError } = view;
   const [collapsed, setCollapsed] = useState(false);
   const [sending, setSending] = useState(false);
@@ -270,6 +284,7 @@ export function DeviceList() {
                   <PeerButton
                     peer={peer}
                     selected={peer.deviceId === selectedId}
+                    transfer={latest.get(peer.deviceId)}
                     onClick={() => togglePeer(peer.deviceId, Math.floor(index / pinsPerPage))}
                   />
                 </li>

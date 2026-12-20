@@ -8,6 +8,7 @@ import {
   retryDiscovery,
   subscribeDiscovery,
 } from "@/discovery";
+import { pickAndSend } from "@/transfer";
 
 const statusLabels = {
   starting: "正在启动发现服务",
@@ -184,10 +185,32 @@ function revealRow(row: HTMLLIElement | null) {
   row?.scrollIntoView({ block: "nearest" });
 }
 
+const sendHint = "先在扫描图或列表中选择设备，也可以把文件直接拖到设备上";
+
+function SendIcon() {
+  return (
+    <svg
+      className="send-icon"
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M12 15V3m0 0L7.5 7.5M12 3l4.5 4.5M4 14v4a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-4" />
+    </svg>
+  );
+}
+
 export function DeviceList() {
   const { view, togglePeer, showPage, handleRetry, retrying, retryError } = useDeviceView();
   const { snapshot, selectedId, page, readError } = view;
   const [collapsed, setCollapsed] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string>();
+  const sendPending = useRef(false);
   const toggleLabel = collapsed ? "展开设备列表" : "收起设备列表";
   const status = snapshot?.status;
   const failed = !!readError || status?.kind === "failed";
@@ -198,6 +221,23 @@ export function DeviceList() {
   const pins = peers.slice(start, start + pinsPerPage);
   const empty = running && peers.length === 0;
   const errorMessage = status?.kind === "failed" ? status.message : readError;
+  const selected = peers.find((peer) => peer.deviceId === selectedId);
+
+  async function handleSend() {
+    if (!selected || sendPending.current) return;
+    const deviceId = selected.deviceId;
+    sendPending.current = true;
+    setSending(true);
+    setSendError(undefined);
+    try {
+      await pickAndSend(deviceId);
+    } catch (error) {
+      setSendError(String(error));
+    } finally {
+      sendPending.current = false;
+      setSending(false);
+    }
+  }
 
   return (
     <div className="workbench" data-collapsed={collapsed}>
@@ -242,9 +282,28 @@ export function DeviceList() {
       <section className="radar" aria-labelledby="radar-heading" data-failed={failed}>
         <header className="radar-header">
           <h1 id="radar-heading">局域网设备</h1>
-          <p className="status" role="status">
-            {readError ? "读取失败" : statusLabels[status?.kind ?? "starting"]}
-          </p>
+          <div className="header-tools">
+            <p className="status" role="status">
+              {readError ? "读取失败" : statusLabels[status?.kind ?? "starting"]}
+            </p>
+            <span className="send-wrap" title={selected ? undefined : sendHint}>
+              <button
+                className="send-button"
+                type="button"
+                disabled={!selected || sending}
+                title={selected ? `发送给 ${selected.displayName}` : undefined}
+                onClick={handleSend}
+              >
+                <SendIcon />
+                发送文件
+              </button>
+            </span>
+          </div>
+          {sendError && (
+            <p className="send-error" role="alert">
+              {sendError}
+            </p>
+          )}
         </header>
         <section className="radar-plot" aria-label="设备扫描图">
           <div className="radar-field" data-paged={pageCount > 1}>

@@ -63,9 +63,21 @@ fn peer_child() {
     });
 
     println!("{PREFIX}WAITING {}", service.shared.instance_id);
+    let mut receiver = None;
     for command in io::stdin().lock().lines() {
         match command.unwrap().as_str() {
             "GO" => service.start(DiscoveryConfig::loopback(port)).unwrap(),
+            "LISTEN" => {
+                receiver = Some(transfer_process::DesktopReceiver::start(
+                    &identity,
+                    &mut service,
+                    port,
+                ));
+            }
+            command @ ("NEXT" | "ACCEPT" | "DRAIN" | "DECLINE") => receiver
+                .as_mut()
+                .expect("LISTEN first")
+                .step(command, &service),
             "WATCH" => {
                 watching.store(true, Ordering::Release);
                 println!("{PREFIX}WATCHING");
@@ -91,6 +103,9 @@ fn peer_child() {
                 println!("{PREFIX}SEEN {}", json!({ "lastSeenUs": seen }));
             }
         }
+    }
+    if let Some(receiver) = receiver {
+        receiver.shutdown();
     }
     service.stop();
 }

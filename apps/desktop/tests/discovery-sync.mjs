@@ -29,6 +29,7 @@ const discoveryPort = "LOCAL_FIRST_DISCOVERY_LOOPBACK_PORT";
 const faultDirectory = "LOCAL_FIRST_DISCOVERY_FAULT_DIR";
 const networkStateFile = "LOCAL_FIRST_DISCOVERY_NETWORK_STATE_FILE";
 const testDevPortEnv = "LOCAL_FIRST_TEST_DEV_PORT";
+const testPickFilesEnv = "LOCAL_FIRST_TEST_PICK_FILES";
 const defaultDevPort = 1420;
 
 function parseTestDevPort(value) {
@@ -368,7 +369,9 @@ function installProbe(gateResponses, snapshotError) {
   const transferActive = { "transfers-changed": 0, "transfer-progress": 0 };
   const transferListeners = new Map();
   const transferReads = [];
+  const sends = [];
   let transferNativeListens = 0;
+  let holdNextSend = false;
   const requests = [];
   const dispatchIds = [];
   const windowDispatches = [];
@@ -458,10 +461,20 @@ function installProbe(gateResponses, snapshotError) {
         reads: transferReads,
         nativeListens: transferNativeListens,
       },
+      sends,
     }),
     release(index) {
       const release = gates.get(index);
       if (!release) throw new Error(`no response held for request ${index}`);
+      return release();
+    },
+    holdNextSend() {
+      if (holdNextSend) throw new Error("already holding the next send");
+      holdNextSend = true;
+    },
+    releaseSend() {
+      const release = gates.get("send:0");
+      if (!release) throw new Error("no send response held");
       return release();
     },
     holdNextRetry() {
@@ -493,6 +506,32 @@ function installProbe(gateResponses, snapshotError) {
     if (url.hostname !== "ipc.localhost" && url.protocol !== "ipc:")
       return nativeFetch(input, init);
     const command = decodeURIComponent(url.pathname.slice(1));
+    if (command === "transfer_pick_and_send") {
+      const args = JSON.parse(init.body);
+      const record = { args, result: undefined, error: undefined };
+      sends.push(record);
+      const holdSend = holdNextSend;
+      if (holdSend) holdNextSend = false;
+      const response = await nativeFetch(input, init);
+      try {
+        const body = await response.clone().text();
+        if (response.headers.get("Tauri-Response") !== "ok")
+          record.error = body ? JSON.parse(body) : body;
+        else record.result = body ? JSON.parse(body) : null;
+      } catch (error) {
+        record.error = String(error);
+      }
+      if (holdSend) {
+        await new Promise((resolve) => {
+          const release = () => {
+            gates.delete(`send:${sends.length - 1}`);
+            resolve();
+          };
+          gates.set(`send:${sends.length - 1}`, release);
+        });
+      }
+      return response;
+    }
     if (command === "transfer_snapshot") {
       const response = await nativeFetch(input, init);
       try {
@@ -1724,7 +1763,7 @@ async function closeSocket(socket) {
   }
 }
 
-function launchDesktop(profile, debugPort, discoveryEnv = {}, variant = "debug-exe") {
+function launchDesktop(profile, debugPort, discoveryEnv = {}, variant = "debug-exe", pickFiles) {
   const desktopPath = variant === "release" ? releaseExecutable : executable;
   const dev = variant === "dev";
   const launchedAt = performance.now();
@@ -1742,7 +1781,7 @@ function launchDesktop(profile, debugPort, discoveryEnv = {}, variant = "debug-e
     );
     devCommand = `pnpm tauri dev --config ${configPath}`;
   }
-  const app = launch(dev ? "cmd.exe" : desktopPath, dev ? ["/d", "/s", "/c", devCommand] : [], {
+  const desktopEnv = {
     [discoveryPort]: undefined,
     [faultDirectory]: undefined,
     [networkStateFile]: undefined,
@@ -1750,7 +1789,14 @@ function launchDesktop(profile, debugPort, discoveryEnv = {}, variant = "debug-e
     LOCAL_FIRST_IDENTITY_DIR: join(profile, "identity-a"),
     WEBVIEW2_USER_DATA_FOLDER: profile,
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=${loopback} --remote-debugging-port=${debugPort}`,
-  });
+  };
+  if (pickFiles === undefined) delete desktopEnv[testPickFilesEnv];
+  else desktopEnv[testPickFilesEnv] = pickFiles;
+  const app = launch(
+    dev ? "cmd.exe" : desktopPath,
+    dev ? ["/d", "/s", "/c", devCommand] : [],
+    desktopEnv,
+  );
   app.stdout = "";
   app.child.stdout.setEncoding("utf8").on("data", (chunk) => {
     app.stdout = (app.stdout + chunk).slice(-12_000);
@@ -1988,7 +2034,7 @@ async function replaceNetworkState(path, sample) {
 async function withDiscoveryFixture(
   peerExe,
   verify,
-  { fault, recovery = false, acceptance, sameIdentity = false } = {},
+  { fault, recovery = false, acceptance, sameIdentity = false, pick } = {},
 ) {
   if (acceptance) {
     const vite = await tcpListeners(devPort);
@@ -2042,6 +2088,15 @@ async function withDiscoveryFixture(
     }
     const statePath = recovery ? join(profile, "network-state") : undefined;
     if (statePath) await replaceNetworkState(statePath, `online ${port} 0`);
+    let pickFiles;
+    if (pick === "cancel") pickFiles = "[]";
+    if (pick === "files" || pick === "no-port") {
+      const samplePath = join(profile, "样本.bin");
+      const zeroPath = join(profile, "空.txt");
+      await writeFile(samplePath, Buffer.from(Array.from({ length: 65539 }, (_, i) => i % 251)));
+      await writeFile(zeroPath, Buffer.alloc(0));
+      pickFiles = JSON.stringify([samplePath, zeroPath]);
+    }
     app = launchDesktop(
       profile,
       debugPort,
@@ -2051,6 +2106,7 @@ async function withDiscoveryFixture(
         [networkStateFile]: statePath,
       },
       acceptance,
+      pickFiles,
     );
     const startPeer = () => launchFixturePeer(port);
     const peer = startPeer();
@@ -2096,6 +2152,7 @@ async function withDiscoveryFixture(
     }
     const aPort = await transferPortOf(desktopPid);
     const cPorts = new Map();
+    const listenPorts = new Map();
     let recoveryFixture;
     if (newNetwork) {
       assert.notEqual(newNetwork.port, port);
@@ -2135,6 +2192,7 @@ async function withDiscoveryFixture(
       waiting,
       aPort,
       cPorts,
+      listenPorts,
     });
     await access(join(profile, "identity-a", "ed25519.pk8"));
     const peerInstances = new Set([...peers].map((entry) => entry.instanceId).filter(Boolean));
@@ -2142,7 +2200,9 @@ async function withDiscoveryFixture(
       await access(join(peerDir(port), "ed25519.pk8"));
       for (const { wire } of packets) {
         const msg = JSON.parse(wire);
-        if (peerInstances.has(msg.instanceId)) {
+        if (listenPorts.has(msg.instanceId)) {
+          assert.equal(msg.transferPort, listenPorts.get(msg.instanceId));
+        } else if (peerInstances.has(msg.instanceId)) {
           assert.equal(Object.hasOwn(msg, "transferPort"), false);
         } else {
           assert.equal(msg.transferPort, cPorts.get(msg.instanceId) ?? aPort);
@@ -3419,6 +3479,164 @@ async function assertTransferStartup(fixture) {
   await once(rebound, "close", { signal: AbortSignal.timeout(3000) });
 }
 
+async function pressKey(cdp, key, windowsVirtualKeyCode) {
+  const extra =
+    key === "Enter"
+      ? { code: "Enter", text: "\r", unmodifiedText: "\r" }
+      : key === "Tab"
+        ? { code: "Tab" }
+        : { code: key };
+  await cdp.command("Input.dispatchKeyEvent", {
+    type: "keyDown",
+    key,
+    windowsVirtualKeyCode,
+    nativeVirtualKeyCode: windowsVirtualKeyCode,
+    ...extra,
+  });
+  await cdp.command("Input.dispatchKeyEvent", {
+    type: "keyUp",
+    key,
+    windowsVirtualKeyCode,
+    nativeVirtualKeyCode: windowsVirtualKeyCode,
+    ...extra,
+  });
+}
+
+async function readSendButton(cdp) {
+  return cdp.evaluate(`(() => {
+    const button = document.querySelector(".send-button");
+    const wrap = button?.parentElement;
+    return {
+      text: button?.textContent.trim(),
+      disabled: button?.disabled ?? true,
+      hint: wrap?.getAttribute("title") ?? button?.getAttribute("title"),
+      alert: document.querySelector(".send-error[role=alert]")?.textContent.trim(),
+    };
+  })()`);
+}
+
+async function assertSend(fixture, scenario) {
+  const { peer, cdp, packets, instanceId, listenPorts } = fixture;
+  await cdp.command("Page.enable");
+  await cdp.command("Page.addScriptToEvaluateOnNewDocument", {
+    source: `(${installProbe.toString()})(false)`,
+  });
+  let timeOrigin = await cdp.evaluate("performance.timeOrigin");
+  timeOrigin = await reload(cdp, timeOrigin);
+  if (scenario === "files") {
+    peer.send("LISTEN");
+    const listening = Number(await peer.waitFor("LISTENING", 22_000));
+    const peerPort = await transferPortOf(peer.child.pid);
+    assert.equal(listening, peerPort);
+    listenPorts.set(instanceId, peerPort);
+  } else {
+    peer.send("GO");
+  }
+  await peerFound(peer);
+  const bPacket = packets.find((packet) => JSON.parse(packet.wire).instanceId === instanceId);
+  assert.ok(bPacket, "B announcement");
+  const b = JSON.parse(bPacket.wire);
+  await until(async () => {
+    const page = await readUi(cdp);
+    return page.rows.some((row) => row.name === b.displayName) && page;
+  }, "A shows B");
+  await pressKey(cdp, "Escape", 27);
+  await twoFrames(cdp);
+  const button = await readSendButton(cdp);
+  assert.equal(button.text, "发送文件");
+  assert.equal(button.disabled, true);
+  assert.equal(button.hint, "先在扫描图或列表中选择设备，也可以把文件直接拖到设备上");
+  await cdp.evaluate(`document.querySelector(".device-row")?.focus()`);
+  if (scenario === "files") {
+    peer.send("NEXT");
+  }
+  if (scenario === "cancel") {
+    await cdp.evaluate("window.__discoverySyncProbe.holdNextSend()");
+  }
+  await pressKey(cdp, "Enter", 13);
+  await pressKey(cdp, "Tab", 9);
+  await pressKey(cdp, "Enter", 13);
+  const firstProbe = await until(async () => {
+    const probe = await readProbe(cdp);
+    return probe?.sends?.length ? probe : undefined;
+  }, "first send command");
+  assert.equal(firstProbe.sends.length, 1);
+  assert.deepEqual(firstProbe.sends[0].args, { deviceId: b.deviceId });
+  if (scenario === "cancel") {
+    await cdp.evaluate(`document.querySelector(".send-button")?.click()`);
+    await twoFrames(cdp);
+    const held = await readProbe(cdp);
+    assert.equal(held.sends.length, 1);
+    await cdp.evaluate("window.__discoverySyncProbe.releaseSend()");
+  }
+  if (scenario === "cancel" || scenario === "no-port") {
+    await until(async () => {
+      const probe = await readProbe(cdp);
+      return probe.sends[0].result !== undefined || probe.sends[0].error !== undefined
+        ? probe
+        : undefined;
+    }, "send command finished");
+    const snapshot = await cdp.evaluate("window.__TAURI_INTERNALS__.invoke('transfer_snapshot')");
+    assert.deepEqual(snapshot, { sequence: 0, records: [] });
+    const buttonAfter = await readSendButton(cdp);
+    assert.equal(buttonAfter.disabled, false);
+    const probe = await readProbe(cdp);
+    if (scenario === "cancel")
+      assert.deepEqual([probe.sends[0].result, buttonAfter.alert], [null, undefined]);
+    if (scenario === "no-port") assert.equal(buttonAfter.alert, "对方不在线，或对方版本不支持接收");
+    return;
+  }
+  const firstPendingId = await peer.waitFor("PENDING", 22_000);
+  peer.send("ACCEPT");
+  await peer.waitFor("RECEIVING", 22_000);
+  peer.send("DRAIN");
+  const receivedId = await peer.waitFor("RECEIVED", 22_000);
+  peer.send("NEXT");
+  await cdp.evaluate(`document.querySelector(".send-button")?.click()`);
+  const secondPendingId = await peer.waitFor("PENDING", 22_000);
+  peer.send("DECLINE");
+  const rejectedId = await peer.waitFor("REJECTED", 22_000);
+  const done = await until(async () => {
+    const probe = await readProbe(cdp);
+    return probe.sends.length === 2 && probe.sends[1].result ? probe : undefined;
+  }, "second send finished");
+  const first =
+    firstProbe.sends[0].result ??
+    (await until(async () => (await readProbe(cdp)).sends[0].result, "first send result"));
+  const second = done.sends[1].result;
+  assert.deepEqual([first, second], [firstPendingId, secondPendingId]);
+  assert.deepEqual([first, second], [receivedId, rejectedId]);
+  assert.notEqual(first, second);
+  const snapshot = await until(async () => {
+    const current = await cdp.evaluate("window.__TAURI_INTERNALS__.invoke('transfer_snapshot')");
+    return current.records.length === 2 &&
+      current.records[0].state.kind === "completed" &&
+      current.records[1].state.kind === "rejected"
+      ? current
+      : undefined;
+  }, "two terminal send records");
+  const records = snapshot.records;
+  assert.deepEqual(
+    records.map((r) => r.transferId),
+    [first, second],
+  );
+  assert.deepEqual(
+    records.map((r) => r.state),
+    [{ kind: "completed" }, { kind: "rejected", reason: "declined" }],
+  );
+  assert.deepEqual(
+    [
+      records[0].fileCount,
+      records[0].firstFileName,
+      records[0].transferredBytes,
+      records[0].totalBytes,
+    ],
+    [2, "样本.bin", "65539", "65539"],
+  );
+  assert.deepEqual(records[0].peer, rowOf(b));
+  assert.equal(records[0].acceptedCount, null);
+}
+
 async function main() {
   assert.equal(process.platform, "win32", "this acceptance test uses Windows and WebView2");
   const [, , peerExe, mode, variant, ...extra] = process.argv;
@@ -3428,8 +3646,8 @@ async function main() {
       (mode === "--acceptance"
         ? ["dev", "release", "debug-exe"].includes(variant)
         : variant === undefined &&
-          [undefined, "--retry", "--recovery", "--transfer"].includes(mode)),
-    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--retry|--recovery|--acceptance <dev|release|debug-exe>]",
+          [undefined, "--retry", "--recovery", "--transfer", "--send"].includes(mode)),
+    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--retry|--recovery|--acceptance <dev|release|debug-exe>]",
   );
   await access(peerExe);
   if (variant !== "dev") await access(variant === "release" ? releaseExecutable : executable);
@@ -3447,6 +3665,17 @@ async function main() {
   } else if (mode === "--recovery") {
     await withDiscoveryFixture(peerExe, assertNetworkRecovery, { recovery: true });
     console.log("T06 WebView2 discovery recovery passed");
+  } else if (mode === "--send") {
+    await withDiscoveryFixture(peerExe, (fixture) => assertSend(fixture, "cancel"), {
+      pick: "cancel",
+    });
+    await withDiscoveryFixture(peerExe, (fixture) => assertSend(fixture, "no-port"), {
+      pick: "no-port",
+    });
+    await withDiscoveryFixture(peerExe, (fixture) => assertSend(fixture, "files"), {
+      pick: "files",
+    });
+    console.log("T02 desktop send passed");
   } else if (mode === "--transfer") {
     const occupier = createServer();
     occupier.listen(45679, loopback);

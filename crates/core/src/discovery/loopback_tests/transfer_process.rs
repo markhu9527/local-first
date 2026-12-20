@@ -1,7 +1,7 @@
 use super::*;
 use crate::transfer::{
-    IncomingItem, Item, ItemKind, ListenConfig, OutgoingItem, RejectReason, TransferEvent,
-    TransferService, TransferState::*,
+    Incoming, IncomingItem, Item, ItemKind, ListenConfig, OutgoingItem, RejectReason,
+    TransferEvent, TransferService, TransferState::*,
 };
 use std::net::TcpListener;
 use std::process::ExitStatus;
@@ -356,4 +356,203 @@ pub(super) fn offer_declined(identity: &DeviceIdentity, discovery: &DiscoverySer
         "{PREFIX}DECLINED {}",
         json!({"deviceId":target,"address":addr.to_string(),"reason":"declined"})
     );
+}
+
+pub(super) struct DesktopReceiver {
+    rt: Runtime,
+    transfer: TransferService,
+    events: Events,
+    pending: Option<Incoming>,
+    readers: Option<(tokio::io::DuplexStream, tokio::io::DuplexStream, u8)>,
+}
+
+impl DesktopReceiver {
+    pub(super) fn start(
+        identity: &DeviceIdentity,
+        discovery: &mut DiscoveryService,
+        udp: u16,
+    ) -> Self {
+        let rt = Builder::new_current_thread().enable_all().build().unwrap();
+        let (tx, events) = unbounded_channel();
+        let transfer = TransferService::start(
+            rt.handle(),
+            identity,
+            ListenConfig {
+                interface: Ipv4Addr::LOCALHOST,
+                port: 0,
+            },
+            move |event| {
+                tx.send(event).unwrap();
+            },
+        )
+        .unwrap();
+        discovery
+            .start(DiscoveryConfig {
+                transfer_port: Some(transfer.port()),
+                ..DiscoveryConfig::loopback(udp)
+            })
+            .unwrap();
+        println!("{PREFIX}LISTENING {}", transfer.port());
+        Self {
+            rt,
+            transfer,
+            events,
+            pending: None,
+            readers: None,
+        }
+    }
+
+    pub(super) fn step(&mut self, command: &str, discovery: &DiscoveryService) {
+        match command {
+            "NEXT" => self.next(discovery),
+            "ACCEPT" => self.accept(),
+            "DRAIN" => self.drain(),
+            "DECLINE" => self.decline(),
+            other => panic!("unexpected receiver command: {other}"),
+        }
+    }
+
+    fn next(&mut self, discovery: &DiscoveryService) {
+        let request = run_transfer(&self.rt, async {
+            let mut waiting = false;
+            loop {
+                match self.events.recv().await.unwrap() {
+                    TransferEvent::State { state: Waiting, .. } => waiting = true,
+                    TransferEvent::Incoming(request) => {
+                        assert!(waiting);
+                        break request;
+                    }
+                    TransferEvent::Progress { .. } => {}
+                    other => panic!("NEXT 收到意外事件 {other:?}"),
+                }
+            }
+        });
+        assert_eq!(request.peer_id, discovery.snapshot().peers[0].device_id);
+        let manifest = request
+            .offer
+            .items
+            .iter()
+            .map(|item| {
+                let ItemKind::File { name } = &item.kind else {
+                    panic!("预期文件条目");
+                };
+                (item.index, name.as_str(), item.size)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(manifest, [(0, "样本.bin", 65_539), (1, "空.txt", 0)]);
+        let id = request.offer.transfer_id;
+        self.pending = Some(request);
+        println!("{PREFIX}PENDING {id}");
+    }
+
+    fn accept(&mut self) {
+        let request = self.pending.take().expect("没有待确认请求");
+        let id = request.offer.transfer_id;
+        let (reader_a, writer_a) = duplex(4096);
+        let (reader_b, writer_b) = duplex(4096);
+        assert!(request.accept(vec![
+            IncomingItem {
+                index: 0,
+                sink: Box::new(writer_a),
+            },
+            IncomingItem {
+                index: 1,
+                sink: Box::new(writer_b),
+            },
+        ]));
+        let first = run_transfer(&self.rt, async {
+            loop {
+                match self.events.recv().await.unwrap() {
+                    TransferEvent::State {
+                        transfer_id,
+                        state: Receiving,
+                    } => {
+                        assert_eq!(transfer_id, id);
+                        break;
+                    }
+                    TransferEvent::State { transfer_id, state } => {
+                        assert_eq!(transfer_id, id);
+                        assert!(matches!(state, Waiting | Receiving));
+                    }
+                    TransferEvent::Progress { transfer_id, .. } => assert_eq!(transfer_id, id),
+                    other => panic!("ACCEPT 收到意外事件 {other:?}"),
+                }
+            }
+            let mut reader_a = reader_a;
+            let mut first = [0u8; 1];
+            reader_a.read_exact(&mut first).await.unwrap();
+            (reader_a, first[0])
+        });
+        self.readers = Some((first.0, reader_b, first.1));
+        println!("{PREFIX}RECEIVING");
+    }
+
+    fn drain(&mut self) {
+        let (mut reader_a, mut reader_b, first) = self.readers.take().expect("尚未开始接收");
+        let (received, id) = run_transfer(&self.rt, async {
+            let mut sample_bytes = vec![first];
+            reader_a.read_to_end(&mut sample_bytes).await.unwrap();
+            let mut empty = Vec::new();
+            reader_b.read_to_end(&mut empty).await.unwrap();
+            let mut id = None;
+            loop {
+                match self.events.recv().await.unwrap() {
+                    TransferEvent::Progress { transfer_id, .. } => {
+                        if let Some(id) = id {
+                            assert_eq!(transfer_id, id);
+                        } else {
+                            id = Some(transfer_id);
+                        }
+                    }
+                    TransferEvent::State {
+                        transfer_id,
+                        state: Completed,
+                    } => {
+                        if let Some(id) = id {
+                            assert_eq!(transfer_id, id);
+                        }
+                        break ([sample_bytes, empty], transfer_id);
+                    }
+                    TransferEvent::State { transfer_id, state } => {
+                        assert_eq!(id.unwrap_or(transfer_id), transfer_id);
+                        id = Some(transfer_id);
+                        assert!(matches!(state, Receiving | Completed));
+                    }
+                    other => panic!("DRAIN 收到意外事件 {other:?}"),
+                }
+            }
+        });
+        assert_eq!(received, [sample(), vec![]]);
+        println!("{PREFIX}RECEIVED {id}");
+    }
+
+    fn decline(&mut self) {
+        let request = self.pending.take().expect("没有待确认请求");
+        let id = request.offer.transfer_id;
+        assert!(request.reject());
+        run_transfer(&self.rt, async {
+            loop {
+                match self.events.recv().await.unwrap() {
+                    TransferEvent::State {
+                        transfer_id,
+                        state: Rejected(RejectReason::Declined),
+                    } => {
+                        assert_eq!(transfer_id, id);
+                        break;
+                    }
+                    TransferEvent::Progress { transfer_id, .. } => assert_eq!(transfer_id, id),
+                    TransferEvent::State { transfer_id, state } => {
+                        assert_eq!(transfer_id, id);
+                        assert!(matches!(state, Waiting | Rejected(RejectReason::Declined)));
+                    }
+                    other => panic!("DECLINE 收到意外事件 {other:?}"),
+                }
+            }
+        });
+        println!("{PREFIX}REJECTED {id}");
+    }
+
+    pub(super) fn shutdown(self) {
+        self.rt.block_on(self.transfer.shutdown()).unwrap();
+    }
 }

@@ -259,6 +259,45 @@ button:focus-visible {
   gap: 10px;
   padding: 0 24px;
 }
+.header-tools {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-left: auto;
+}
+.send-wrap {
+  display: inline-flex;
+}
+.send-button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.send-button:disabled {
+  pointer-events: none;
+}
+.send-button:enabled:hover {
+  filter: brightness(1.06);
+}
+.send-icon {
+  width: 15px;
+  height: 15px;
+}
+.send-error {
+  flex: 1 0 100%;
+  color: var(--danger);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
 .radar-header h1 {
   font-size: 18px;
   font-weight: 650;
@@ -565,6 +604,13 @@ button:focus-visible {
     flex-wrap: wrap;
     align-content: center;
     gap: 1px 10px;
+  }
+  .radar-header h1 {
+    flex: 1 0 100%;
+  }
+  .header-tools {
+    width: 100%;
+    justify-content: space-between;
   }
   .radar-field {
     width: min(83%, 300px, var(--plot-height) - 64px);

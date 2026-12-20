@@ -66,6 +66,10 @@ export function readTransfers(): Promise<TransferSnapshot> {
   return invoke<TransferSnapshot>("transfer_snapshot");
 }
 
+export function pickAndSend(deviceId: string): Promise<string | null> {
+  return invoke<string | null>("transfer_pick_and_send", { deviceId });
+}
+
 export function mergeTransfer(
   current: TransferSnapshot | undefined,
   next: TransferSnapshot | TransferProgress,

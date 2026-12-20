@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mergeTransfer, subscribeTransfers } from "../src/transfer.ts";
+import { mergeTransfer, pickAndSend, subscribeTransfers } from "../src/transfer.ts";
 
 const id = "00000000-0000-0000-0000-000000000001";
 
@@ -107,6 +107,28 @@ test("subscribeBeforeRead", async () => {
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(restored, [snapshot(8, "50")]);
     stopReload();
+  } finally {
+    globalThis.window = originalWindow;
+  }
+});
+
+test("pickOnlyUsesDeviceId", async () => {
+  const originalWindow = globalThis.window;
+  const calls = [];
+  const replies = [null, id];
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke(command, args) {
+        calls.push([command, args]);
+        return Promise.resolve(replies.shift());
+      },
+    },
+  };
+  try {
+    const deviceId = "A".repeat(52);
+    assert.equal(await pickAndSend(deviceId), null);
+    assert.equal(await pickAndSend(deviceId), id);
+    assert.deepEqual(calls, Array(2).fill(["transfer_pick_and_send", { deviceId }]));
   } finally {
     globalThis.window = originalWindow;
   }

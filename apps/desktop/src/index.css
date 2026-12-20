@@ -685,6 +685,107 @@ button:focus-visible {
     margin-top: -4px;
   }
 }
+.receive-dialog {
+  width: min(380px, calc(100vw - 24px));
+  max-height: calc(100vh - 56px);
+  padding: 0;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 16px 40px #0004;
+}
+.receive-dialog::backdrop {
+  background: #0000002e;
+}
+.app[data-theme="dark"] .receive-dialog::backdrop {
+  background: #00000070;
+}
+.receive-dialog .dialog-head {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr);
+  column-gap: 12px;
+  align-items: center;
+  padding: 16px 18px 12px;
+}
+.receive-dialog .dialog-head .pin-marker {
+  grid-row: span 2;
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+}
+.receive-dialog .dialog-head strong {
+  font-size: 15px;
+}
+.receive-dialog .dialog-head span,
+.receive-dialog .dialog-foot .info {
+  color: var(--muted);
+  font-size: 12px;
+}
+.receive-dialog .file-list {
+  max-height: 168px;
+  overflow: auto;
+  margin: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.receive-file {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  padding: 7px 10px;
+  font-size: 13px;
+}
+.receive-file + .receive-file {
+  border-top: 1px solid var(--line);
+}
+.receive-file .name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.receive-file .size {
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.receive-dialog .dialog-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 18px 16px;
+}
+.receive-dialog .buttons {
+  display: flex;
+  gap: 8px;
+}
+.ghost-button {
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+}
+.receive-error,
+.receive-toast {
+  margin: 0 18px 12px;
+  color: var(--danger);
+  font-size: 12px;
+}
+.receive-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 8;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
 @media (prefers-reduced-motion: reduce) {
   .workbench,
   button {

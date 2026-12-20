@@ -1,7 +1,7 @@
 use super::*;
 use crate::transfer::{
     Incoming, IncomingItem, Item, ItemKind, ListenConfig, OutgoingItem, RejectReason,
-    TransferEvent, TransferService, TransferState::*,
+    TransferEvent, TransferService, TransferState, TransferState::*,
 };
 use std::net::TcpListener;
 use std::process::ExitStatus;
@@ -355,6 +355,120 @@ pub(super) fn offer_declined(identity: &DeviceIdentity, discovery: &DiscoverySer
     println!(
         "{PREFIX}DECLINED {}",
         json!({"deviceId":target,"address":addr.to_string(),"reason":"declined"})
+    );
+}
+
+fn file_item(name: &str, bytes: Vec<u8>) -> OutgoingItem {
+    OutgoingItem {
+        kind: ItemKind::File { name: name.into() },
+        size: bytes.len() as u64,
+        source: Box::new(io::Cursor::new(bytes)),
+    }
+}
+
+fn terminal_label(state: TransferState) -> &'static str {
+    match state {
+        Completed => "completed",
+        Rejected(RejectReason::Declined) => "declined",
+        Rejected(RejectReason::Timeout) => "timeout",
+        other => panic!("未预期的传输终态 {other:?}"),
+    }
+}
+
+pub(super) fn offer_files(identity: &DeviceIdentity, discovery: &DiscoveryService, pair: bool) {
+    let snapshot = discovery.snapshot();
+    let [peer] = snapshot.peers.as_slice() else {
+        panic!("预期仅有一个对端，收到 {:?}", snapshot.peers);
+    };
+    let target = peer.device_id.clone();
+    let addrs = discovery.transfer_candidates(&target);
+    assert_eq!(addrs.len(), 1);
+    let addr = addrs[0];
+    assert_eq!(*addr.ip(), Ipv4Addr::LOCALHOST);
+
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let (tx, mut events) = unbounded_channel();
+    let transfer = TransferService::start(
+        rt.handle(),
+        identity,
+        ListenConfig {
+            interface: Ipv4Addr::LOCALHOST,
+            port: 0,
+        },
+        move |event| {
+            tx.send(event).unwrap();
+        },
+    )
+    .unwrap();
+    let results = rt.block_on(async {
+        timeout(Duration::from_secs(85), async {
+            let ids = if pair {
+                let first = transfer
+                    .send_candidates(
+                        &target,
+                        addrs.clone(),
+                        vec![
+                            file_item("甲.bin", sample()),
+                            file_item("空.txt", Vec::new()),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+                let second = transfer
+                    .send_candidates(
+                        &target,
+                        addrs,
+                        vec![
+                            file_item("乙.bin", sample()),
+                            file_item("空.txt", Vec::new()),
+                        ],
+                    )
+                    .await
+                    .unwrap();
+                vec![first, second]
+            } else {
+                vec![
+                    transfer
+                        .send_candidates(
+                            &target,
+                            addrs,
+                            vec![
+                                file_item("样本.bin", sample()),
+                                file_item("CON.txt", Vec::new()),
+                                file_item("图<片>?*.txt. ", vec![0, 255, 1]),
+                            ],
+                        )
+                        .await
+                        .unwrap(),
+                ]
+            };
+            let mut done = serde_json::Map::new();
+            while done.len() < ids.len() {
+                match events.recv().await.unwrap() {
+                    TransferEvent::State { transfer_id, state }
+                        if ids.contains(&transfer_id)
+                            && matches!(
+                                state,
+                                Completed | Rejected(_) | Failed(_) | Cancelled { .. }
+                            ) =>
+                    {
+                        done.insert(transfer_id.to_string(), json!(terminal_label(state)));
+                    }
+                    TransferEvent::State { transfer_id, .. }
+                    | TransferEvent::Progress { transfer_id, .. }
+                        if ids.contains(&transfer_id) => {}
+                    other => panic!("发送端收到意外事件 {other:?}"),
+                }
+            }
+            done
+        })
+        .await
+        .unwrap()
+    });
+    rt.block_on(transfer.shutdown()).unwrap();
+    println!(
+        "{PREFIX}FILE_RESULTS {}",
+        serde_json::Value::Object(results)
     );
 }
 

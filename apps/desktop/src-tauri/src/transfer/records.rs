@@ -1,12 +1,33 @@
 use local_first_core::discovery::DeviceInfo;
+use local_first_core::identity::format_name;
 use local_first_core::transfer::{
-    CancelReason, Failure, RejectReason, TransferEvent, TransferSide, TransferState,
+    CancelReason, Failure, ItemKind, Offer, RejectReason, TransferEvent, TransferSide,
+    TransferState,
 };
 use serde::{Serialize, Serializer};
 use uuid::Uuid;
 
-fn serialize_bytes<S: Serializer>(n: &u128, serializer: S) -> Result<S::Ok, S::Error> {
+fn serialize_bytes<S: Serializer>(
+    n: &impl std::fmt::Display,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     serializer.collect_str(n)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OfferedFile {
+    pub(crate) index: u32,
+    pub(crate) name: String,
+    #[serde(serialize_with = "serialize_bytes")]
+    pub(crate) size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingOffer {
+    pub(crate) files: Vec<OfferedFile>,
+    pub(crate) expires_at: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -111,6 +132,49 @@ pub(crate) struct TransferRecord {
     pub(crate) total_bytes: u128,
     pub(crate) state: RecordState,
     pub(crate) started_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pending: Option<PendingOffer>,
+}
+
+impl TransferRecord {
+    pub(crate) fn incoming(peer_id: &str, offer: &Offer, started_at: u64) -> Option<Self> {
+        if offer.items.is_empty() {
+            return None;
+        }
+        let mut files = Vec::with_capacity(offer.items.len());
+        let mut total_bytes = 0u128;
+        for item in &offer.items {
+            let ItemKind::File { name } = &item.kind else {
+                return None;
+            };
+            files.push(OfferedFile {
+                index: item.index,
+                name: name.clone(),
+                size: item.size,
+            });
+            total_bytes += u128::from(item.size);
+        }
+        Some(Self {
+            transfer_id: offer.transfer_id,
+            direction: Direction::Receive,
+            peer: DeviceInfo {
+                device_id: peer_id.to_owned(),
+                display_name: format_name(offer.sender_platform, peer_id),
+                platform: offer.sender_platform,
+            },
+            file_count: u32::try_from(files.len()).unwrap_or(u32::MAX),
+            first_file_name: files[0].name.clone(),
+            accepted_count: None,
+            transferred_bytes: 0,
+            total_bytes,
+            state: RecordState::Waiting,
+            started_at,
+            pending: Some(PendingOffer {
+                files,
+                expires_at: started_at.saturating_add(60_000),
+            }),
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -166,6 +230,9 @@ impl TransferSnapshot {
                 }
                 if matches!(next, RecordState::Completed) {
                     record.transferred_bytes = record.total_bytes;
+                }
+                if !matches!(next, RecordState::Waiting) {
+                    record.pending = None;
                 }
                 record.state = next;
                 Some(self.changed())
@@ -226,6 +293,7 @@ mod tests {
             total_bytes: 100,
             state: RecordState::Connecting,
             started_at: 1,
+            pending: None,
         });
         snapshot
     }
@@ -428,5 +496,86 @@ mod tests {
             })
             .unwrap();
         assert_eq!(json!(p)["transferredBytes"], "18446744073709551616");
+    }
+
+    fn verified_offer() -> (String, local_first_core::transfer::Offer) {
+        let peer_id = format!("K7QD{}", "A".repeat(48));
+        let offer = local_first_core::transfer::Offer {
+            transfer_id: Uuid::from_u128(9),
+            sender_name: "冒名".into(),
+            sender_platform: Platform::Windows,
+            items: vec![
+                local_first_core::transfer::Item {
+                    index: 7,
+                    size: u64::MAX,
+                    kind: local_first_core::transfer::ItemKind::File {
+                        name: "甲.bin".into(),
+                    },
+                },
+                local_first_core::transfer::Item {
+                    index: 2,
+                    size: 1,
+                    kind: local_first_core::transfer::ItemKind::File { name: "乙".into() },
+                },
+            ],
+        };
+        (peer_id, offer)
+    }
+
+    #[test]
+    fn verified_offer_record() {
+        let (peer_id, offer) = verified_offer();
+        let r = super::TransferRecord::incoming(&peer_id, &offer, 1_000).unwrap();
+        let j = serde_json::json!(r);
+        assert_eq!(j["peer"]["displayName"], "Windows · K7QD");
+        assert_eq!(j["peer"]["deviceId"], peer_id);
+        assert_eq!(j["totalBytes"], "18446744073709551616");
+        assert_eq!(
+            j["pending"],
+            serde_json::json!({"expiresAt":61000,"files":[
+                {"index":7,"name":"甲.bin","size":"18446744073709551615"},
+                {"index":2,"name":"乙","size":"1"}
+            ]})
+        );
+        assert!(!j.to_string().contains("冒名"));
+    }
+
+    #[test]
+    fn rejects_mixed_or_empty_offer() {
+        let (peer_id, mut offer) = verified_offer();
+        offer.items[1].kind = local_first_core::transfer::ItemKind::Text;
+        assert!(super::TransferRecord::incoming(&peer_id, &offer, 0).is_none());
+        offer.items.clear();
+        assert!(super::TransferRecord::incoming(&peer_id, &offer, 0).is_none());
+    }
+
+    #[test]
+    fn clears_pending() {
+        let (peer_id, offer) = verified_offer();
+        let incoming = super::TransferRecord::incoming(&peer_id, &offer, 1_000).unwrap();
+        for state in [
+            TransferState::Receiving,
+            TransferState::Rejected(RejectReason::Timeout),
+            TransferState::Failed(Failure::Io(std::io::Error::other("io"))),
+            TransferState::Cancelled {
+                by: TransferSide::Sender,
+                reason: CancelReason::User,
+            },
+        ] {
+            let mut snapshot = TransferSnapshot::default();
+            snapshot.records.push(incoming.clone());
+            snapshot
+                .apply(TransferEvent::State {
+                    transfer_id: incoming.transfer_id,
+                    state,
+                })
+                .unwrap();
+            assert!(json!(snapshot.records[0]).get("pending").is_none());
+        }
+        assert!(
+            json!(sending_snapshot().records[0])
+                .get("pending")
+                .is_none()
+        );
     }
 }

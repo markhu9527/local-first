@@ -29,6 +29,17 @@ export type RecordState =
         | "unknown";
     };
 
+export type OfferedFile = {
+  index: number;
+  name: string;
+  size: string;
+};
+
+export type PendingOffer = {
+  files: OfferedFile[];
+  expiresAt: number;
+};
+
 export type TransferRecord = {
   transferId: string;
   direction: TransferDirection;
@@ -40,7 +51,10 @@ export type TransferRecord = {
   totalBytes: string;
   state: RecordState;
   startedAt: number;
+  pending?: PendingOffer;
 };
+
+export type PendingReceive = TransferRecord & { pending: PendingOffer };
 
 export type TransferSnapshot = {
   sequence: number;
@@ -70,6 +84,23 @@ export function pickAndSend(deviceId: string): Promise<string | null> {
   return invoke<string | null>("transfer_pick_and_send", { deviceId });
 }
 
+export function respondToTransfer(transferId: string, indices: number[]): Promise<void> {
+  return invoke("transfer_respond", { transferId, indices });
+}
+
+export function pendingReceives(records: readonly TransferRecord[]): PendingReceive[] {
+  return records.filter(
+    (record): record is PendingReceive =>
+      record.direction === "receive" &&
+      record.state.kind === "waiting" &&
+      record.pending !== undefined,
+  );
+}
+
+export function secondsLeft(expiresAt: number, now: number): number {
+  return Math.max(0, Math.ceil((expiresAt - now) / 1000));
+}
+
 export function latestByPeer(records: readonly TransferRecord[]): Map<string, TransferRecord> {
   const latest = new Map<string, TransferRecord>();
   for (const record of records) latest.set(record.peer.deviceId, record);
@@ -83,7 +114,40 @@ function sendPercent(record: TransferRecord) {
   return percent > BigInt(100) ? 100 : Number(percent);
 }
 
+function cancelledLabel(record: TransferRecord) {
+  if (record.state.kind !== "cancelled") return undefined;
+  if (record.state.by === "local") return "已取消";
+  return record.state.reason === "shutdown" ? "对方已退出" : "对方已取消";
+}
+
 export function transferStatus(record: TransferRecord): string | undefined {
+  if (record.direction === "receive") {
+    switch (record.state.kind) {
+      case "waiting":
+        return "请求发送";
+      case "receiving":
+        return `↓ ${sendPercent(record)}%`;
+      case "completed":
+        return "已接收";
+      case "rejected":
+        return record.state.reason === "timeout" ? "已超时" : "已拒绝";
+      case "failed":
+        return {
+          decisionTimeout: "已超时",
+          storage: "保存失败",
+          peerStorage: "对方读取文件失败",
+          io: "连接中断",
+          protocol: "连接中断",
+          connect: "连接中断",
+          decisionDropped: "连接中断",
+          unknown: "连接中断",
+        }[record.state.reason];
+      case "cancelled":
+        return cancelledLabel(record);
+      default:
+        return undefined;
+    }
+  }
   if (record.direction !== "send") return undefined;
   switch (record.state.kind) {
     case "connecting":
@@ -113,8 +177,7 @@ export function transferStatus(record: TransferRecord): string | undefined {
         unknown: "连接中断",
       }[record.state.reason];
     case "cancelled":
-      if (record.state.by === "local") return "已取消";
-      return record.state.reason === "shutdown" ? "对方已退出" : "对方已取消";
+      return cancelledLabel(record);
     default:
       return undefined;
   }

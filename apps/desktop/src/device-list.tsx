@@ -89,7 +89,7 @@ function DeviceIcon({ platform }: { platform: Platform }): React.JSX.Element {
   );
 }
 
-function PinMarker({ platform }: { platform: Platform }): React.JSX.Element {
+export function PinMarker({ platform }: { platform: Platform }): React.JSX.Element {
   return (
     <span className="pin-marker">
       <DeviceIcon platform={platform} />
@@ -157,7 +157,8 @@ function useDeviceView() {
 
   useEffect(() => {
     function clearSelection(event: KeyboardEvent) {
-      if (event.key === "Escape") setView((current) => ({ ...current, selectedId: undefined }));
+      if (event.key === "Escape" && !document.querySelector("dialog[open]"))
+        setView((current) => ({ ...current, selectedId: undefined }));
     }
     document.addEventListener("keydown", clearSelection);
     return () => document.removeEventListener("keydown", clearSelection);

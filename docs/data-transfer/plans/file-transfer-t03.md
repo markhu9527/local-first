@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 实施顺序为 T02 后接 T03。保留 `transfer_pick_and_send`、发送检查和测试。只做 T03，页面只交全部序号或空列表。复选框、发送方获准序号和双桌面互传归 T04，汇总归 T05，取消操作、重发、面板与打开目录均留给后续任务。
+- 实施顺序仅依赖已通过的 T01，并复用当前基线已有的 T02 单消费者队列、快照、侧栏与独立 Core 对端。保留 `transfer_pick_and_send`、发送检查和测试。只做 T03，页面只交全部序号或空列表。复选框、发送方获准序号和双桌面互传归 T04，汇总归 T05，取消操作、重发、面板与打开目录均留给后续任务。
 - 仅文件。沿用单帧 1 MiB、文件名 1 至 255 字节、64 KiB 数据块、每笔进度至少间隔 250 毫秒。Core 保留 60 秒本端决定与 65 秒发送端等待，不改协议。
 - `transfer_snapshot`、`transfers-changed` 共享递增序号，`transfer-progress` 只传 ID 和累计字节。字节均为十进制字符串，时间为 Unix 毫秒。保持一次订阅、主窗口来源校验和原权限。
 - 文件路径不经过页面。仅启动方可设 `LOCAL_FIRST_DOWNLOAD_DIR`、`LOCAL_FIRST_IDENTITY_DIR`、`LOCAL_FIRST_TEST_PICK_FILES`。不增加插件，Core 不依赖 Tauri。
@@ -35,8 +35,8 @@
 在仓库根目录用独立 PowerShell 进程执行。首次运行 `pnpm install --frozen-lockfile` 和 `cargo fetch --locked --target x86_64-pc-windows-msvc`。按[端口说明](../../device-discovery/README.md#验证范围)，本机 1420 被排除，以下设置仅限当前进程，不改 WinNAT、系统配置或默认端口。每次“重建夹具”执行以下整段，预期两次构建退出 0 且 `$peer` 指向本轮 Core 测试程序。
 
 ```powershell
-$env:LOCAL_FIRST_TEST_DEV_PORT = '15671'
-$env:TAURI_CONFIG = '{"build":{"devUrl":"http://127.0.0.1:15671"}}'
+$env:LOCAL_FIRST_TEST_DEV_PORT = '15672'
+$env:TAURI_CONFIG = '{"build":{"devUrl":"http://127.0.0.1:15672"}}'
 $sync = 'apps/desktop/tests/discovery-sync.mjs'
 cargo build --locked -p local-first
 if ($LASTEXITCODE -ne 0) { throw 'Debug 构建失败' }
@@ -48,7 +48,7 @@ $peer = $rows | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
 if (!$peer -or !(Test-Path -LiteralPath $peer)) { throw '未找到 Core 测试程序' }
 ```
 
-执行 Debug 脚本前，在另一终端运行 `pnpm --dir apps/desktop dev --port 15671`，等 `http://127.0.0.1:15671` 就绪。`--acceptance dev` 和 `--acceptance release` 的启动顺序见 Task 4。
+执行 Debug 脚本前，在另一终端运行 `pnpm --dir apps/desktop dev --port 15672`，等 `http://127.0.0.1:15672` 就绪。`--acceptance dev` 和 `--acceptance release` 的启动顺序见 Task 4。
 
 ### Task 1: 公开按平台与设备 ID 生成展示名的函数
 

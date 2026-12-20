@@ -1,0 +1,448 @@
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use local_first_core::transfer::{Incoming, IncomingItem, Item, ItemKind};
+use uuid::Uuid;
+
+use super::download::{Cleanups, DownloadSink};
+use super::records::{OfferedFile, TransferRecord, TransferSnapshot};
+
+const EXPIRED: &str = "请求已失效";
+const BAD_INDEX: &str = "无效的文件序号";
+const SAVE_FAILED: &str = "保存失败";
+const DECIDE_FOR: Duration = Duration::from_secs(60);
+
+struct Slot {
+    incoming: Incoming,
+    deadline: Instant,
+    preparing: Option<u128>,
+}
+
+#[derive(Default)]
+pub(super) struct Inbox {
+    slots: HashMap<Uuid, Slot>,
+}
+
+impl Inbox {
+    pub(super) fn accept(
+        &mut self,
+        request: Incoming,
+        started_at: u64,
+        arrived: Instant,
+        snapshot: &mut TransferSnapshot,
+    ) -> bool {
+        let id = request.offer.transfer_id;
+        if snapshot
+            .records
+            .iter()
+            .any(|record| record.transfer_id == id)
+            || self.slots.contains_key(&id)
+        {
+            request.reject();
+            return false;
+        }
+        let Some(record) = TransferRecord::incoming(&request.peer_id, &request.offer, started_at)
+        else {
+            request.reject();
+            return false;
+        };
+        snapshot.records.push(record);
+        self.slots.insert(
+            id,
+            Slot {
+                incoming: request,
+                deadline: arrived + DECIDE_FOR,
+                preparing: None,
+            },
+        );
+        true
+    }
+
+    pub(super) fn release(&mut self, id: Uuid) {
+        self.slots.remove(&id);
+    }
+
+    pub(super) fn begin(
+        &mut self,
+        id: Uuid,
+        indices: &[u32],
+        now: Instant,
+    ) -> Result<Vec<OfferedFile>, String> {
+        let Some(slot) = self.slots.get_mut(&id) else {
+            return Err(EXPIRED.into());
+        };
+        if now >= slot.deadline || slot.preparing.is_some() {
+            return Err(EXPIRED.into());
+        }
+        let files = select(&slot.incoming.offer.items, indices)?;
+        if files.is_empty() {
+            let slot = self.slots.remove(&id).expect("答复句柄应仍在");
+            if !slot.incoming.reject() {
+                return Err(EXPIRED.into());
+            }
+            return Ok(files);
+        }
+        slot.preparing = Some(files.iter().map(|file| u128::from(file.size)).sum());
+        Ok(files)
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        id: Uuid,
+        items: io::Result<Vec<IncomingItem>>,
+        now: Instant,
+    ) -> Result<u128, String> {
+        let Some(slot) = self.slots.get_mut(&id) else {
+            return Err(EXPIRED.into());
+        };
+        let Some(total_bytes) = slot.preparing else {
+            return Err(EXPIRED.into());
+        };
+        if now >= slot.deadline {
+            return Err(EXPIRED.into());
+        }
+        let items = match items {
+            Ok(items) => items,
+            Err(_) => {
+                slot.preparing = None;
+                return Err(SAVE_FAILED.into());
+            }
+        };
+        let slot = self.slots.remove(&id).expect("答复句柄应仍在");
+        if !slot.incoming.accept(items) {
+            return Err(EXPIRED.into());
+        }
+        Ok(total_bytes)
+    }
+}
+
+pub(super) fn select(files: &[Item], indices: &[u32]) -> Result<Vec<OfferedFile>, String> {
+    let mut remaining: BTreeMap<u32, &Item> = files.iter().map(|item| (item.index, item)).collect();
+    let mut selected = Vec::with_capacity(indices.len());
+    for index in indices {
+        let Some(item) = remaining.remove(index) else {
+            return Err(BAD_INDEX.into());
+        };
+        let ItemKind::File { name } = &item.kind else {
+            return Err(BAD_INDEX.into());
+        };
+        selected.push(OfferedFile {
+            index: item.index,
+            name: name.clone(),
+            size: item.size,
+        });
+    }
+    Ok(selected)
+}
+
+pub(super) fn prepare(
+    dir: &Path,
+    id: Uuid,
+    files: Vec<OfferedFile>,
+    cleanups: Cleanups,
+) -> io::Result<Vec<IncomingItem>> {
+    std::fs::create_dir_all(dir)?;
+    let mut items = Vec::with_capacity(files.len());
+    for file in files {
+        match DownloadSink::create(dir, id, file.index, &file.name, file.size, cleanups.clone()) {
+            Ok(sink) => items.push(IncomingItem {
+                index: file.index,
+                sink: Box::new(sink),
+            }),
+            Err(error) => {
+                drop(items);
+                return Err(error);
+            }
+        }
+    }
+    Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Inbox, prepare, select};
+    use crate::transfer::download::Cleanups;
+    use crate::transfer::queue::{Job, drive};
+    use crate::transfer::records::{Direction, RecordState, TransferSnapshot};
+    use local_first_core::identity::{DeviceIdentity, Platform};
+    use local_first_core::transfer::{
+        Failure, Item, ItemKind, ListenConfig, Offer, OutgoingItem, RejectReason, TransferEvent,
+        TransferService, TransferState,
+    };
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use tokio::sync::{mpsc, oneshot};
+    use uuid::Uuid;
+
+    fn verified_offer() -> Offer {
+        Offer {
+            transfer_id: Uuid::from_u128(9),
+            sender_name: "冒名".into(),
+            sender_platform: Platform::Windows,
+            items: vec![
+                Item {
+                    index: 7,
+                    size: u64::MAX,
+                    kind: ItemKind::File {
+                        name: "甲.bin".into(),
+                    },
+                },
+                Item {
+                    index: 2,
+                    size: 1,
+                    kind: ItemKind::File { name: "乙".into() },
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn selection_is_atomic() {
+        let offer = verified_offer();
+        let files = &offer.items;
+        assert!(select(files, &[]).unwrap().is_empty());
+        assert_eq!(select(files, &[2]).unwrap()[0].index, 2);
+        assert!(select(files, &[7, 7]).is_err() && select(files, &[0]).is_err());
+    }
+
+    struct Pair {
+        _sender_dir: tempfile::TempDir,
+        _receiver_dir: tempfile::TempDir,
+        sender: TransferService,
+        receiver: TransferService,
+        events: mpsc::UnboundedReceiver<TransferEvent>,
+        target: String,
+        addr: SocketAddrV4,
+    }
+
+    impl Pair {
+        async fn start() -> Self {
+            let sender_dir = tempfile::tempdir().unwrap();
+            let receiver_dir = tempfile::tempdir().unwrap();
+            let sender_id = DeviceIdentity::load_or_create(sender_dir.path()).unwrap();
+            let receiver_id = DeviceIdentity::load_or_create(receiver_dir.path()).unwrap();
+            let (tx, events) = mpsc::unbounded_channel();
+            let listen = ListenConfig {
+                interface: Ipv4Addr::LOCALHOST,
+                port: 0,
+            };
+            let receiver = TransferService::start(
+                &tokio::runtime::Handle::current(),
+                &receiver_id,
+                listen,
+                move |event| {
+                    let _ = tx.send(event);
+                },
+            )
+            .unwrap();
+            let sender = TransferService::start(
+                &tokio::runtime::Handle::current(),
+                &sender_id,
+                listen,
+                |_| {},
+            )
+            .unwrap();
+            let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, receiver.port().get());
+            Self {
+                _sender_dir: sender_dir,
+                _receiver_dir: receiver_dir,
+                sender,
+                receiver,
+                events,
+                target: receiver_id.device_id().to_owned(),
+                addr,
+            }
+        }
+
+        async fn offer_zero(&mut self) -> local_first_core::transfer::Incoming {
+            self.sender
+                .send(
+                    &self.target,
+                    self.addr,
+                    vec![OutgoingItem {
+                        kind: ItemKind::File {
+                            name: "空.txt".into(),
+                        },
+                        size: 0,
+                        source: Box::new(tokio::io::empty()),
+                    }],
+                )
+                .await
+                .unwrap();
+            let mut waiting = None;
+            loop {
+                match self.events.recv().await.unwrap() {
+                    TransferEvent::State {
+                        transfer_id,
+                        state: TransferState::Waiting,
+                    } => waiting = Some(transfer_id),
+                    TransferEvent::Incoming(request) => {
+                        assert_eq!(waiting, Some(request.offer.transfer_id));
+                        return request;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        async fn shutdown(self) {
+            self.sender.shutdown().await.unwrap();
+            self.receiver.shutdown().await.unwrap();
+        }
+    }
+
+    async fn wait_record(snapshot: &Arc<Mutex<TransferSnapshot>>) -> TransferSnapshot {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            {
+                let current = snapshot.lock().unwrap().clone();
+                if current.records.len() == 1 {
+                    return current;
+                }
+            }
+            assert!(Instant::now() < deadline, "未登记入站记录");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn late_prepare_case(terminal: TransferState, expected: RecordState) {
+        let mut pair = Pair::start().await;
+        let request = pair.offer_zero().await;
+        let id = request.offer.transfer_id;
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let snapshot = Arc::new(Mutex::new(TransferSnapshot::default()));
+        let drive_snapshot = Arc::clone(&snapshot);
+        let driver = tokio::spawn(async move {
+            let mut inbox = Inbox::default();
+            drive(
+                rx,
+                &drive_snapshot,
+                |_: crate::transfer::send::Batch| async { unreachable!() },
+                |_| {},
+                &mut inbox,
+                || {},
+            )
+            .await;
+        });
+        tx.send(Job::Event(TransferEvent::State {
+            transfer_id: id,
+            state: TransferState::Waiting,
+        }))
+        .unwrap();
+        tx.send(Job::Incoming(request, 1_000, Instant::now()))
+            .unwrap();
+        wait_record(&snapshot).await;
+        let (reply, begun) = oneshot::channel();
+        tx.send(Job::Begin(id, vec![0], reply)).unwrap();
+        let files = begun.await.unwrap().unwrap();
+        let (dup_reply, duplicate) = oneshot::channel();
+        tx.send(Job::Begin(id, vec![0], dup_reply)).unwrap();
+        let duplicate = duplicate.await.unwrap();
+        let items = prepare(dir.path(), id, files, Cleanups::default()).unwrap();
+        tx.send(Job::Event(TransferEvent::State {
+            transfer_id: id,
+            state: terminal,
+        }))
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let (finish_reply, late_result) = oneshot::channel();
+        tx.send(Job::Finish(id, Ok(items), finish_reply)).unwrap();
+        let late_result = late_result.await.unwrap();
+        tx.send(Job::Stop).unwrap();
+        driver.await.unwrap();
+        let snapshot = snapshot.lock().unwrap().clone();
+        assert_eq!(snapshot.records.len(), 1);
+        assert!(duplicate.is_err());
+        assert!(late_result.is_err());
+        assert_eq!(snapshot.records[0].state, expected);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        pair.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn late_prepare() {
+        late_prepare_case(
+            TransferState::Rejected(RejectReason::Timeout),
+            RecordState::from_core(
+                Direction::Receive,
+                TransferState::Rejected(RejectReason::Timeout),
+            ),
+        )
+        .await;
+        late_prepare_case(
+            TransferState::Failed(Failure::Io(std::io::Error::other("io"))),
+            RecordState::from_core(
+                Direction::Receive,
+                TransferState::Failed(Failure::Io(std::io::Error::other("io"))),
+            ),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn prepare_failure_retries() {
+        let mut pair = Pair::start().await;
+        let request = pair.offer_zero().await;
+        let id = request.offer.transfer_id;
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("not-a-dir");
+        std::fs::write(&blocked, b"x").unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let snapshot = Arc::new(Mutex::new(TransferSnapshot::default()));
+        let drive_snapshot = Arc::clone(&snapshot);
+        let driver = tokio::spawn(async move {
+            let mut inbox = Inbox::default();
+            drive(
+                rx,
+                &drive_snapshot,
+                |_: crate::transfer::send::Batch| async { unreachable!() },
+                |_| {},
+                &mut inbox,
+                || {},
+            )
+            .await;
+        });
+        tx.send(Job::Incoming(request, 1_000, Instant::now()))
+            .unwrap();
+        wait_record(&snapshot).await;
+        let (reply, begun) = oneshot::channel();
+        tx.send(Job::Begin(id, vec![0], reply)).unwrap();
+        let files = begun.await.unwrap().unwrap();
+        let prepared = prepare(&blocked, id, files, Cleanups::default());
+        let (finish_reply, finished) = oneshot::channel();
+        tx.send(Job::Finish(id, prepared, finish_reply)).unwrap();
+        let result = finished.await.unwrap();
+        let current = snapshot.lock().unwrap().clone();
+        assert_eq!(result.unwrap_err(), "保存失败");
+        assert!(current.records[0].pending.is_some());
+        let (reject_reply, rejected) = oneshot::channel();
+        tx.send(Job::Begin(id, vec![], reject_reply)).unwrap();
+        rejected.await.unwrap().unwrap();
+        tx.send(Job::Stop).unwrap();
+        driver.await.unwrap();
+        pair.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn elapsed_before_finish() {
+        let mut pair = Pair::start().await;
+        let request = pair.offer_zero().await;
+        let id = request.offer.transfer_id;
+        let dir = tempfile::tempdir().unwrap();
+        let mut inbox = Inbox::default();
+        let mut snapshot = TransferSnapshot::default();
+        let arrived = Instant::now();
+        assert!(inbox.accept(request, 1_000, arrived, &mut snapshot));
+        let files = inbox.begin(id, &[0], Instant::now()).unwrap();
+        let items = prepare(dir.path(), id, files, Cleanups::default());
+        let result = inbox.finish(id, items, arrived + Duration::from_secs(60));
+        assert!(result.is_err());
+        assert_eq!(snapshot.records[0].state, RecordState::Waiting);
+        drop(inbox);
+        pair.shutdown().await;
+    }
+}

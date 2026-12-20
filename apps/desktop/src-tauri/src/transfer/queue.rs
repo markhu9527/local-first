@@ -2,16 +2,30 @@ use std::future::Future;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use local_first_core::transfer::{ItemKind, TransferEvent};
+use local_first_core::transfer::{Incoming, IncomingItem, ItemKind, TransferEvent};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use super::records::{Direction, RecordState, TransferRecord, TransferSnapshot, Update};
+use super::receive::Inbox;
+use super::records::{
+    Direction, OfferedFile, RecordState, TransferRecord, TransferSnapshot, Update,
+};
 use super::send::Batch;
 
 pub(super) enum Job {
     Start(Batch, oneshot::Sender<Result<Uuid, String>>),
+    Incoming(Incoming, u64, std::time::Instant),
+    Begin(
+        Uuid,
+        Vec<u32>,
+        oneshot::Sender<Result<Vec<OfferedFile>, String>>,
+    ),
+    Finish(
+        Uuid,
+        std::io::Result<Vec<IncomingItem>>,
+        oneshot::Sender<Result<(), String>>,
+    ),
     Event(TransferEvent),
     Stop,
 }
@@ -21,6 +35,8 @@ pub(super) async fn drive<Fut>(
     snapshot: &Mutex<TransferSnapshot>,
     submit: impl Fn(Batch) -> Fut,
     mut publish: impl FnMut(Update),
+    inbox: &mut Inbox,
+    mut attention: impl FnMut(),
 ) where
     Fut: Future<Output = Result<Uuid, String>>,
 {
@@ -53,6 +69,7 @@ pub(super) async fn drive<Fut>(
                                 total_bytes,
                                 state: RecordState::Connecting,
                                 started_at,
+                                pending: None,
                             });
                             records.changed()
                         };
@@ -64,7 +81,65 @@ pub(super) async fn drive<Fut>(
                     }
                 }
             }
+            Job::Incoming(request, started_at, arrived) => {
+                let created = {
+                    let mut records = snapshot.lock().expect("传输记录锁已损坏");
+                    inbox.accept(request, started_at, arrived, &mut records)
+                };
+                if created {
+                    let update = snapshot.lock().expect("传输记录锁已损坏").changed();
+                    publish(update);
+                    attention();
+                }
+            }
+            Job::Begin(id, indices, reply) => {
+                let result = inbox.begin(id, &indices, std::time::Instant::now());
+                if result.as_ref().is_ok_and(|files| files.is_empty()) {
+                    let update = {
+                        let mut records = snapshot.lock().expect("传输记录锁已损坏");
+                        if let Some(record) = records
+                            .records
+                            .iter_mut()
+                            .find(|record| record.transfer_id == id)
+                        {
+                            record.pending = None;
+                        }
+                        records.changed()
+                    };
+                    publish(update);
+                }
+                let _ = reply.send(result);
+            }
+            Job::Finish(id, items, reply) => {
+                let result = inbox.finish(id, items, std::time::Instant::now());
+                match result {
+                    Ok(total_bytes) => {
+                        let update = {
+                            let mut records = snapshot.lock().expect("传输记录锁已损坏");
+                            if let Some(record) = records
+                                .records
+                                .iter_mut()
+                                .find(|record| record.transfer_id == id)
+                            {
+                                record.pending = None;
+                                record.total_bytes = total_bytes;
+                            }
+                            records.changed()
+                        };
+                        publish(update);
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                    }
+                }
+            }
             Job::Event(event) => {
+                if let TransferEvent::State { transfer_id, state } = &event
+                    && !matches!(state, local_first_core::transfer::TransferState::Waiting)
+                {
+                    inbox.release(*transfer_id);
+                }
                 let update = snapshot.lock().expect("传输记录锁已损坏").apply(event);
                 if let Some(update) = update {
                     publish(update);
@@ -78,6 +153,7 @@ pub(super) async fn drive<Fut>(
 #[cfg(test)]
 mod tests {
     use super::{Job, drive};
+    use crate::transfer::receive::Inbox;
     use crate::transfer::records::TransferSnapshot;
     use crate::transfer::send::Batch;
     use local_first_core::discovery::DeviceInfo;
@@ -121,6 +197,7 @@ mod tests {
         let id = Uuid::from_u128(1);
         let mut updates = Vec::new();
         let submit_tx = tx.clone();
+        let mut inbox = Inbox::default();
         tokio::time::timeout(
             Duration::from_secs(2),
             drive(
@@ -164,6 +241,8 @@ mod tests {
                     assert!(snapshot.try_lock().is_ok());
                     updates.push(json!(update));
                 },
+                &mut inbox,
+                || {},
             ),
         )
         .await
@@ -188,6 +267,7 @@ mod tests {
         tx.send(Job::Start(batch(), reply)).unwrap();
         let submit_tx = tx.clone();
         let mut updates = Vec::new();
+        let mut inbox = Inbox::default();
         tokio::time::timeout(
             Duration::from_secs(2),
             drive(
@@ -206,6 +286,8 @@ mod tests {
                     assert!(snapshot.try_lock().is_ok());
                     updates.push(json!(update));
                 },
+                &mut inbox,
+                || {},
             ),
         )
         .await

@@ -280,13 +280,64 @@ export async function assertFileDrag(
   await cleared();
   await noSend();
 
+  const hitAt = (point) =>
+    cdp.evaluate(`(() => {
+      const hit = document.elementFromPoint(${point.x}, ${point.y});
+      return hit?.closest("[data-device-id]")?.getAttribute("data-device-id") ?? null;
+    })()`);
+  const listMetrics = () =>
+    cdp.evaluate(`(() => {
+      const list = document.querySelector("#sidebar-devices");
+      return {
+        scrollTop: list?.scrollTop ?? null,
+        scrollHeight: list?.scrollHeight ?? null,
+        clientHeight: list?.clientHeight ?? null,
+      };
+    })()`);
+
   await restoreChrome();
+  await cdp.command("Emulation.setDeviceMetricsOverride", {
+    width: 800,
+    height: 900,
+    deviceScaleFactor: 1,
+    mobile: false,
+  });
+  await twoFrames(cdp);
+  await publish(peers);
   const lastPoint = await pointOf(`.device-row[data-device-id="${c.deviceId}"]`);
+  assert.ok(lastPoint, "last device row");
+  const beforeMetrics = await listMetrics();
+  assert.equal(beforeMetrics.scrollHeight <= beforeMetrics.clientHeight, true);
+  assert.equal(await hitAt(lastPoint), c.deviceId);
   await publish(peers.slice(0, 8));
+  const afterMetrics = await listMetrics();
+  assert.equal(afterMetrics.scrollTop, 0);
+  assert.equal(await hitAt(lastPoint), null);
   await dispatch(detail("enter", lastPoint));
   await dispatch(detail("drop", lastPoint, { dropId: 54 }));
   assert.equal((await dragState()).alert, "请把文件拖到设备上");
   await cleared();
+  await noSend();
+  await cdp.command("Emulation.clearDeviceMetricsOverride");
+  await twoFrames(cdp);
+
+  await restoreChrome();
+  await publish(peers);
+  await cdp.evaluate(
+    `document.querySelector('.device-row[data-device-id="${c.deviceId}"]')?.scrollIntoView({ block: "nearest" })`,
+  );
+  await twoFrames(cdp);
+  const vanishedPoint = await pointOf(`.device-row[data-device-id="${c.deviceId}"]`);
+  assert.equal(await hitAt(vanishedPoint), c.deviceId);
+  await dispatch(detail("enter", vanishedPoint));
+  await dispatch(detail("over", vanishedPoint));
+  await publish(peers.slice(0, 8));
+  const slidId = await hitAt(vanishedPoint);
+  assert.ok(slidId && slidId !== c.deviceId, "removed row slot is occupied after scroll rebound");
+  const beforeVanish = (await readProbe(cdp)).drops.length;
+  await dispatch(detail("drop", vanishedPoint, { dropId: 56 }));
+  assert.equal((await dragState()).alert, "请把文件拖到设备上");
+  assert.equal((await readProbe(cdp)).drops.length, beforeVanish);
   await noSend();
 
   await restoreChrome();
@@ -303,6 +354,32 @@ export async function assertFileDrag(
   await cleared();
   await noSend();
   await cdp.evaluate(`document.querySelector("#t06-drop-dialog")?.remove()`);
+
+  await restoreChrome();
+  await publish(peers);
+  await cdp.evaluate(
+    `document.querySelector('.device-row[data-device-id="${c.deviceId}"]')?.scrollIntoView({ block: "nearest" })`,
+  );
+  await twoFrames(cdp);
+  const vanishAgain = await pointOf(`.device-row[data-device-id="${c.deviceId}"]`);
+  await dispatch(detail("enter", vanishAgain));
+  await dispatch(detail("over", vanishAgain));
+  await publish(peers.slice(0, 8));
+  const movedId = await hitAt(vanishAgain);
+  assert.ok(movedId && movedId !== c.deviceId);
+  const movedPoint = await pointOf(`.device-row[data-device-id="${movedId}"]`);
+  const beforeMove = (await readProbe(cdp)).drops.length;
+  await dispatch(detail("enter", movedPoint));
+  await dispatch(detail("over", movedPoint));
+  await dispatch(detail("drop", movedPoint, { dropId: 57 }));
+  const moved = await until(async () => {
+    const probe = await readProbe(cdp);
+    return probe.drops.length === beforeMove + 1 &&
+      (probe.drops.at(-1).result !== undefined || probe.drops.at(-1).error !== undefined)
+      ? probe
+      : undefined;
+  }, "intentional move drop");
+  assert.deepEqual(moved.drops.at(-1).args, { dropId: 57, deviceId: movedId });
 
   const viewports = [
     [800, 540],

@@ -46,16 +46,19 @@ export function useFileDrag(
 ): DragView | undefined {
   const [view, setView] = useState<DragView>();
   const last = useRef<{ x: number; y: number } | undefined>(undefined);
+  const hoverTarget = useRef<string | undefined>(undefined);
   const viewRef = useRef(view);
   viewRef.current = view;
 
   const applyHover = useEffectEvent((detail: FileDrag) => {
     last.current = { x: detail.x, y: detail.y };
     if (blocked() || detail.fileCount <= 0) {
+      hoverTarget.current = undefined;
       setView(undefined);
       return;
     }
     const hit = detail.hasFolder ? undefined : hitDevice(detail.x, detail.y, peers);
+    hoverTarget.current = hit?.deviceId;
     const next = {
       fileCount: detail.fileCount,
       hasFolder: detail.hasFolder,
@@ -69,6 +72,7 @@ export function useFileDrag(
     if (!detail) return;
     if (detail.phase === "leave" || blocked() || detail.fileCount <= 0) {
       last.current = undefined;
+      hoverTarget.current = undefined;
       setView(undefined);
       return;
     }
@@ -79,10 +83,20 @@ export function useFileDrag(
     if (detail.phase !== "drop") return;
     const point = { x: detail.x, y: detail.y };
     const hit = detail.hasFolder ? undefined : hitDevice(point.x, point.y, peers);
+    const previousTarget = hoverTarget.current;
+    const previousPoint = last.current;
+    const unmoved = !!previousPoint && previousPoint.x === point.x && previousPoint.y === point.y;
+    const previousGone =
+      !!previousTarget && !peers.some((peer) => peer.deviceId === previousTarget);
     last.current = undefined;
+    hoverTarget.current = undefined;
     setView(undefined);
     if (detail.hasFolder) {
       report(folderHint);
+      return;
+    }
+    if (unmoved && previousGone) {
+      report(missHint);
       return;
     }
     if (!hit) {
@@ -108,6 +122,11 @@ export function useFileDrag(
     const current = viewRef.current;
     const point = last.current;
     if (!current || !point || current.hasFolder) return;
+    if (hoverTarget.current && !peers.some((peer) => peer.deviceId === hoverTarget.current)) {
+      const next = { ...current, targetId: undefined };
+      if (!sameView(current, next)) setView(next);
+      return;
+    }
     const hit = hitDevice(point.x, point.y, peers);
     const next = { ...current, targetId: hit?.deviceId };
     if (!sameView(current, next)) setView(next);

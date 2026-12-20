@@ -175,6 +175,16 @@ impl TransferRecord {
             }),
         })
     }
+
+    pub(super) fn can_cancel(&self) -> bool {
+        matches!(
+            (self.direction, &self.state),
+            (
+                Direction::Send,
+                RecordState::Connecting | RecordState::Waiting | RecordState::Sending
+            ) | (Direction::Receive, RecordState::Receiving)
+        )
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -263,7 +273,7 @@ impl TransferSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::{Direction, RecordState, TransferSnapshot, Update};
+    use super::{CancelBy, Direction, FailReason, RecordState, TransferSnapshot, Update};
     use local_first_core::discovery::DeviceInfo;
     use local_first_core::identity::Platform;
     use local_first_core::transfer::{
@@ -538,6 +548,68 @@ mod tests {
             ]})
         );
         assert!(!j.to_string().contains("冒名"));
+    }
+
+    #[test]
+    fn cancel_scope() {
+        let states = [
+            RecordState::Connecting,
+            RecordState::Waiting,
+            RecordState::Sending,
+            RecordState::Receiving,
+            RecordState::Completed,
+            RecordState::Rejected {
+                reason: RejectReason::Declined,
+            },
+            RecordState::Cancelled {
+                by: CancelBy::Local,
+                reason: CancelReason::User,
+            },
+            RecordState::Failed {
+                reason: FailReason::Io,
+            },
+        ];
+        for direction in [Direction::Send, Direction::Receive] {
+            for state in &states {
+                let mut record = sending_snapshot().records.remove(0);
+                record.direction = direction;
+                record.state = state.clone();
+                let allowed = matches!(
+                    (direction, state),
+                    (
+                        Direction::Send,
+                        RecordState::Connecting | RecordState::Waiting | RecordState::Sending
+                    ) | (Direction::Receive, RecordState::Receiving)
+                );
+                assert_eq!(record.can_cancel(), allowed);
+            }
+        }
+        let mut s = sending_snapshot();
+        s.records[0].state = RecordState::Sending;
+        s.records[0].transferred_bytes = 100;
+        s.records[0].total_bytes = 100;
+        assert!(s.records[0].can_cancel());
+        let cancelled = TransferEvent::State {
+            transfer_id: Uuid::from_u128(1),
+            state: TransferState::Cancelled {
+                by: TransferSide::Sender,
+                reason: CancelReason::User,
+            },
+        };
+        assert!(matches!(s.apply(cancelled), Some(Update::Changed(_))));
+        let ended = s.clone();
+        assert!(!s.records[0].can_cancel());
+        let late_completed = TransferEvent::State {
+            transfer_id: Uuid::from_u128(1),
+            state: TransferState::Completed,
+        };
+        let late_progress = TransferEvent::Progress {
+            transfer_id: Uuid::from_u128(1),
+            transferred_bytes: 100,
+            total_bytes: 100,
+        };
+        assert!(s.apply(late_completed).is_none() && s.apply(late_progress).is_none());
+        assert_eq!(s, ended);
     }
 
     #[test]

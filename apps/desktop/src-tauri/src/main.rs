@@ -19,7 +19,8 @@ fn main() {
             discovery::discovery_retry,
             transfer::transfer_snapshot,
             transfer::transfer_pick_and_send,
-            transfer::transfer_respond
+            transfer::transfer_respond,
+            transfer::transfer_cancel
         ])
         .build(tauri::generate_context!())
         .expect("无法启动 Local First")

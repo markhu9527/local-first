@@ -1,0 +1,87 @@
+.workbench[data-drag="files"] .radar-plot {
+  background: color-mix(in srgb, var(--selected) 45%, transparent);
+}
+.workbench[data-drag="files"] .peers .pin-marker,
+.workbench[data-drag="files"] .device-row {
+  border-style: dashed;
+  border-color: var(--selected-line);
+}
+.workbench[data-drag] .peers .pin[data-drop-target] .pin-marker {
+  transform: scale(1.14);
+  border: 2px solid var(--accent);
+  background: var(--selected);
+}
+.workbench[data-drag] .device-row[data-drop-target] {
+  border: 1px solid var(--accent);
+  background: var(--selected);
+}
+.workbench[data-drag="folder"] .peers .pin,
+.workbench[data-drag="folder"] .device-row {
+  opacity: 0.45;
+}
+.drop-hint {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  max-width: calc(100% - 24px);
+  padding: 5px 12px;
+  border: 1px solid var(--selected-line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--accent-ink);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  box-shadow: var(--pin-shadow);
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+.drop-hint[data-tone="danger"] {
+  border-color: var(--danger);
+  color: var(--danger);
+  white-space: normal;
+  text-align: center;
+}
+.drop-tip {
+  position: absolute;
+  bottom: calc(100% + 14px);
+  left: 50%;
+  z-index: 4;
+  max-width: min(220px, 70vw);
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: var(--ink);
+  color: var(--window);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: normal;
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+.drop-tip::after {
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  border: 5px solid transparent;
+  border-top-color: var(--ink);
+  content: "";
+  transform: translateX(-50%);
+}
+.workbench[data-collapsed="true"][data-drag] .sidebar-devices {
+  overflow: auto;
+}
+.workbench[data-collapsed="true"][data-drag] .device-row {
+  justify-content: center;
+  padding-inline: 4px;
+}
+.workbench[data-collapsed="true"][data-drag] .device-row .row-text {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}

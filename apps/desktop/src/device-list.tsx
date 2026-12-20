@@ -8,6 +8,7 @@ import {
   retryDiscovery,
   subscribeDiscovery,
 } from "@/discovery";
+import { useFileDrag } from "@/file-drag";
 import {
   latestByPeer,
   pickAndSend,
@@ -16,6 +17,7 @@ import {
   transferStatus,
   type TransferRecord,
 } from "@/transfer";
+import "./file-drag.css";
 
 const statusLabels = {
   starting: "正在启动发现服务",
@@ -109,29 +111,34 @@ type PeerButtonProps = {
   selected: boolean;
   pin?: boolean;
   transfer?: TransferRecord;
+  dropCount?: number;
   onClick: () => void;
 };
 
-function PeerButton({ peer, selected, pin, transfer, onClick }: PeerButtonProps) {
+function PeerButton({ peer, selected, pin, transfer, dropCount, onClick }: PeerButtonProps) {
   const status = transfer ? transferStatus(transfer) : undefined;
+  const dropHint = dropCount ? `松开发送 ${dropCount} 个文件` : undefined;
   return (
     <button
       type="button"
       className={pin ? "pin" : "device-row"}
+      data-device-id={peer.deviceId}
+      data-drop-target={dropCount ? "" : undefined}
       aria-pressed={selected}
       aria-description={`${platforms[peer.platform].label}，在线`}
       title={peer.displayName}
       onClick={onClick}
     >
+      {pin && dropCount ? <span className="drop-tip">松开发送给 {peer.displayName}</span> : null}
       {pin ? <PinMarker platform={peer.platform} /> : <DeviceIcon platform={peer.platform} />}
       {pin ? (
         <span className="device-name">{peer.displayName}</span>
       ) : (
         <span className="row-text">
           <span className="device-name">{peer.displayName}</span>
-          {status && (
-            <span className="row-status" data-kind={transfer?.state.kind}>
-              {status}
+          {(dropHint || status) && (
+            <span className="row-status" data-kind={dropHint ? undefined : transfer?.state.kind}>
+              {dropHint ?? status}
             </span>
           )}
         </span>
@@ -195,11 +202,20 @@ function useDeviceView() {
     }));
   }
 
+  function selectPeer(id: string) {
+    setView((current) => {
+      const peers = onlinePeers(current.snapshot);
+      const index = peers.findIndex((peer) => peer.deviceId === id);
+      if (index < 0) return current;
+      return { ...current, selectedId: id, page: Math.floor(index / pinsPerPage) };
+    });
+  }
+
   function showPage(page: number) {
     setView((current) => ({ ...current, page, selectedId: undefined }));
   }
 
-  return { view, togglePeer, showPage, handleRetry, retrying, retryError };
+  return { view, togglePeer, selectPeer, showPage, handleRetry, retrying, retryError };
 }
 
 function revealRow(row: HTMLLIElement | null) {
@@ -243,7 +259,8 @@ function SendIcon() {
 }
 
 export function DeviceList({ records }: { records: readonly TransferRecord[] }) {
-  const { view, togglePeer, showPage, handleRetry, retrying, retryError } = useDeviceView();
+  const { view, togglePeer, selectPeer, showPage, handleRetry, retrying, retryError } =
+    useDeviceView();
   const latest = latestByPeer(records);
   const retryIds = retryIdsByPeer(records);
   const { snapshot, selectedId, page, readError } = view;
@@ -258,8 +275,13 @@ export function DeviceList({ records }: { records: readonly TransferRecord[] }) 
   const failed = !!readError || status?.kind === "failed";
   const running = status?.kind === "running";
   const peers = onlinePeers(snapshot);
+  const drag = useFileDrag(peers, selectPeer, setSendError);
   const pageCount = Math.ceil(peers.length / pinsPerPage);
-  const start = page * pinsPerPage;
+  const targetIndex = drag?.targetId
+    ? peers.findIndex((peer) => peer.deviceId === drag.targetId)
+    : -1;
+  const shownPage = targetIndex >= 0 ? Math.floor(targetIndex / pinsPerPage) : page;
+  const start = shownPage * pinsPerPage;
   const pins = peers.slice(start, start + pinsPerPage);
   const empty = running && peers.length === 0;
   const errorMessage = status?.kind === "failed" ? status.message : readError;
@@ -298,7 +320,11 @@ export function DeviceList({ records }: { records: readonly TransferRecord[] }) 
   }
 
   return (
-    <div className="workbench" data-collapsed={collapsed}>
+    <div
+      className="workbench"
+      data-collapsed={collapsed}
+      data-drag={drag ? (drag.hasFolder ? "folder" : "files") : undefined}
+    >
       <aside className="sidebar" aria-label="设备侧栏">
         <div className="sidebar-header">
           <button
@@ -316,7 +342,7 @@ export function DeviceList({ records }: { records: readonly TransferRecord[] }) 
             在线设备 {running && <span className="count">{peers.length}</span>}
           </h2>
         </div>
-        <div className="sidebar-devices" id="sidebar-devices" hidden={collapsed}>
+        <div className="sidebar-devices" id="sidebar-devices" hidden={collapsed && !drag}>
           {empty && <p className="sidebar-empty">暂无在线设备</p>}
           {peers.length > 0 && (
             <ul className="device-list" aria-label="在线设备">
@@ -331,9 +357,14 @@ export function DeviceList({ records }: { records: readonly TransferRecord[] }) 
                       peer={peer}
                       selected={peer.deviceId === selectedId}
                       transfer={latest.get(peer.deviceId)}
+                      dropCount={
+                        drag && !drag.hasFolder && drag.targetId === peer.deviceId
+                          ? drag.fileCount
+                          : undefined
+                      }
                       onClick={() => togglePeer(peer.deviceId, Math.floor(index / pinsPerPage))}
                     />
-                    {ids?.length ? (
+                    {!collapsed && ids?.length ? (
                       <button
                         className="row-action"
                         type="button"
@@ -380,6 +411,13 @@ export function DeviceList({ records }: { records: readonly TransferRecord[] }) 
           )}
         </header>
         <section className="radar-plot" aria-label="设备扫描图">
+          {drag && (
+            <div className="drop-hint" data-tone={drag.hasFolder ? "danger" : undefined}>
+              {drag.hasFolder
+                ? "暂不支持发送文件夹，请只拖入文件"
+                : `拖到设备上发送 ${drag.fileCount} 个文件`}
+            </div>
+          )}
           <div className="radar-field" data-paged={pageCount > 1}>
             <div className="rings" aria-hidden="true">
               <span className="radar-ring" />
@@ -402,7 +440,12 @@ export function DeviceList({ records }: { records: readonly TransferRecord[] }) 
                   pin
                   peer={peer}
                   selected={peer.deviceId === selectedId}
-                  onClick={() => togglePeer(peer.deviceId, page)}
+                  dropCount={
+                    drag && !drag.hasFolder && drag.targetId === peer.deviceId
+                      ? drag.fileCount
+                      : undefined
+                  }
+                  onClick={() => togglePeer(peer.deviceId, shownPage)}
                 />
               ))}
             </fieldset>
@@ -417,7 +460,7 @@ export function DeviceList({ records }: { records: readonly TransferRecord[] }) 
               >
                 ‹
               </button>
-              {page + 1} / {pageCount}
+              {shownPage + 1} / {pageCount}
               <button
                 type="button"
                 aria-label="下一页"

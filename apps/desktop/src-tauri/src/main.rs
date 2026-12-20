@@ -13,6 +13,8 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(discovery::setup)
+        .manage(transfer::drag::DragState::default())
+        .on_window_event(transfer::drag::on_window_event)
         .invoke_handler(tauri::generate_handler![
             core_version,
             discovery::discovery_snapshot,
@@ -20,7 +22,8 @@ fn main() {
             transfer::transfer_snapshot,
             transfer::transfer_pick_and_send,
             transfer::transfer_respond,
-            transfer::transfer_retry
+            transfer::transfer_retry,
+            transfer::drag::transfer_send_drop
         ])
         .build(tauri::generate_context!())
         .expect("无法启动 Local First")

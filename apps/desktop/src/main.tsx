@@ -23,7 +23,7 @@ function App() {
       <header className="titlebar" data-tauri-drag-region="deep">
         <div className="brand">
           <img src={logo} alt="" width="24" height="24" draggable={false} />
-          Local First
+          <span>Local First</span>
         </div>
         <TransferPanel records={transfers?.records ?? []} progress={panel} />
         <button

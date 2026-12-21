@@ -751,7 +751,7 @@ button:focus-visible {
   .theme-button {
     margin-right: 8px;
   }
-  .transfers-button {
+  .transfers-anchor {
     margin-right: 6px;
   }
   .window-button {
@@ -816,6 +816,16 @@ button:focus-visible {
   }
   .peers .pin:nth-child(3):last-child {
     left: 66%;
+  }
+}
+@media (max-width: 420px) {
+  .brand span {
+    display: none;
+  }
+  .transfers-button,
+  .theme-button {
+    gap: 4px;
+    padding-inline: 6px;
   }
 }
 @media (max-width: 500px), (max-height: 470px) {

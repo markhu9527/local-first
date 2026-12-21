@@ -170,13 +170,55 @@ async function readPanel(cdp) {
 }
 
 async function openPanel(cdp, twoFrames) {
-  const open = await cdp.evaluate(
-    `document.querySelector(".transfers-button")?.getAttribute("aria-expanded") === "true"`,
-  );
-  if (!open) {
-    await cdp.evaluate(`document.querySelector(".transfers-button")?.click()`);
-    await twoFrames(cdp);
+  const point = await cdp.evaluate(`(() => {
+    const button = document.querySelector(".transfers-button");
+    if (button.getAttribute("aria-expanded") === "true") return null;
+    const { x, y, width, height } = button.getBoundingClientRect();
+    return { x: x + width / 2, y: y + height / 2 };
+  })()`);
+  if (!point) return;
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await cdp.command("Input.dispatchMouseEvent", {
+      type,
+      ...point,
+      button: "left",
+      clickCount: 1,
+    });
   }
+  await twoFrames(cdp);
+}
+
+async function assertPanelLayout(cdp, { scrollable }) {
+  const layout = await cdp.evaluate(`(() => {
+    const panel = document.querySelector(".transfer-panel");
+    const body = panel.querySelector(".transfer-panel-body");
+    const header = document.querySelector(".titlebar").getBoundingClientRect();
+    const close = document.querySelector(".window-close").getBoundingClientRect();
+    const hit = (element) => {
+      const { x, y, width, height } = element.getBoundingClientRect();
+      return element.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+    };
+    return {
+      width: innerWidth,
+      height: innerHeight,
+      theme: document.querySelector(".app").dataset.theme,
+      box: panel.getBoundingClientRect().toJSON(),
+      headerFits: header.height === 40 && close.right <= innerWidth + 1,
+      bodyHeight: body.clientHeight,
+      bodyVisible: hit(body),
+      footerVisible: hit(panel.querySelector("[data-act=clear-ended]")),
+      scroll: body.scrollHeight > body.clientHeight,
+    };
+  })()`);
+  const { box, width, height } = layout;
+  const detail = JSON.stringify(layout);
+  assert.ok(box.left >= 7 && box.right <= width - 7 && box.bottom <= height - 7, detail);
+  assert.ok(Math.abs(box.width - Math.min(340, width - 16)) < 1, detail);
+  assert.ok(
+    layout.headerFits && layout.bodyHeight > 0 && layout.bodyVisible && layout.footerVisible,
+    detail,
+  );
+  assert.equal(layout.scroll, scrollable, detail);
 }
 
 async function panelFrames(fixture, tools) {
@@ -198,6 +240,7 @@ async function panelFrames(fixture, tools) {
   }, "first transfer snapshot");
 
   await openPanel(cdp, twoFrames);
+  await assertPanelLayout(cdp, { scrollable: false });
   const empty = await readPanel(cdp);
   assert.deepEqual(
     [empty.text, empty.clearDisabled, empty.count, empty.dash],
@@ -352,6 +395,7 @@ async function panelFocusAndBounds(fixture, tools) {
   try {
     for (const [width, height] of [
       [800, 540],
+      [540, 400],
       [320, 400],
     ]) {
       await cdp.command("Emulation.setDeviceMetricsOverride", {
@@ -368,31 +412,7 @@ async function panelFocusAndBounds(fixture, tools) {
           await twoFrames(cdp);
         }
         await openPanel(cdp, twoFrames);
-        const layout = await cdp.evaluate(`(() => {
-          const panel = document.querySelector(".transfer-panel");
-          const header = document.querySelector(".titlebar");
-          const body = panel?.querySelector(".transfer-panel-body");
-          const footer = panel?.querySelector("footer");
-          const box = panel?.getBoundingClientRect();
-          const headerBox = header?.getBoundingClientRect();
-          const footerBox = footer?.getBoundingClientRect();
-          return {
-            left: box?.left ?? -1,
-            right: box?.right ?? 0,
-            bottom: box?.bottom ?? 0,
-            headerFits: !!headerBox && headerBox.right <= ${width} + 1 && headerBox.height === 40,
-            scroll: !!body && body.scrollHeight > body.clientHeight,
-            footerVisible: !!footerBox && footerBox.bottom <= ${height} + 1 && footerBox.height > 0,
-          };
-        })()`);
-        assert.ok(
-          layout.left >= 7 && layout.right <= width - 7 && layout.bottom <= height - 7,
-          JSON.stringify({ width, height, theme, layout }),
-        );
-        assert.ok(
-          layout.headerFits && layout.scroll && layout.footerVisible,
-          JSON.stringify({ width, height, theme, layout }),
-        );
+        await assertPanelLayout(cdp, { scrollable: true });
       }
     }
   } finally {

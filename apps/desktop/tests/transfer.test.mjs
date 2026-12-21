@@ -324,21 +324,33 @@ test("receiveQueue", () => {
 });
 
 test("choiceUsesOriginalIndices", () => {
-  const files = [7, 2, 90].map((index) => ({ index, name: "同名.bin", size: "0" }));
+  const files = [
+    { index: 7, name: "同名.bin", size: "9007199254740993" },
+    { index: 2, name: "同名.bin", size: "8" },
+    { index: 90, name: "同名.bin", size: "2" },
+  ];
   const choose = (...ids) => receiveChoice(files, new Set(ids));
   assert.deepEqual(choose(2, 90, 7), {
     indices: [7, 2, 90],
+    selectedBytes: "9007199254741003",
     all: true,
     mixed: false,
     label: "接收",
   });
   assert.deepEqual(choose(90, 7), {
     indices: [7, 90],
+    selectedBytes: "9007199254740995",
     all: false,
     mixed: true,
     label: "接收 2 个",
   });
-  assert.deepEqual(choose(), { indices: [], all: false, mixed: false, label: "接收" });
+  assert.deepEqual(choose(), {
+    indices: [],
+    selectedBytes: "0",
+    all: false,
+    mixed: false,
+    label: "接收",
+  });
 });
 
 test("respondUsesIndices", async () => {

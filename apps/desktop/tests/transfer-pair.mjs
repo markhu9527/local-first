@@ -132,7 +132,7 @@ async function runPairTransfer(from, to, until, indices) {
   const title = await to.cdp.evaluate(
     `document.querySelector("#dialog-title")?.textContent.trim()`,
   );
-  assert.match(title, new RegExp(`^Windows · ${from.device.deviceId.slice(0, 4)} 想发送 `));
+  assert.equal(title, `来自 Windows · ${from.device.deviceId.slice(0, 4)}`);
 
   const full = indices.length === from.files.length;
   if (full) {
@@ -162,7 +162,7 @@ async function runPairTransfer(from, to, until, indices) {
       initialChoice.acceptText,
       initialChoice.acceptDisabled,
     ];
-    assert.deepEqual(initial, [true, false, "已选 3 / 3", "接收", false]);
+    assert.deepEqual(initial, [true, false, "已选 3/3 · 1.0 MiB", "接收", false]);
     await to.cdp.evaluate(`document.querySelector(".receive-all input")?.click()`);
     const noneChoice = await waitChoice(
       to.cdp,
@@ -177,7 +177,7 @@ async function runPairTransfer(from, to, until, indices) {
       noneChoice.acceptText,
       noneChoice.acceptDisabled,
     ];
-    assert.deepEqual(none, [false, false, "已选 0 / 3", "接收", true]);
+    assert.deepEqual(none, [false, false, "已选 0/3 · 0 B", "接收", true]);
     await to.cdp.evaluate(`document.querySelector("dialog[open] .send-button")?.click()`);
     const afterDisabledClick = (
       await to.cdp.evaluate(`window.__TAURI_INTERNALS__.invoke("transfer_snapshot")`)
@@ -215,7 +215,7 @@ async function runPairTransfer(from, to, until, indices) {
       partialChoice.acceptText,
       partialChoice.acceptDisabled,
     ];
-    assert.deepEqual(partial, [false, true, "已选 2 / 3", "接收 2 个", false]);
+    assert.deepEqual(partial, [false, true, "已选 2/3 · 64.0 KiB", "接收 2 个", false]);
     assert.deepEqual(partialChoice.rows, [true, false, true]);
     await to.cdp.evaluate(`document.querySelector("dialog[open] .send-button")?.click()`);
   }

@@ -147,15 +147,19 @@ export function respondToTransfer(transferId: string, indices: number[]): Promis
   return invoke("transfer_respond", { transferId, indices });
 }
 
-export function receiveChoice(
-  files: readonly OfferedFile[],
-  selected: ReadonlySet<number>,
-): { indices: number[]; all: boolean; mixed: boolean; label: string } {
-  const indices = files.filter((file) => selected.has(file.index)).map((file) => file.index);
+export function receiveChoice(files: readonly OfferedFile[], selected: ReadonlySet<number>) {
+  const indices: number[] = [];
+  let selectedBytes = BigInt(0);
+  for (const file of files) {
+    if (!selected.has(file.index)) continue;
+    indices.push(file.index);
+    selectedBytes += BigInt(file.size);
+  }
   const all = files.length > 0 && indices.length === files.length;
   const mixed = indices.length > 0 && indices.length < files.length;
   return {
     indices,
+    selectedBytes: selectedBytes.toString(),
     all,
     mixed,
     label: mixed ? `接收 ${indices.length} 个` : "接收",

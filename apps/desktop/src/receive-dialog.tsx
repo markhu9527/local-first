@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { PinMarker } from "@/device-list";
 import {
   pendingReceives,
@@ -26,28 +26,37 @@ export function formatSize(bytes: string): string {
   return `${value}.${frac} ${units[unit]}`;
 }
 
-function ReceivePrompt({
-  head,
-  queued,
-  left,
-}: {
-  head: PendingReceive;
-  queued: number;
-  left: number;
-}): React.JSX.Element {
+function FileName({ name }: { name: string }) {
+  // 给扩展名和末尾的版本号留出空间，只省略前半段中放不下的部分。
+  const chars = Array.from(name);
+  const dot = chars.lastIndexOf(".");
+  const split = Math.max(0, dot > 0 ? dot - 3 : chars.length - 6, chars.length - 12);
+  return (
+    <span className="name" title={name}>
+      <span className="file-stem">{chars.slice(0, split).join("")}</span>
+      <span className="file-tail">{chars.slice(split).join("")}</span>
+    </span>
+  );
+}
+
+function ReceivePrompt({ head, queued }: { head: PendingReceive; queued: number }) {
+  const { files, expiresAt } = head.pending;
+  const multiple = files.length > 1;
+  const FileRow = multiple ? "label" : "div";
   const dialogRef = useRef<HTMLDialogElement>(null);
   const allRef = useRef<HTMLInputElement>(null);
   const busyId = useRef<string | undefined>(undefined);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | undefined>(undefined);
-  const [selected, setSelected] = useState(
-    () => new Set(head.pending.files.map((file) => file.index)),
-  );
-  const choice = receiveChoice(head.pending.files, selected);
-  const total = head.pending.files
-    .reduce((sum, file) => sum + BigInt(file.size), BigInt(0))
-    .toString();
+  const [selected, setSelected] = useState(() => new Set(files.map((file) => file.index)));
+  const choice = useMemo(() => receiveChoice(files, selected), [files, selected]);
+  const [left, setLeft] = useState(() => secondsLeft(expiresAt, Date.now()));
   const locked = busy || left === 0;
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setLeft(secondsLeft(expiresAt, Date.now())), 250);
+    return () => window.clearInterval(timer);
+  }, [expiresAt]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -81,7 +90,7 @@ function ReceivePrompt({
 
   function toggleAll() {
     if (locked) return;
-    setSelected(choice.all ? new Set() : new Set(head.pending.files.map((file) => file.index)));
+    setSelected(choice.all ? new Set() : new Set(files.map((file) => file.index)));
   }
 
   function toggleFile(index: number) {
@@ -99,42 +108,57 @@ function ReceivePrompt({
       ref={dialogRef}
       className="receive-dialog"
       aria-labelledby="dialog-title"
+      aria-describedby={multiple ? "receive-total" : "receive-files"}
       onCancel={(event) => event.preventDefault()}
     >
       <div className="dialog-head">
         <PinMarker platform={head.peer.platform} />
-        <strong id="dialog-title">
-          {head.peer.displayName} 想发送 {head.pending.files.length} 个文件
-        </strong>
-        {queued > 0 && <span className="receive-queue">另有 {queued} 个请求等待</span>}
-        <span>共 {formatSize(total)}</span>
+        <div className="receive-source">
+          <strong id="dialog-title">来自 {head.peer.displayName}</strong>
+          {(multiple || queued > 0) && (
+            <div className="receive-meta">
+              {multiple && (
+                <span id="receive-total">
+                  {files.length} 个文件 · {formatSize(head.totalBytes)}
+                </span>
+              )}
+              {queued > 0 && <span className="receive-queue">另有 {queued} 笔排队</span>}
+            </div>
+          )}
+        </div>
       </div>
-      <div className="file-list">
-        <label className="receive-all">
-          <input
-            ref={allRef}
-            type="checkbox"
-            checked={choice.all}
-            disabled={locked}
-            onChange={toggleAll}
-          />
-          <span className="name">全选</span>
-          <span className="size">
-            已选 {choice.indices.length} / {head.pending.files.length}
-          </span>
-        </label>
-        {head.pending.files.map((file) => (
-          <label className="receive-file" key={file.index}>
+      <div className="receive-files" id="receive-files">
+        {multiple && (
+          <label className="receive-all">
             <input
+              ref={allRef}
               type="checkbox"
-              checked={selected.has(file.index)}
+              checked={choice.all}
               disabled={locked}
-              onChange={() => toggleFile(file.index)}
+              onChange={toggleAll}
             />
-            <span className="name">{file.name}</span>
-            <span className="size">{formatSize(file.size)}</span>
+            <span className="name">全选</span>
+            <span className="size">
+              已选 {choice.indices.length}/{files.length} · {formatSize(choice.selectedBytes)}
+            </span>
           </label>
-        ))}
+        )}
+        <div className="file-list">
+          {files.map((file) => (
+            <FileRow className="receive-file" key={file.index}>
+              {multiple && (
+                <input
+                  type="checkbox"
+                  checked={selected.has(file.index)}
+                  disabled={locked}
+                  onChange={() => toggleFile(file.index)}
+                />
+              )}
+              <FileName name={file.name} />
+              <span className="size">{formatSize(file.size)}</span>
+            </FileRow>
+          ))}
+        </div>
       </div>
       <div className="dialog-foot">
         <span className="info">
@@ -178,50 +202,38 @@ export function ReceiveDialog({
 }: {
   records: readonly TransferRecord[];
 }): React.JSX.Element | null {
-  const queue = pendingReceives(records);
+  const queue = useMemo(() => pendingReceives(records), [records]);
   const head = queue[0];
-  const seenWaiting = useRef(new Set<string>());
-  const previous = useRef(new Map<string, TransferRecord["state"]>());
-  const [now, setNow] = useState(() => Date.now());
-  const [toast, setToast] = useState<string | undefined>(undefined);
+  const previousWaiting = useRef(new Set<string>());
+  const [timedOutTransfer, setTimedOutTransfer] = useState<string>();
 
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 250);
-    return () => window.clearInterval(timer);
-  }, []);
-
-  useEffect(() => {
-    for (const record of records) {
-      if (record.direction === "receive" && record.state.kind === "waiting") {
-        seenWaiting.current.add(record.transferId);
-      }
-      const before = previous.current.get(record.transferId);
-      if (
-        seenWaiting.current.has(record.transferId) &&
-        before?.kind === "waiting" &&
+    const timedOut = records.find(
+      (record) =>
         record.state.kind === "rejected" &&
-        record.state.reason === "timeout"
-      ) {
-        setToast("已超时，自动拒绝");
-      }
-      previous.current.set(record.transferId, record.state);
-    }
-  }, [records]);
+        record.state.reason === "timeout" &&
+        previousWaiting.current.has(record.transferId),
+    );
+    previousWaiting.current = new Set(queue.map((record) => record.transferId));
+    if (timedOut) setTimedOutTransfer(timedOut.transferId);
+  }, [records, queue]);
 
-  if (!head && !toast) return null;
+  useEffect(() => {
+    if (!timedOutTransfer) return;
+    const timer = window.setTimeout(() => setTimedOutTransfer(undefined), 3000);
+    return () => window.clearTimeout(timer);
+  }, [timedOutTransfer]);
 
-  const left = head ? secondsLeft(head.pending.expiresAt, now) : 0;
+  if (!head && !timedOutTransfer) return null;
 
   return (
     <>
-      {toast && (
+      {timedOutTransfer && (
         <p className="receive-toast" role="status">
-          {toast}
+          已超时，自动拒绝
         </p>
       )}
-      {head && (
-        <ReceivePrompt key={head.transferId} head={head} queued={queue.length - 1} left={left} />
-      )}
+      {head && <ReceivePrompt key={head.transferId} head={head} queued={queue.length - 1} />}
     </>
   );
 }

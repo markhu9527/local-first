@@ -3638,6 +3638,7 @@ async function readReceiveDialog(cdp) {
     return {
       dialogCount: document.querySelectorAll("dialog[open]").length,
       title: dialog.querySelector("#dialog-title")?.textContent.trim(),
+      total: dialog.querySelector("#receive-total")?.textContent.trim(),
       names: [...dialog.querySelectorAll(".receive-file .name")].map((entry) => entry.textContent),
       sizes: [...dialog.querySelectorAll(".receive-file .size")].map((entry) => entry.textContent),
       locationText: dialog.querySelector(".receive-location")?.textContent.trim(),
@@ -3647,6 +3648,94 @@ async function readReceiveDialog(cdp) {
       acceptText: dialog.querySelector(".send-button")?.textContent.trim(),
     };
   })()`);
+}
+
+async function assertReceiveLayout(cdp, offer) {
+  const files = Array.from({ length: 12 }, (_, index) => ({
+    index,
+    name: `产品体验调研_2026年12月_华东区域_第${index + 1}版.pdf`,
+    size: "1048576",
+  }));
+  const pending = {
+    ...offer,
+    transferId: crypto.randomUUID(),
+    firstFileName: files[0].name,
+    fileCount: files.length,
+    totalBytes: String(files.length * 1048576),
+    pending: { files, expiresAt: Date.now() + 60_000 },
+  };
+  const records = [pending, { ...pending, transferId: crypto.randomUUID() }];
+  const sequence = (await readTransferSnapshot(cdp)).sequence + 1;
+  await cdp.evaluate(
+    `window.dispatchEvent(new CustomEvent("transfers-changed", {detail: ${JSON.stringify({ sequence, records })}}))`,
+  );
+  await until(
+    () => cdp.evaluate('!!document.querySelector("dialog[open] .receive-file input")'),
+    "queued receive file list",
+  );
+  await cdp.evaluate('document.querySelector(".receive-file input").click()');
+  await twoFrames(cdp);
+  const dialog = await readReceiveDialog(cdp);
+  assert.equal(dialog.total, "12 个文件 · 12.0 MiB");
+  assert.equal(dialog.acceptText, "接收 11 个");
+  assert.equal(dialog.queueHint, "另有 1 笔排队");
+  assert.equal(
+    await cdp.evaluate('document.querySelector(".receive-all .size").textContent'),
+    "已选 11/12 · 11.0 MiB",
+  );
+
+  try {
+    for (const [width, height] of [
+      [320, 400],
+      [800, 540],
+    ]) {
+      await cdp.command("Emulation.setDeviceMetricsOverride", {
+        width,
+        height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      for (const theme of ["light", "dark"]) {
+        await cdp.evaluate(`document.querySelector(".app").dataset.theme = "${theme}"`);
+        await twoFrames(cdp);
+        const layout = await cdp.evaluate(`(() => {
+          const dialog = document.querySelector("dialog[open]");
+          const list = dialog.querySelector(".file-list");
+          const all = dialog.querySelector(".receive-all");
+          const name = list.querySelector(".name");
+          const stem = name.querySelector(".file-stem");
+          const tail = name.querySelector(".file-tail");
+          const meta = dialog.querySelector(".receive-meta");
+          const box = dialog.getBoundingClientRect();
+          const visible = el => {
+            const r = el.getBoundingClientRect();
+            return r.top >= box.top && r.bottom <= box.bottom && r.left >= box.left &&
+              r.right <= box.right && el.contains(document.elementFromPoint(r.x+r.width/2, r.y+r.height/2));
+          };
+          list.scrollTop = 0;
+          const firstTop = all.getBoundingClientRect().top;
+          const fullName = name.title === name.textContent && stem.scrollWidth > stem.clientWidth &&
+            tail.textContent.endsWith("1版.pdf") && visible(tail);
+          list.scrollTop = list.scrollHeight;
+          return {
+            fits: box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth,
+            noOverflow: dialog.scrollHeight === dialog.clientHeight && dialog.scrollWidth === dialog.clientWidth &&
+              list.scrollWidth === list.clientWidth,
+            header: visible(meta) && meta.offsetHeight <= 20,
+            fullName,
+            fixedSelection: list.scrollTop > 0 && all.getBoundingClientRect().top === firstTop && visible(all),
+            actions: [...dialog.querySelectorAll("button")].every(b => visible(b) && b.scrollHeight <= b.clientHeight),
+          };
+        })()`);
+        assert.ok(
+          Object.values(layout).every(Boolean),
+          `${width} ${theme}: ${JSON.stringify(layout)}`,
+        );
+      }
+    }
+  } finally {
+    await cdp.command("Emulation.clearDeviceMetricsOverride");
+  }
 }
 
 async function assertReceive(fixture) {
@@ -3681,7 +3770,8 @@ async function assertReceive(fixture) {
   const names = dialog.names;
   const sizes = dialog.sizes;
   const locationText = dialog.locationText;
-  assert.equal(title, `Windows · ${b.deviceId.slice(0, 4)} 想发送 3 个文件`);
+  assert.equal(title, `来自 Windows · ${b.deviceId.slice(0, 4)}`);
+  assert.equal(dialog.total, "3 个文件 · 64.0 KiB");
   assert.deepEqual(names, ["样本.bin", "CON.txt", "图<片>?*.txt. "]);
   assert.deepEqual(sizes, ["64.0 KiB", "0 B", "3 B"]);
   assert.equal(locationText, "保存到「下载」");
@@ -3735,7 +3825,7 @@ async function assertReceive(fixture) {
   const restoredName = restoredHead.firstFileName;
   assert.deepEqual(
     [dialogCount, queueHint, restoredName],
-    [1, "另有 1 个请求等待", head.firstFileName],
+    [1, "另有 1 笔排队", head.firstFileName],
   );
   await until(() => Date.now() - next.startedAt >= 6000, "second request aged", 10_000);
   const beforeTick = await readReceiveDialog(cdp);
@@ -3797,17 +3887,28 @@ async function assertReceive(fixture) {
   const finalStatus = timed.finalStatus;
   const elapsedMs = timed.elapsedMs;
   assert.deepEqual([dialogAfter, toast, finalStatus], [0, "已超时，自动拒绝", "已超时"]);
+  await until(
+    () => cdp.evaluate('!document.querySelector(".receive-toast")'),
+    "timeout toast disappears without reloading",
+    5000,
+  );
   assert.ok(elapsedMs >= 59_000 && elapsedMs < 65_000);
   assert.deepEqual(JSON.parse(await peer.waitFor("FILE_RESULTS", 90_000)), {
     [head.transferId]: "declined",
     [next.transferId]: "timeout",
   });
   timeOrigin = await reload(cdp, timeOrigin);
+  await until(
+    async () => (await readProbe(cdp))?.transfer.reads.length > 0,
+    "transfer snapshot after reloading the expired request",
+  );
+  await twoFrames(cdp);
   const toastAfterReload = await cdp.evaluate(
     `document.querySelector(".receive-toast")?.textContent.trim()`,
   );
   assert.equal(toastAfterReload, undefined);
   assert.deepEqual((await readdir(downloads)).sort(), [...expected.keys()].sort());
+  await assertReceiveLayout(cdp, first);
   void restoredNext;
 }
 
@@ -3834,6 +3935,13 @@ async function assertTransferStartup(fixture) {
   assert.equal(r.state.kind, "waiting");
   assert.deepEqual(r.pending.files, [{ index: 0, name: "样本.bin", size: "65539" }]);
   assert.equal(r.pending.expiresAt - r.startedAt, 60_000);
+  await until(() => cdp.evaluate('!!document.querySelector("dialog[open]")'), "single file dialog");
+  const single = await readReceiveDialog(cdp);
+  assert.deepEqual(single.names, ["样本.bin"]);
+  assert.deepEqual(single.sizes, ["64.0 KiB"]);
+  assert.equal(single.total, undefined);
+  assert.equal(single.acceptText, "接收");
+  assert.equal(await cdp.evaluate('document.querySelectorAll("dialog[open] input").length'), 0);
   await assert.rejects(respond(cdp, crypto.randomUUID(), []));
   await assert.rejects(respond(cdp, r.transferId, [1]));
   await assert.rejects(respond(cdp, r.transferId, [0, 0]));

@@ -317,7 +317,7 @@ async function openAndDismiss(ctx) {
   await selectRow(b.deviceId);
   await contextMenu(`.device-row[data-device-id="${b.deviceId}"]`);
   await cdp.evaluate(
-    `document.querySelector(".radar-header h1")?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }))`,
+    `document.querySelector(".radar-header")?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }))`,
   );
   await twoFrames(cdp);
   const outside = await readMenu(cdp);

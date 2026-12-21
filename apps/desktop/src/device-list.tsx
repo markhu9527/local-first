@@ -595,9 +595,8 @@ export function DeviceList({
         </div>
       </aside>
 
-      <section className="radar" aria-labelledby="radar-heading" data-failed={failed}>
+      <section className="radar" aria-label="局域网设备" data-failed={failed}>
         <header className="radar-header">
-          <h1 id="radar-heading">局域网设备</h1>
           <span className="status" role="status" title={statusLabel}>
             <StatusIcon />
             <span className="sr-only">{statusLabel}</span>

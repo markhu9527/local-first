@@ -3909,12 +3909,10 @@ async function pressKey(cdp, key, windowsVirtualKeyCode) {
 async function assertSendErrorLayout(cdp) {
   const measure = () =>
     cdp.evaluate(`(() => {
-      const title = document.querySelector(".radar-header h1");
       const status = document.querySelector(".radar-header [role=status]");
       const button = document.querySelector(".radar-header .send-button");
       const error = document.querySelector(".send-error");
       const header = document.querySelector(".radar-header");
-      const titleBox = title.getBoundingClientRect();
       const statusBox = status.getBoundingClientRect();
       const buttonBox = button.getBoundingClientRect();
       const errorBox = error.getBoundingClientRect();
@@ -3930,10 +3928,9 @@ async function assertSendErrorLayout(cdp) {
       const longWraps = error.scrollWidth <= error.clientWidth + 1 && error.getBoundingClientRect().height > 16;
       error.textContent = original;
       return {
-        singleRow: titleBox.right <= statusBox.left && statusBox.right <= buttonBox.left &&
-          titleBox.top >= buttonBox.top && titleBox.bottom <= buttonBox.bottom &&
+        singleRow: statusBox.right <= buttonBox.left &&
           statusBox.top >= buttonBox.top && statusBox.bottom <= buttonBox.bottom,
-        errorOwnRow: errorBox.top >= Math.max(titleBox.bottom, buttonBox.bottom) - 1,
+        errorOwnRow: errorBox.top >= Math.max(statusBox.bottom, buttonBox.bottom) - 1,
         errorWide: errorBox.width >= headerBox.width * 0.7,
         overlapsButton: overlap,
         overflow:
@@ -3966,7 +3963,7 @@ async function assertSendErrorLayout(cdp) {
         assert.equal(
           layout.singleRow,
           true,
-          `${width}x${height} ${theme} heading, discovery status and send stay on one row`,
+          `${width}x${height} ${theme} discovery status and send stay on one row`,
         );
         assert.equal(
           layout.errorOwnRow,

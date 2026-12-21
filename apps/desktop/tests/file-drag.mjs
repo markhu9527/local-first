@@ -273,9 +273,9 @@ export async function assertFileDrag(
   await noSend();
 
   await restoreChrome();
-  const titlePoint = await pointOf(".radar-header h1");
-  await dispatch(detail("enter", titlePoint));
-  await dispatch(detail("drop", titlePoint, { dropId: 53 }));
+  const headerPoint = await pointOf(".radar-header");
+  await dispatch(detail("enter", headerPoint));
+  await dispatch(detail("drop", headerPoint, { dropId: 53 }));
   assert.equal((await dragState()).alert, "请把文件拖到设备上");
   await cleared();
   await noSend();

@@ -4,12 +4,13 @@ import { SquareIcon } from "@phosphor-icons/react/Square";
 import { XIcon } from "@phosphor-icons/react/X";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 
 const controls = {
-  minimize: { label: "最小化", Icon: MinusIcon },
-  maximize: { label: "最大化", Icon: SquareIcon },
-  restore: { label: "还原", Icon: CopySimpleIcon },
-  close: { label: "关闭", Icon: XIcon },
+  minimize: { Icon: MinusIcon },
+  maximize: { Icon: SquareIcon },
+  restore: { Icon: CopySimpleIcon },
+  close: { Icon: XIcon },
 };
 
 type WindowButtonProps = {
@@ -18,14 +19,18 @@ type WindowButtonProps = {
 };
 
 function WindowButton({ action, onClick }: WindowButtonProps) {
-  const { label, Icon } = controls[action];
+  const { t } = useTranslation();
+  const { Icon } = controls[action];
+  const label = t(`window.${action}`);
   return (
     <button
       type="button"
       className={`window-button window-${action}`}
       aria-label={label}
       title={label}
-      onClick={() => onClick().catch((error) => console.error(`${label}窗口失败`, error))}
+      onClick={() =>
+        onClick().catch((error) => console.error(`Window action failed: ${action}`, error))
+      }
     >
       <Icon />
     </button>

@@ -1,4 +1,5 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import type { TFunction } from "i18next";
 import { useEffect, useState } from "react";
 import type { DeviceInfo } from "@/discovery";
 import type { PanelProgress } from "@/panel-progress";
@@ -131,13 +132,13 @@ export function retryTransfer(transferId: string): Promise<string> {
   return invoke<string>("transfer_retry", { transferId });
 }
 
-export async function retryTransfers(ids: readonly string[]): Promise<string[]> {
-  const errors: string[] = [];
+export async function retryTransfers(ids: readonly string[]): Promise<unknown[]> {
+  const errors: unknown[] = [];
   for (const transferId of ids) {
     try {
       await retryTransfer(transferId);
     } catch (error) {
-      errors.push(String(error));
+      errors.push(error);
     }
   }
   return errors;
@@ -162,7 +163,6 @@ export function receiveChoice(files: readonly OfferedFile[], selected: ReadonlyS
     selectedBytes: selectedBytes.toString(),
     all,
     mixed,
-    label: mixed ? `接收 ${indices.length} 个` : "接收",
   };
 }
 
@@ -179,7 +179,7 @@ export function canCancel(record: TransferRecord): boolean {
 
 export type CancelAction = {
   ids: string[];
-  label: "取消发送" | "取消接收" | "取消收发";
+  labelKey: "cancelSend" | "cancelReceive" | "cancelBoth";
 };
 
 export function cancelActionsByPeer(records: readonly TransferRecord[]): Map<string, CancelAction> {
@@ -196,7 +196,12 @@ export function cancelActionsByPeer(records: readonly TransferRecord[]): Map<str
   for (const [deviceId, current] of grouped) {
     actions.set(deviceId, {
       ids: current.ids,
-      label: current.send && current.receive ? "取消收发" : current.send ? "取消发送" : "取消接收",
+      labelKey:
+        current.send && current.receive
+          ? "cancelBoth"
+          : current.send
+            ? "cancelSend"
+            : "cancelReceive",
     });
   }
   return actions;
@@ -216,10 +221,10 @@ export function dismissTransfer(transferId?: string): Promise<void> {
     : invoke("transfer_dismiss", { transferId });
 }
 
-export async function cancelTransfers(ids: readonly string[]): Promise<string[]> {
+export async function cancelTransfers(ids: readonly string[]): Promise<unknown[]> {
   const snapshot = [...ids];
   const results = await Promise.allSettled(snapshot.map(cancelTransfer));
-  return results.flatMap((result) => (result.status === "rejected" ? [String(result.reason)] : []));
+  return results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));
 }
 
 export function pendingReceives(records: readonly TransferRecord[]): PendingReceive[] {
@@ -274,36 +279,48 @@ export function splitTransfers(records: readonly TransferRecord[]): {
   return { active, ended };
 }
 
-function cancelledLabel(record: TransferRecord) {
+function cancelledLabel(t: TFunction, record: TransferRecord) {
   if (record.state.kind !== "cancelled") return undefined;
-  if (record.state.by === "local") return "已取消";
-  return record.state.reason === "shutdown" ? "对方已退出" : "对方已取消";
+  if (record.state.by === "local") return t("status.cancelled");
+  return record.state.reason === "shutdown" ? t("status.peerLeft") : t("status.peerCancelled");
 }
 
-export function transferStatus(record: TransferRecord): string | undefined {
+const sendRejections = {
+  declined: "status.declined",
+  timeout: "status.noResponse",
+  busy: "status.busy",
+  invalid: "status.invalid",
+} as const;
+
+const sendFailures = {
+  connect: "status.connect",
+  storage: "status.storage",
+  peerStorage: "status.peerStorage",
+  decisionTimeout: "status.noResponse",
+  io: "status.disconnected",
+  protocol: "status.disconnected",
+  decisionDropped: "status.disconnected",
+  unknown: "status.disconnected",
+} as const;
+
+export function transferStatus(t: TFunction, record: TransferRecord): string | undefined {
   if (record.direction === "receive") {
     switch (record.state.kind) {
       case "waiting":
-        return "请求发送";
+        return t("status.incoming");
       case "receiving":
         return `↓ ${transferPercent(record)}%`;
       case "completed":
-        return "已接收";
+        return t("status.received");
       case "rejected":
-        return record.state.reason === "timeout" ? "已超时" : "已拒绝";
+        return record.state.reason === "timeout" ? t("status.timeout") : t("status.rejected");
       case "failed":
-        return {
-          decisionTimeout: "已超时",
-          storage: "保存失败",
-          peerStorage: "对方读取文件失败",
-          io: "连接中断",
-          protocol: "连接中断",
-          connect: "连接中断",
-          decisionDropped: "连接中断",
-          unknown: "连接中断",
-        }[record.state.reason];
+        if (record.state.reason === "decisionTimeout") return t("status.timeout");
+        if (record.state.reason === "storage") return t("errors.saveFailed");
+        if (record.state.reason === "peerStorage") return t("status.peerRead");
+        return t("status.disconnected");
       case "cancelled":
-        return cancelledLabel(record);
+        return cancelledLabel(t, record);
       default:
         return undefined;
     }
@@ -311,37 +328,23 @@ export function transferStatus(record: TransferRecord): string | undefined {
   if (record.direction !== "send") return undefined;
   switch (record.state.kind) {
     case "connecting":
-      return "连接中";
+      return t("status.connecting");
     case "waiting":
-      return "等待对方确认";
+      return t("status.waiting");
     case "sending":
       return `↑ ${transferPercent(record)}%`;
     case "completed":
       return record.acceptedCount !== null &&
         record.acceptedCount > 0 &&
         record.acceptedCount < record.fileCount
-        ? `已送达 ${record.acceptedCount}/${record.fileCount} 个文件`
-        : "已送达";
+        ? t("status.partial", { accepted: record.acceptedCount, count: record.fileCount })
+        : t("status.delivered");
     case "rejected":
-      return {
-        declined: "对方已拒绝",
-        timeout: "对方未响应",
-        busy: "对方正忙",
-        invalid: "对方无法接收这些文件",
-      }[record.state.reason];
+      return t(sendRejections[record.state.reason]);
     case "failed":
-      return {
-        connect: "无法连接对方",
-        storage: "读取文件失败",
-        peerStorage: "对方保存失败",
-        io: "连接中断",
-        protocol: "连接中断",
-        decisionTimeout: "对方未响应",
-        decisionDropped: "连接中断",
-        unknown: "连接中断",
-      }[record.state.reason];
+      return t(sendFailures[record.state.reason]);
     case "cancelled":
-      return cancelledLabel(record);
+      return cancelledLabel(t, record);
     default:
       return undefined;
   }

@@ -13,7 +13,8 @@
 - 列表从空变为有设备时，默认选中第一台。点选侧栏中的设备会切到对应页，扫描图与侧栏按完整设备 ID 同步高亮。同名或同 IP 的设备可分别选中。
 - 同一设备在原行更换实例、改名或更新平台时保留选择。前面的设备离线导致所选设备跨页时，扫描图跟随选中项。所选设备离线后取消选择。
 - 再次点选、按 `Esc` 或手动翻页可取消选择。选择、翻页、折叠侧栏和切换明暗主题均在前端完成。
-- 点击标题栏右上角的齿轮进入「设置」。选择「浅色」或「深色」后立即生效，重启应用后恢复浅色。语言暂时固定为简体中文。
+- 点击标题栏右上角的齿轮进入「设置」。选择「浅色」或「深色」后立即生效，重启应用后恢复浅色。
+- 在「语言」中选择「简体中文」或「English」，界面即时切换。首次启动默认使用简体中文，之后沿用本机的选择。设备名和文件名保留原文，系统文件选择框使用系统语言。
 - 在设置页点击返回箭头、再次点击齿轮或按 `Esc` 可回到设备页。设备发现和传输继续运行，返回时保留侧栏状态、页码和仍在线的设备选择。
 - 在扫描图或侧栏的在线设备上右键，或聚焦该设备后按 Shift+F10、菜单键，会按完整设备 ID 选中它并打开菜单。若该设备在其他页，扫描图切到对应页。
 - 确认框打开时优先处理 `Esc`。设备菜单或传输面板展开时，第一次 `Esc` 只关闭菜单或面板并保留选择，再按 `Esc` 才取消选择。
@@ -46,6 +47,8 @@ $env:LOCAL_FIRST_IDENTITY_DIR = Join-Path $env:LOCALAPPDATA 'LocalFirst-Test\B'
 ## 技术架构
 
 每个桌面进程只有一个发现服务，由 Tauri 在应用启动时创建、退出时停止。Rust Core 用一个线程收发报文、调度心跳和检查超时，独立维护在线设备表。React 根据快照显示设备，刷新页面只需重新订阅和读取快照。
+
+桌面端使用 i18next 和 react-i18next，两份词典随应用打包，可离线切换。语言偏好保存在 WebView 的 `localStorage`（`local-first.language`）。偏好无效或读取失败时使用简体中文，写入失败时仍可在本次运行中切换。切换只更新页面文案和文档语言，不重新订阅服务。
 
 ```mermaid
 flowchart TB
@@ -114,6 +117,8 @@ Core 从 UDP 数据报取得来源 IPv4，为当前实例的每个来源分别�
 
 `DiscoverySnapshot` 包含递增序号 `sequence`、本机名称 `localName`、本机平台 `localPlatform`、服务状态 `status` 和在线列表 `peers`。每行只包含 `deviceId`、`displayName` 和 `platform`。侧栏和扫描图用设备 ID 作为行键，直接显示公告中的名称。
 
+当 `status.kind` 为 `failed` 时，页面根据 `status.reason.code` 显示当前语言的故障原因。绑定失败还会带上 `status.reason.port`。`status.message` 保留底层诊断信息，仅供排查问题。
+
 设备增减、名称或平台变化、服务状态变化都会使序号递增，Tauri 随即推送完整快照。桌面 Rust 按完整设备 ID 查询候选地址后传给 Core，页面不接触这些地址。仅刷新心跳、更换实例 ID、更新端口、新增来源、调整地址顺序或部分地址过期时，快照序号保持不变，不产生 IPC 事件。
 
 ```mermaid
@@ -160,7 +165,7 @@ Windows 本机回环组播测试中，桌面进程与独立的 Core 对端通过
 
 Core 通过了 512 字节边界、非法报文不续期、同身份过滤、实例替换及迟到下线测试。可控时钟测试验证了各来源独立过期、端口变更及撤回。Windows 回环组播测试用 `127.0.0.1` 和 `127.0.0.2` 验证了双来源候选顺序、公告端口、模拟换网清表和旧网络重放。
 
-WebView2 验证了同身份的两个进程互相过滤且都能发现第三台设备、同名选择、跨页高亮、六种图标和未知平台回退。页面刷新、故障重试和模拟换网恢复均通过，稳定心跳期间没有额外的快照请求或变更事件。Debug、开发和 Release 验收均确认桌面公告带与进程监听一致的传输端口，双桌面实例的端口分别匹配各自 PID。
+WebView2 验证了中英文即时切换、刷新后恢复语言、无效偏好回退、切换时保留设备选择与页码。它还验证了同身份的两个进程互相过滤且都能发现第三台设备、同名选择、跨页高亮、六种图标和未知平台回退。页面刷新、故障重试和模拟换网恢复均通过，稳定心跳期间没有额外的快照请求或变更事件。Debug、开发和 Release 验收均确认桌面公告带与进程监听一致的传输端口，双桌面实例的端口分别匹配各自 PID。
 
 在仓库根目录执行 `cargo test --locked -p local-first-core --lib discovery::` 可复验 Core。Windows 桌面验收脚本以 `cargo test --locked -p local-first-core --lib --no-run` 输出的测试程序路径为首个参数，用 `--acceptance` 选择 `dev`、`debug-exe` 或 `release`。`--retry` 和 `--recovery` 可分别复验故障重试与模拟网络恢复。`--transfer` 复验传输端口公告、入站待确认后主动拒绝、刷新后仍保留拒绝记录，以及退出后端口释放。`--drop` 复验拖放命中和提示。`--cancel` 的取消与退出验收见[局域网数据传输的验证范围](../data-transfer/README.md#验证范围)。默认开发端口仍是 `1420`。若该端口被系统排除，可设置 `LOCAL_FIRST_TEST_DEV_PORT` 为可用端口；外部 Vite 使用同一端口，Debug 构建通过 `TAURI_CONFIG` 覆盖 `build.devUrl`。
 
@@ -170,5 +175,5 @@ WebView2 验证了同身份的两个进程互相过滤且都能发现第三台�
 
 - **Rust Core**　[设备身份](../../crates/core/src/identity.rs) · [服务调度](../../crates/core/src/discovery/mod.rs) · [组播收发](../../crates/core/src/discovery/transport.rs) · [报文编解码](../../crates/core/src/discovery/protocol.rs) · [设备表](../../crates/core/src/discovery/peers.rs)
 - **Tauri**　[生命周期与命令](../../apps/desktop/src-tauri/src/discovery.rs) · [Windows 网络监视](../../apps/desktop/src-tauri/src/discovery/network_monitor.rs)
-- **React**　[快照订阅](../../apps/desktop/src/discovery.ts) · [扫描图与侧栏](../../apps/desktop/src/device-list.tsx) · [设置页](../../apps/desktop/src/settings-page.tsx) · [主题样式](../../apps/desktop/src/index.css)
+- **React**　[快照订阅](../../apps/desktop/src/discovery.ts) · [扫描图与侧栏](../../apps/desktop/src/device-list.tsx) · [设置页](../../apps/desktop/src/settings-page.tsx) · [语言与词典](../../apps/desktop/src/i18n/index.ts) · [主题样式](../../apps/desktop/src/index.css)
 - **测试**　[Core 回环测试](../../crates/core/src/discovery/loopback_tests.rs) · [Windows 桌面端验收](../../apps/desktop/tests/discovery-sync.mjs)

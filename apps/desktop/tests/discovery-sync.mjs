@@ -27,7 +27,7 @@ import { runLoad } from "./transfer-load.mjs";
 import { preparePairFiles, verifyFilePair } from "./transfer-pair.mjs";
 import { progressFrames, readDeviceProgress } from "./transfer-progress.mjs";
 import { assertPanel } from "./transfer-panel.mjs";
-import { setTheme, twoFrames } from "./ui.mjs";
+import { setTheme, toggleSettings, twoFrames } from "./ui.mjs";
 
 // Run from the repository root with the Core --lib test binary.
 const executable = resolve("target/debug/local-first.exe");
@@ -629,7 +629,7 @@ function installProbe(gateResponses, snapshotError, interceptReveal) {
       const args = JSON.parse(init.body);
       reveals.push({ transferId: args.transferId });
       if (interceptReveal) {
-        return new Response(JSON.stringify("文件已被移走或删除"), {
+        return new Response(JSON.stringify({ code: "fileMoved" }), {
           status: 200,
           headers: { "Tauri-Response": "error", "Content-Type": "application/json" },
         });
@@ -1382,6 +1382,32 @@ async function assertSelection(cdp, row, pin = row) {
   assert.deepEqual(selected, row === undefined ? [[], []] : [[row], [pin]]);
 }
 
+async function chooseLanguage(cdp, language) {
+  await cdp.evaluate(`(() => {
+    const select = document.querySelector("#language");
+    select.value = ${JSON.stringify(language)};
+    select.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
+  await twoFrames(cdp);
+  assert.equal(await cdp.evaluate("document.documentElement.lang"), language);
+}
+
+async function assertLanguagePreference(cdp) {
+  await toggleSettings(cdp, true);
+  await chooseLanguage(cdp, "en");
+  const refresh = async (expected) => {
+    await reload(cdp, await cdp.evaluate("performance.timeOrigin"));
+    await until(
+      () => cdp.evaluate('!!document.querySelector(".settings-button")'),
+      "settings button",
+    );
+    assert.equal(await cdp.evaluate('document.querySelector(".settings-button").title'), expected);
+  };
+  await refresh("Settings");
+  await cdp.evaluate('localStorage.setItem("local-first.language", "unsupported")');
+  await refresh("设置");
+}
+
 async function assertDeviceControls(cdp, snapshot) {
   const before = await readProbe(cdp);
   const platforms = Object.keys(platformLabels);
@@ -1449,9 +1475,33 @@ async function assertDeviceControls(cdp, snapshot) {
       ["dark", false],
     ],
     language: "zh-CN",
-    disabled: true,
+    disabled: false,
   });
   await click('input[name="theme"][value="dark"] + .theme-card');
+  await chooseLanguage(cdp, "en");
+  assert.deepEqual(
+    await cdp.evaluate(`[
+    document.querySelector(".settings-page h1").textContent,
+    document.querySelector("input:checked + .theme-card .theme-label").textContent,
+    document.querySelector("label[for=language]").textContent,
+    ...[...document.querySelectorAll(".titlebar button")].map(b => b.getAttribute("aria-label"))
+  ]`),
+    ["Settings", "Dark", "Language", "Transfers", "Settings", "Minimize", "Maximize", "Close"],
+  );
+  await click('[aria-label="Back"]');
+  await checkSelection(9, 1);
+  assert.equal(
+    await cdp.evaluate('document.querySelector(".status").title'),
+    "Discovering devices",
+  );
+  assert.equal(
+    await cdp.evaluate(
+      'document.querySelector(".device-row[aria-pressed=true]").textContent.includes("测试设备 10")',
+    ),
+    true,
+  );
+  await click('[aria-label="Settings"]');
+  await chooseLanguage(cdp, "zh-CN");
   await pressKey(cdp, "Escape", 27);
   await twoFrames(cdp);
   assert.equal(await cdp.evaluate('document.activeElement.matches(".settings-button")'), true);
@@ -1507,13 +1557,18 @@ async function assertStatusSnapshotRenders(cdp, snapshot, timeOrigin) {
   const failed = {
     ...snapshot,
     sequence: snapshot.sequence + 1,
-    status: { kind: "failed", message },
+    status: { kind: "failed", reason: { code: "noNetwork" }, message },
   };
   await cdp.evaluate(
     `window.dispatchEvent(new CustomEvent('discovery-changed', { detail: ${JSON.stringify(failed)} }))`,
   );
   const page = await rendered(cdp, timeOrigin, [], "发现失败");
-  assertFailedPage(page, message);
+  assertFailedPage(page, "无可用网络");
+  await toggleSettings(cdp, true);
+  await chooseLanguage(cdp, "en");
+  assert.equal((await readUi(cdp)).alert, "No network available");
+  await chooseLanguage(cdp, "zh-CN");
+  await toggleSettings(cdp, false);
   assert.equal(page.name, snapshot.localName);
   console.log("injected status snapshot rendered", JSON.stringify({ failed, page }));
   await assertDeviceControls(cdp, { ...snapshot, sequence: failed.sequence });
@@ -1533,7 +1588,7 @@ async function assertDiscoveryReadFailure(cdp, initial) {
       "readable discovery IPC failure",
     ));
     assert.ok(failed.alertVisible);
-    assert.equal(failed.alert, message);
+    assert.equal(failed.alert, "无法获取设备列表，请重试。");
     assert.equal(failed.message, "无法读取设备信息");
   } finally {
     await cdp.command("Page.removeScriptToEvaluateOnNewDocument", { identifier });
@@ -1639,7 +1694,7 @@ async function assertRetryEndpoints({ app, peer, port }, a, stage) {
   console.log("T05 UDP endpoints", JSON.stringify({ stage, port, aPid, bPid, counts }));
 }
 
-async function assertFaultPersists(fixture, fault, firstFailed, timeOrigin) {
+async function assertFaultPersists(fixture, fault, firstFailed, timeOrigin, alert) {
   const { cdp } = fixture;
   const { before, held } = await holdRetry(cdp, 1);
   const after = await until(async () => {
@@ -1655,10 +1710,10 @@ async function assertFaultPersists(fixture, fault, firstFailed, timeOrigin) {
     assert.deepEqual(held.result, failed);
   }
   const disabledPage = await rendered(cdp, timeOrigin, [], "发现失败");
-  assertFailedPage(disabledPage, failed.status.message, true);
+  assertFailedPage(disabledPage, alert, true);
   const delivered = await releaseRetry(cdp, held);
   const page = await rendered(cdp, timeOrigin, [], "发现失败");
-  assertFailedPage(page, failed.status.message);
+  assertFailedPage(page, alert);
   assert.deepEqual(await readSnapshot(cdp), failed);
   await assertRetryEndpoints(fixture, 0, "fault persists");
   console.log("T05 persistent retry", JSON.stringify({ fault, starting, failed, delivered, page }));
@@ -1738,15 +1793,21 @@ async function assertFaultRetry(fixture, fault) {
 
   const failedPage = await rendered(cdp, timeOrigin, [], "发现失败");
   const firstFailed = await readSnapshot(cdp);
-  assert.deepEqual(firstFailed.status, { kind: "failed", message: expectedMessage });
+  const reason = {
+    network: { code: "noNetwork" },
+    bind: { code: "bind", port },
+    send: { code: "announce" },
+  }[fault];
+  assert.deepEqual(firstFailed.status, { kind: "failed", reason, message: expectedMessage });
   assert.deepEqual(firstFailed.peers, failedPeers);
   assert.equal(failedPage.name, firstFailed.localName);
   console.log(
     "T05 first failure",
     JSON.stringify({ fault, url, peerRunningUnixMs, peerB, firstFailed, page: failedPage }),
   );
-  assertFailedPage(failedPage, expectedMessage);
-  const failed = await assertFaultPersists(fixture, fault, firstFailed, timeOrigin);
+  const alert = expectedMessage.split("：")[0];
+  assertFailedPage(failedPage, alert);
+  const failed = await assertFaultPersists(fixture, fault, firstFailed, timeOrigin, alert);
 
   if (sending) {
     const bClearedUnixMs = Number(await peer.waitFor("RUNNING", 16_000));
@@ -2708,7 +2769,7 @@ async function takeNetworkOffline(ctx, stage, wake, monitorId) {
   const changeAt = await replaceNetworkState(statePath, `offline ${wake}`);
   const offline = {
     ...nextStarting(before.snapshot),
-    status: { kind: "failed", message: "无可用网络" },
+    status: { kind: "failed", reason: { code: "noNetwork" }, message: "无可用网络" },
   };
   const page = await rendered(cdp, timeOrigin, [], "发现失败");
   assertFailedPage(page, offline.status.message);
@@ -2753,21 +2814,19 @@ async function assertRecoveryRetry(ctx, bReadyAt, monitorId) {
   const before = await readRecoveryBaseline(cdp);
   const changeAt = await replaceNetworkState(statePath, `online ${newNetwork.port} 1`);
   const starting = nextStarting(before.snapshot);
+  const alert = `无法绑定设备发现端口 ${newNetwork.port}`;
   const failed = {
     ...starting,
     sequence: starting.sequence + 1,
     status: {
       kind: "failed",
-      message: `无法绑定设备发现端口 ${newNetwork.port}：T05 注入 bind (AddrInUse)`,
+      reason: { code: "bind", port: newNetwork.port },
+      message: `${alert}：T05 注入 bind (AddrInUse)`,
     },
   };
-  await until(
-    async () => (await readUi(cdp)).alert === failed.status.message,
-    "automatic bind failure",
-    4000,
-  );
+  await until(async () => (await readUi(cdp)).alert === alert, "automatic bind failure", 4000);
   const automatic = await assertRecoveryEvents(ctx, before, [starting, failed]);
-  assertFailedPage(automatic.page, failed.status.message);
+  assertFailedPage(automatic.page, alert);
   assert.deepEqual(automatic.page.rows, []);
   console.log("T06 automatic bind failure", JSON.stringify({ changeAt, starting, ...automatic }));
   await assertRecoveryResources(ctx, "automatic bind failure", false, monitorId);
@@ -2777,7 +2836,7 @@ async function assertRecoveryRetry(ctx, bReadyAt, monitorId) {
   const persistentFailure = { ...failed, sequence: persistentStarting.sequence + 1 };
   const { held } = await holdRetry(cdp, 1);
   assert.deepEqual(held.result, persistentFailure);
-  assertFailedPage(await rendered(cdp, timeOrigin, [], "发现失败"), failed.status.message, true);
+  assertFailedPage(await rendered(cdp, timeOrigin, [], "发现失败"), alert, true);
   const delivered = await releaseRetry(cdp, held);
   const persistent = await assertRecoveryEvents(
     ctx,
@@ -2785,7 +2844,7 @@ async function assertRecoveryRetry(ctx, bReadyAt, monitorId) {
     [persistentStarting, persistentFailure],
     1,
   );
-  assertFailedPage(persistent.page, failed.status.message);
+  assertFailedPage(persistent.page, alert);
   console.log("T06 persistent bind failure", JSON.stringify({ ...persistent, delivered }));
 
   const stableBefore = await readRecoveryBaseline(cdp);
@@ -2795,7 +2854,7 @@ async function assertRecoveryRetry(ctx, bReadyAt, monitorId) {
     sleep(4250),
   ]);
   const stable = await assertRecoveryEvents(ctx, stableBefore, []);
-  assertFailedPage(stable.page, failed.status.message);
+  assertFailedPage(stable.page, alert);
   console.log("T06 cleared fault with unchanged sample", JSON.stringify({ ...stable, expiry }));
 
   const manualBefore = await readRecoveryBaseline(cdp);
@@ -3083,6 +3142,7 @@ async function assertDiscoverySync({
   );
   await assertStatusSnapshotRenders(cdp, finalSnapshot, current.timeOrigin);
   await assertTitlebar(cdp);
+  await assertLanguagePreference(cdp);
 }
 
 async function assertSameIdentityFiltered({ cdp, peer, packets, instanceId, sender, port }) {
@@ -4136,9 +4196,9 @@ async function assertRetryDenied(cdp, transferId) {
   );
   assert.equal(
     await cdp.evaluate(
-      `window.__TAURI_INTERNALS__.invoke("transfer_retry", {transferId: ${id}}).catch(String)`,
+      `window.__TAURI_INTERNALS__.invoke("transfer_retry", {transferId: ${id}}).catch(error => error.code)`,
     ),
-    "该记录无法重新发送",
+    "retryDenied",
   );
   assert.deepEqual(
     await cdp.evaluate('window.__TAURI_INTERNALS__.invoke("transfer_snapshot")'),
@@ -4267,6 +4327,11 @@ async function assertResend(fixture, scenario) {
       const button = await readSendButton(cdp);
       return button.alert === "无法读取「空.txt」" ? button : undefined;
     }, "missing file error");
+    await toggleSettings(cdp, true);
+    await chooseLanguage(cdp, "en");
+    assert.equal((await readSendButton(cdp)).alert, "Couldn’t read “空.txt”.");
+    await chooseLanguage(cdp, "zh-CN");
+    await toggleSettings(cdp, false);
     assert.equal((await readSendButton(cdp)).alert, "无法读取「空.txt」");
     const afterError = await cdp.evaluate("window.__TAURI_INTERNALS__.invoke('transfer_snapshot')");
     assert.deepEqual(afterError, before);
@@ -4744,8 +4809,8 @@ async function rejectCancel(cdp, id) {
   const before = await readTransferSnapshot(cdp);
   assert.equal(
     await cdp.evaluate(`window.__TAURI_INTERNALS__.invoke("transfer_cancel",
-  {transferId:${JSON.stringify(id)}}).catch(String)`),
-    "该记录无法取消",
+  {transferId:${JSON.stringify(id)}}).catch(error => error.code)`),
+    "cancelDenied",
   );
   const after = await readTransferSnapshot(cdp);
   assert.deepEqual(after, before);

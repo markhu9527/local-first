@@ -18,7 +18,10 @@ import { WarningCircleIcon } from "@phosphor-icons/react/WarningCircle";
 import { WindowsLogoIcon } from "@phosphor-icons/react/WindowsLogo";
 import { XIcon } from "@phosphor-icons/react/X";
 import { isTauri } from "@tauri-apps/api/core";
+import type { TFunction } from "i18next";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useTranslation } from "react-i18next";
+import { errorMessage, uiError, type UiError } from "@/i18n/errors";
 import {
   type DeviceInfo,
   type DiscoverySnapshot,
@@ -45,17 +48,11 @@ import {
 } from "@/transfer";
 import "./file-drag.css";
 
-const statusLabels = {
-  starting: "正在启动发现服务",
-  running: "发现中",
-  failed: "发现失败",
-};
-
 const pinsPerPage = 8;
 
 type DeviceView = {
   snapshot?: DiscoverySnapshot;
-  readError?: string;
+  readError?: "readError" | "desktopOnly";
   selectedId?: string;
   page: number;
 };
@@ -79,13 +76,13 @@ function updateView(current: DeviceView, snapshot: DiscoverySnapshot): DeviceVie
   };
 }
 
-const platforms: Record<Platform, { label: string; Icon: Icon }> = {
+const platforms: Record<Platform, { label?: string; Icon: Icon }> = {
   windows: { label: "Windows", Icon: WindowsLogoIcon },
   macos: { label: "macOS", Icon: AppleLogoIcon },
   linux: { label: "Linux", Icon: LinuxLogoIcon },
   android: { label: "Android", Icon: AndroidLogoIcon },
   ios: { label: "iOS", Icon: DeviceMobileIcon },
-  unknown: { label: "未知设备", Icon: QuestionIcon },
+  unknown: { Icon: QuestionIcon },
 };
 
 function DeviceIcon({ platform }: { platform: Platform }): React.JSX.Element {
@@ -96,9 +93,9 @@ function DeviceIcon({ platform }: { platform: Platform }): React.JSX.Element {
 const ringPath =
   "M32,3 H41 A20,20 0 0 1 61,23 V41 A20,20 0 0 1 41,61 H23 A20,20 0 0 1 3,41 V23 A20,20 0 0 1 23,3 Z";
 
-function summaryText(summary: PeerSummary) {
+function summaryText(t: TFunction, summary: PeerSummary) {
   if (summary.kind === "moving") return `${summary.arrow} ${summary.percent}%`;
-  return transferStatus(summary.record);
+  return transferStatus(t, summary.record);
 }
 
 function summaryTone(summary: PeerSummary) {
@@ -171,8 +168,9 @@ function RevealAction({
 }: {
   progress: PeerProgress;
   deviceId: string;
-  onError: (message?: string) => void;
+  onError: (error?: UiError) => void;
 }): React.JSX.Element | null {
+  const { t } = useTranslation();
   const summary = usePeerSummary(progress, deviceId);
   const pending = useRef(false);
   if (summary?.kind !== "done" || !canReveal(summary.record)) return null;
@@ -181,14 +179,14 @@ function RevealAction({
     <button
       className="row-action"
       type="button"
-      title="在文件夹中显示"
-      aria-label="在文件夹中显示"
+      title={t("actions.reveal")}
+      aria-label={t("actions.reveal")}
       onClick={() => {
         if (pending.current) return;
         pending.current = true;
         onError(undefined);
         revealTransfer(transferId)
-          .catch((error) => onError(String(error)))
+          .catch((error) => onError(uiError(error)))
           .finally(() => {
             pending.current = false;
           });
@@ -221,10 +219,11 @@ function PeerButton({
   onOpenMenu,
   keyboardMenu,
 }: PeerButtonProps) {
+  const { t } = useTranslation();
   const summary = usePeerSummary(progress, peer.deviceId);
-  const status = summary ? summaryText(summary) : undefined;
+  const status = summary ? summaryText(t, summary) : undefined;
   const tone = summary ? summaryTone(summary) : undefined;
-  const dropHint = dropCount ? `松开发送 ${dropCount} 个文件` : undefined;
+  const dropHint = dropCount ? t("drag.release", { count: dropCount }) : undefined;
   return (
     <button
       type="button"
@@ -233,7 +232,9 @@ function PeerButton({
       data-drop-target={dropCount ? "" : undefined}
       aria-pressed={selected}
       aria-haspopup="menu"
-      aria-description={`${platforms[peer.platform].label}，在线`}
+      aria-description={t("device.description", {
+        platform: platforms[peer.platform].label ?? t("device.unknown"),
+      })}
       title={peer.displayName}
       onClick={onClick}
       onContextMenu={(event) => {
@@ -253,7 +254,9 @@ function PeerButton({
         }
       }}
     >
-      {pin && dropCount ? <span className="drop-tip">松开发送给 {peer.displayName}</span> : null}
+      {pin && dropCount ? (
+        <span className="drop-tip">{t("drag.releaseTo", { name: peer.displayName })}</span>
+      ) : null}
       {pin ? (
         <PinMarker platform={peer.platform} summary={summary} />
       ) : (
@@ -274,6 +277,7 @@ function PeerButton({
           {(dropHint || status) && (
             <span
               className="row-status"
+              title={dropHint ?? status}
               data-kind={
                 dropHint
                   ? undefined
@@ -299,17 +303,18 @@ function PeerButton({
 
 function useDeviceView(hidden: boolean) {
   const [view, setView] = useState<DeviceView>({ page: 0 });
-  const [retryError, setRetryError] = useState<string>();
+  const [retryError, setRetryError] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const retryPending = useRef(false);
 
   const acceptSnapshot = useCallback((next: DiscoverySnapshot) => {
     setView((current) => updateView(current, next));
-    setRetryError(undefined);
+    setRetryError(false);
   }, []);
 
   const handleReadError = useCallback((error: unknown) => {
-    const readError = isTauri() ? String(error) : "请在 Local First 桌面应用中查看局域网设备。";
+    if (isTauri()) console.error(error);
+    const readError = isTauri() ? "readError" : "desktopOnly";
     // 首次读取失败前可能已经收到更晚的变更事件。
     setView((current) => (current.snapshot ? current : { ...current, readError }));
   }, []);
@@ -333,12 +338,15 @@ function useDeviceView(hidden: boolean) {
     if (retryPending.current) return;
     retryPending.current = true;
     setRetrying(true);
-    setRetryError(undefined);
+    setRetryError(false);
     try {
       acceptSnapshot(await (view.readError ? readDiscovery() : retryDiscovery()));
     } catch (error) {
       if (view.readError) handleReadError(error);
-      else setRetryError(`无法重试设备发现：${error}`);
+      else {
+        console.error(error);
+        setRetryError(true);
+      }
     } finally {
       retryPending.current = false;
       setRetrying(false);
@@ -373,8 +381,6 @@ function revealRow(row: HTMLLIElement | null) {
   row?.scrollIntoView({ block: "nearest" });
 }
 
-const sendHint = "先在扫描图或列表中选择设备，也可以把文件直接拖到设备上";
-
 export function DeviceList({
   hidden,
   records,
@@ -384,6 +390,7 @@ export function DeviceList({
   records: readonly TransferRecord[];
   progress: PeerProgress;
 }) {
+  const { t } = useTranslation();
   const { view, togglePeer, selectPeer, showPage, handleRetry, retrying, retryError } =
     useDeviceView(hidden);
   const retryIds = retryIdsByPeer(records);
@@ -391,7 +398,7 @@ export function DeviceList({
   const { snapshot, selectedId, page, readError } = view;
   const [collapsed, setCollapsed] = useState(false);
   const [sending, setSending] = useState(false);
-  const [sendError, setSendError] = useState<string>();
+  const [sendError, setSendError] = useState<UiError>();
   const [resending, setResending] = useState<ReadonlySet<string>>(new Set());
   const sendPending = useRef(false);
   const resendPending = useRef(new Set<string>());
@@ -399,23 +406,35 @@ export function DeviceList({
   const cancelPending = useRef(new Set<string>());
   const [menuTarget, setMenuTarget] = useState<DeviceMenuTarget>();
   const keyboardMenu = useRef<HTMLButtonElement | null>(null);
-  const toggleLabel = collapsed ? "展开设备列表" : "收起设备列表";
+  const toggleLabel = t(collapsed ? "device.expand" : "device.collapse");
   const status = snapshot?.status;
   const failed = !!readError || status?.kind === "failed";
   const running = status?.kind === "running";
-  const statusLabel = readError ? "读取失败" : statusLabels[status?.kind ?? "starting"];
+  const statusLabel = t(
+    readError ? "discovery.readFailed" : `discovery.${status?.kind ?? "starting"}`,
+  );
   const StatusIcon = failed ? WarningCircleIcon : running ? BroadcastIcon : HourglassMediumIcon;
   const peers = onlinePeers(snapshot);
-  const drag = useFileDrag(peers, selectPeer, setSendError);
+  const drag = useFileDrag(peers, selectPeer, (cause) =>
+    setSendError(cause === undefined ? undefined : uiError(cause)),
+  );
   const pageCount = Math.ceil(peers.length / pinsPerPage);
   const targetIndex = drag?.targetId
     ? peers.findIndex((peer) => peer.deviceId === drag.targetId)
     : -1;
+  const dropTarget = peers[targetIndex];
   const shownPage = targetIndex >= 0 ? Math.floor(targetIndex / pinsPerPage) : page;
   const start = shownPage * pinsPerPage;
   const pins = peers.slice(start, start + pinsPerPage);
   const empty = running && peers.length === 0;
-  const errorMessage = status?.kind === "failed" ? status.message : readError;
+  const reason = status?.kind === "failed" ? status.reason : undefined;
+  const failure = readError
+    ? t(`discovery.${readError}`)
+    : reason?.code === "bind"
+      ? t("discovery.bind", { port: reason.port })
+      : reason
+        ? t(`discovery.${reason.code}`)
+        : statusLabel;
   const selected = peers.find((peer) => peer.deviceId === selectedId);
   const menuPeer = peers.find((peer) => peer.deviceId === menuTarget?.deviceId);
   const menuBlocked = !!drag || pendingReceives(records).length > 0;
@@ -430,7 +449,7 @@ export function DeviceList({
     try {
       await pickAndSend(deviceId);
     } catch (error) {
-      setSendError(String(error));
+      setSendError(uiError(error));
     } finally {
       sendPending.current = false;
       setSending(false);
@@ -471,8 +490,7 @@ export function DeviceList({
     setSendError(undefined);
     try {
       const errors = await retryTransfers(pending);
-      if (errors.length === 1) setSendError(errors[0]);
-      else if (errors.length > 1) setSendError(`${errors[0]}（${errors.length} 笔失败）`);
+      if (errors.length) setSendError({ ...uiError(errors[0]), failures: errors.length });
     } finally {
       resendPending.current.delete(deviceId);
       setResending(new Set(resendPending.current));
@@ -485,7 +503,7 @@ export function DeviceList({
     setCancelling(new Set(cancelPending.current));
     try {
       const errors = await cancelTransfers(ids);
-      const other = errors.find((error) => error !== "该记录无法取消");
+      const other = errors.map(uiError).find((error) => error.code !== "cancelDenied");
       if (other) setSendError(other);
     } finally {
       cancelPending.current.delete(deviceId);
@@ -517,7 +535,7 @@ export function DeviceList({
       data-collapsed={collapsed}
       data-drag={drag ? (drag.hasFolder ? "folder" : "files") : undefined}
     >
-      <aside className="sidebar" aria-label="设备侧栏">
+      <aside className="sidebar" aria-label={t("device.sidebar")}>
         <div className="sidebar-header">
           <button
             className="sidebar-toggle icon-button"
@@ -531,13 +549,13 @@ export function DeviceList({
             <SidebarSimpleIcon />
           </button>
           <h2 hidden={collapsed}>
-            在线设备 {running && <span className="count">{peers.length}</span>}
+            {t("device.online")} {running && <span className="count">{peers.length}</span>}
           </h2>
         </div>
         <div className="sidebar-devices" id="sidebar-devices" hidden={collapsed && !drag}>
-          {empty && <p className="sidebar-empty">暂无在线设备</p>}
+          {empty && <p className="sidebar-empty">{t("device.empty")}</p>}
           {peers.length > 0 && (
-            <ul className="device-list" aria-label="在线设备">
+            <ul className="device-list" aria-label={t("device.online")}>
               {peers.map((peer, index) => {
                 const ids = retryIds.get(peer.deviceId);
                 const action = cancelActions.get(peer.deviceId);
@@ -564,8 +582,8 @@ export function DeviceList({
                         className="row-action"
                         type="button"
                         data-act="cancel"
-                        title={action.label}
-                        aria-label={action.label}
+                        title={t(`actions.${action.labelKey}`)}
+                        aria-label={t(`actions.${action.labelKey}`)}
                         disabled={cancelling.has(peer.deviceId)}
                         onClick={() => handleCancel(peer.deviceId, action.ids)}
                       >
@@ -583,8 +601,8 @@ export function DeviceList({
                       <button
                         className="row-action"
                         type="button"
-                        title="重新发送"
-                        aria-label="重新发送"
+                        title={t("actions.retry")}
+                        aria-label={t("actions.retry")}
                         disabled={resending.has(peer.deviceId)}
                         onClick={() => handleResend(peer.deviceId, ids)}
                       >
@@ -599,19 +617,19 @@ export function DeviceList({
         </div>
       </aside>
 
-      <section className="radar" aria-label="局域网设备" data-failed={failed}>
+      <section className="radar" aria-label={t("device.network")} data-failed={failed}>
         <header className="radar-header">
           <span className="status" role="status" title={statusLabel}>
             <StatusIcon />
             <span className="sr-only">{statusLabel}</span>
           </span>
-          <span className="send-wrap" title={selected ? undefined : sendHint}>
+          <span className="send-wrap" title={selected ? undefined : t("device.sendHint")}>
             <button
               className="send-button icon-button"
               type="button"
-              aria-label="发送文件"
+              aria-label={t("actions.send")}
               disabled={!selected || sending}
-              title={selected ? `发送给 ${selected.displayName}` : undefined}
+              title={selected ? t("actions.sendTo", { name: selected.displayName }) : undefined}
               onClick={() => selected && handleSend(selected.deviceId)}
             >
               <PaperPlaneTiltIcon />
@@ -619,16 +637,23 @@ export function DeviceList({
           </span>
           {sendError && (
             <p className="send-error" role="alert">
-              {sendError}
+              {errorMessage(t, sendError)}
             </p>
           )}
         </header>
-        <section className="radar-plot" aria-label="设备扫描图">
+        <section className="radar-plot" aria-label={t("device.scan")}>
           {drag && (
             <div className="drop-hint" data-tone={drag.hasFolder ? "danger" : undefined}>
-              {drag.hasFolder
-                ? "暂不支持发送文件夹，请只拖入文件"
-                : `拖到设备上发送 ${drag.fileCount} 个文件`}
+              {dropTarget && (
+                <span className="drop-recipient">
+                  {t("drag.releaseTo", { name: dropTarget.displayName })}
+                </span>
+              )}
+              <span>
+                {drag.hasFolder
+                  ? t("errors.dropFolder")
+                  : t("drag.hint", { count: drag.fileCount })}
+              </span>
             </div>
           )}
           <div className="radar-field" data-paged={pageCount > 1}>
@@ -642,11 +667,11 @@ export function DeviceList({
             <div className="local pin">
               <PinMarker platform={snapshot?.localPlatform ?? "unknown"} />
               <strong className="device-name" title={snapshot?.localName}>
-                {snapshot?.localName ?? (readError ? "未知设备" : "读取中…")}
+                {snapshot?.localName ?? t(readError ? "device.unknown" : "device.reading")}
               </strong>
-              <span className="local-label">本机</span>
+              <span className="local-label">{t("device.local")}</span>
             </div>
-            <fieldset className="peers" data-dense={pins.length > 4} aria-label="扫描图上的设备">
+            <fieldset className="peers" data-dense={pins.length > 4} aria-label={t("device.peers")}>
               {pins.map((peer) => (
                 <PeerButton
                   key={peer.deviceId}
@@ -667,10 +692,10 @@ export function DeviceList({
             </fieldset>
           </div>
           {pageCount > 1 && (
-            <nav className="radar-pages" aria-label="扫描图分页">
+            <nav className="radar-pages" aria-label={t("device.pagination")}>
               <button
                 type="button"
-                aria-label="上一页"
+                aria-label={t("device.previous")}
                 disabled={!page}
                 onClick={() => showPage(page - 1)}
               >
@@ -679,7 +704,7 @@ export function DeviceList({
               {shownPage + 1} / {pageCount}
               <button
                 type="button"
-                aria-label="下一页"
+                aria-label={t("device.next")}
                 disabled={page + 1 === pageCount}
                 onClick={() => showPage(page + 1)}
               >
@@ -689,20 +714,20 @@ export function DeviceList({
           )}
           {empty && (
             <div className="message">
-              <strong>暂未发现设备</strong>
-              <p>请在同一局域网的另一台设备上打开 Local First。</p>
+              <strong>{t("device.none")}</strong>
+              <p>{t("device.instructions")}</p>
             </div>
           )}
           {failed && (
             <div className="message">
-              <strong>{readError ? "无法读取设备信息" : "无法启动设备发现"}</strong>
+              <strong>{t(readError ? "discovery.readTitle" : "discovery.failedTitle")}</strong>
               <div className="message-detail">
-                <p role="alert">{errorMessage}</p>
-                {!readError && <p>请检查网络连接后重试。</p>}
-                {retryError && <p role="alert">{retryError}</p>}
+                <p role="alert">{failure}</p>
+                {!readError && <p>{t("discovery.checkNetwork")}</p>}
+                {retryError && <p role="alert">{t("discovery.retryFailed")}</p>}
               </div>
               <button className="retry" type="button" disabled={retrying} onClick={handleRetry}>
-                重试
+                {t("discovery.retry")}
               </button>
             </div>
           )}

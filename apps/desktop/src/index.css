@@ -179,7 +179,7 @@ button:focus-visible {
   margin-bottom: 12px;
 }
 .sidebar-header h2 {
-  white-space: nowrap;
+  line-height: 16px;
   font-size: 13px;
   font-weight: 650;
 }

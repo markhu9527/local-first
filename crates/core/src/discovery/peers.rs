@@ -342,6 +342,7 @@ mod tests {
         let failed = DiscoverySnapshot {
             sequence: online.sequence + 1,
             status: DiscoveryStatus::Failed {
+                reason: crate::discovery::DiscoveryFailure::Receive,
                 message: "T04 状态测试".into(),
             },
             ..online.clone()

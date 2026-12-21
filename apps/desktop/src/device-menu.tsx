@@ -2,6 +2,7 @@ import { ArrowClockwiseIcon } from "@phosphor-icons/react/ArrowClockwise";
 import { UploadSimpleIcon } from "@phosphor-icons/react/UploadSimple";
 import { XIcon } from "@phosphor-icons/react/X";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import {
   type DeviceMenuItem,
   type MenuPoint,
@@ -50,6 +51,7 @@ export function DeviceMenu({
   onAction,
   onClose,
 }: DeviceMenuProps): React.JSX.Element {
+  const { t } = useTranslation();
   const menuRef = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [point, setPoint] = useState<MenuPoint>();
@@ -178,7 +180,7 @@ export function DeviceMenu({
           }}
         >
           {icons[item.key]}
-          {item.label}
+          {t(`actions.${item.labelKey}`)}
         </button>
       ))}
     </div>

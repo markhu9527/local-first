@@ -164,8 +164,8 @@ async function readPanel(cdp) {
       text: panel?.querySelector(".empty") ? panel.textContent.trim() : "",
       headings: [...(panel?.querySelectorAll("h3") ?? [])].map((node) => node.textContent),
       clearDisabled: panel?.querySelector("[data-act=clear-ended]")?.disabled ?? null,
-      active: groups.find((group) => group.name === "进行中")?.ids ?? [],
-      ended: groups.find((group) => group.name === "已结束")?.ids ?? [],
+      active: groups.find((group) => group.name === "active")?.ids ?? [],
+      ended: groups.find((group) => group.name === "ended")?.ids ?? [],
       rows,
       alert: panel?.querySelector("[role=alert]")?.textContent.trim() ?? "",
     };

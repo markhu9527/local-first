@@ -105,7 +105,7 @@ function recordOf(snap, id) {
 
 async function invokeCatch(cdp, command, args) {
   return cdp.evaluate(
-    `window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)}).catch(String)`,
+    `window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)}).catch(error => error.code)`,
   );
 }
 
@@ -273,7 +273,7 @@ async function runWithdraw(tools) {
       );
       const dialogs = await dialogCount(b.cdp);
       const [localText, remoteText] = await waitCancelTexts(a.cdp, b.cdp, until);
-      assert.deepEqual([denied, late, dialogs], ["该记录无法取消", "请求已失效", 0]);
+      assert.deepEqual([denied, late, dialogs], ["cancelDenied", "requestExpired", 0]);
       assert.deepEqual(
         [local.state, remote.state],
         [

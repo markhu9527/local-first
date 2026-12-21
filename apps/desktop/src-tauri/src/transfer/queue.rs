@@ -9,6 +9,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use super::TransferError;
 use super::download::FirstPath;
 use super::receive::{Inbox, Prepared};
 use super::records::{
@@ -21,35 +22,35 @@ pub(super) enum Job {
         batch: Batch,
         paths: Vec<PathBuf>,
         replaces: Option<Uuid>,
-        reply: oneshot::Sender<Result<Uuid, String>>,
+        reply: oneshot::Sender<Result<Uuid, TransferError>>,
     },
     RetrySource(Uuid, oneshot::Sender<Option<(String, Vec<PathBuf>)>>),
     Incoming(Incoming, u64, std::time::Instant),
     Begin(
         Uuid,
         Vec<u32>,
-        oneshot::Sender<Result<Vec<OfferedFile>, String>>,
+        oneshot::Sender<Result<Vec<OfferedFile>, TransferError>>,
     ),
     Finish(
         Uuid,
         std::io::Result<Prepared>,
-        oneshot::Sender<Result<(), String>>,
+        oneshot::Sender<Result<(), TransferError>>,
     ),
     Reveal(Uuid, oneshot::Sender<Option<std::path::PathBuf>>),
-    Dismiss(Option<Uuid>, oneshot::Sender<Result<(), String>>),
+    Dismiss(Option<Uuid>, oneshot::Sender<Result<(), TransferError>>),
     Event(TransferEvent),
     Cancel(Uuid, oneshot::Sender<bool>),
     Stop,
 }
 
-pub(super) async fn cancel_one(jobs: &UnboundedSender<Job>, id: Uuid) -> Result<(), String> {
+pub(super) async fn cancel_one(jobs: &UnboundedSender<Job>, id: Uuid) -> Result<(), TransferError> {
     let (reply, result) = oneshot::channel();
     jobs.send(Job::Cancel(id, reply))
-        .map_err(|_| "无法取消传输".to_string())?;
+        .map_err(|_| TransferError::CancelFailed)?;
     match result.await {
         Ok(true) => Ok(()),
-        Ok(false) => Err("该记录无法取消".into()),
-        Err(_) => Err("无法取消传输".into()),
+        Ok(false) => Err(TransferError::CancelDenied),
+        Err(_) => Err(TransferError::CancelFailed),
     }
 }
 
@@ -62,7 +63,7 @@ pub(super) async fn drive<Fut, C>(
     mut attention: impl FnMut(),
     cancel: impl Fn(Uuid) -> C,
 ) where
-    Fut: Future<Output = Result<Uuid, String>>,
+    Fut: Future<Output = Result<Uuid, TransferError>>,
     C: Future<Output = bool> + Send + 'static,
 {
     let mut sources = HashMap::<Uuid, Vec<PathBuf>>::new();
@@ -86,7 +87,7 @@ pub(super) async fn drive<Fut, C>(
                         }) && sources.get(&old) == Some(&paths)
                     };
                     if !allowed {
-                        let _ = reply.send(Err("该记录无法重新发送".into()));
+                        let _ = reply.send(Err(TransferError::RetryDenied));
                         continue;
                     }
                 }
@@ -315,8 +316,6 @@ pub(super) async fn drive<Fut, C>(
     while cancels.join_next().await.is_some() {}
 }
 
-const DISMISS_DENIED: &str = "该记录无法移除";
-
 fn mark_later_send(snapshot: &mut TransferSnapshot, index: usize) {
     let record = &snapshot.records[index];
     if record.direction != Direction::Send {
@@ -343,7 +342,7 @@ pub(super) fn dismiss(
     sources: &mut HashMap<Uuid, Vec<PathBuf>>,
     saved: &mut HashMap<Uuid, FirstPath>,
     id: Option<Uuid>,
-) -> Result<Option<Update>, String> {
+) -> Result<Option<Update>, TransferError> {
     match id {
         Some(id) => {
             let Some(index) = snapshot
@@ -351,10 +350,10 @@ pub(super) fn dismiss(
                 .iter()
                 .position(|record| record.transfer_id == id)
             else {
-                return Err(DISMISS_DENIED.into());
+                return Err(TransferError::DismissDenied);
             };
             if !snapshot.records[index].state.is_terminal() {
-                return Err(DISMISS_DENIED.into());
+                return Err(TransferError::DismissDenied);
             }
             mark_later_send(snapshot, index);
             snapshot.records.remove(index);
@@ -399,11 +398,11 @@ pub(super) fn dismiss(
 pub(super) async fn dismiss_records(
     jobs: &UnboundedSender<Job>,
     id: Option<Uuid>,
-) -> Result<(), String> {
+) -> Result<(), TransferError> {
     let (reply, result) = oneshot::channel();
     jobs.send(Job::Dismiss(id, reply))
-        .map_err(|_| "无法移除记录".to_string())?;
-    result.await.map_err(|_| "无法移除记录".to_string())?
+        .map_err(|_| TransferError::DismissFailed)?;
+    result.await.map_err(|_| TransferError::DismissFailed)?
 }
 
 pub(super) fn reveal_path(
@@ -423,6 +422,7 @@ pub(super) fn reveal_path(
 
 #[cfg(test)]
 mod tests {
+    use super::TransferError;
     use super::{Job, cancel_one, dismiss, dismiss_records, drive, reveal_path};
     use crate::transfer::download::FirstPath;
     use crate::transfer::receive::Inbox;
@@ -603,7 +603,7 @@ mod tests {
                     async move {
                         assert!(snapshot.try_lock().is_ok());
                         submit_tx.send(Job::Stop).unwrap();
-                        Err("文件太多，请分批发送".into())
+                        Err(TransferError::TooManyFiles)
                     }
                 },
                 |update| {
@@ -665,11 +665,13 @@ mod tests {
             );
             let before = snapshot.lock().unwrap().clone();
             let expected = [
-                "无法读取「空.txt」",
-                "暂不支持发送文件夹",
-                "对方不在线，或对方版本不支持接收",
-                "文件太多，请分批发送",
-                "无法开始发送",
+                TransferError::FileUnreadable {
+                    file_name: "空.txt".into(),
+                },
+                TransferError::FolderUnsupported,
+                TransferError::PeerOffline,
+                TransferError::TooManyFiles,
+                TransferError::StartFailed,
             ];
             for i in 0..5 {
                 match i {
@@ -715,9 +717,9 @@ mod tests {
                             } else {
                                 let retry = submits.fetch_add(1, Ordering::SeqCst);
                                 if retry == 0 {
-                                    Err("文件太多，请分批发送".into())
+                                    Err(TransferError::TooManyFiles)
                                 } else {
-                                    Err("无法开始发送".into())
+                                    Err(TransferError::StartFailed)
                                 }
                             }
                         }
@@ -796,7 +798,7 @@ mod tests {
             let second = start_paths(&tx, second_source.1, Some(old), lookup).await;
             let new_id = first.unwrap();
             assert_ne!(new_id, old);
-            assert_eq!(second.unwrap_err(), "该记录无法重新发送");
+            assert_eq!(second.unwrap_err(), TransferError::RetryDenied);
             assert_eq!(submits.load(Ordering::SeqCst), 1);
             let published = updates.lock().unwrap().clone();
             let frame = &published[0];
@@ -881,7 +883,7 @@ mod tests {
         .unwrap();
     }
 
-    async fn register(tx: &mpsc::UnboundedSender<Job>, id: Uuid) -> Result<Uuid, String> {
+    async fn register(tx: &mpsc::UnboundedSender<Job>, id: Uuid) -> Result<Uuid, TransferError> {
         let (reply, result) = oneshot::channel();
         tx.send(Job::Start {
             batch: batch(),
@@ -971,11 +973,11 @@ mod tests {
                     }
                     assert_eq!(
                         cancel_one(&caller_tx, a).await.unwrap_err(),
-                        "该记录无法取消"
+                        TransferError::CancelDenied
                     );
                     assert_eq!(
                         cancel_one(&caller_tx, Uuid::nil()).await.unwrap_err(),
-                        "该记录无法取消"
+                        TransferError::CancelDenied
                     );
                     assert_eq!(*calls.lock().unwrap(), [a, b]);
                     let published = published.lock().unwrap().clone();
@@ -1033,7 +1035,7 @@ mod tests {
                     let before = snapshot.lock().unwrap().clone();
                     assert_eq!(
                         cancel_one(&caller_tx, a).await.unwrap_err(),
-                        "该记录无法取消"
+                        TransferError::CancelDenied
                     );
                     assert_eq!(*snapshot.lock().unwrap(), before);
                     caller_tx
@@ -1057,7 +1059,10 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(cancel_one(&tx, a).await.unwrap_err(), "无法取消传输");
+        assert_eq!(
+            cancel_one(&tx, a).await.unwrap_err(),
+            TransferError::CancelFailed
+        );
     }
 
     fn sample_record(id: Uuid, direction: Direction, state: RecordState) -> TransferRecord {
@@ -1191,7 +1196,7 @@ mod tests {
             dismiss(&mut snapshot, &mut sources, &mut saved, Some(waiting_id)).unwrap_err(),
             dismiss(&mut snapshot, &mut sources, &mut saved, Some(live)).unwrap_err(),
         ];
-        assert_eq!(denied, ["该记录无法移除"; 3]);
+        assert_eq!(denied, [const { TransferError::DismissDenied }; 3]);
 
         let first = dismiss(&mut snapshot, &mut sources, &mut saved, Some(old))
             .unwrap()
@@ -1208,7 +1213,7 @@ mod tests {
             matches!(second, crate::transfer::records::Update::Changed(_)),
             third.is_some(),
         ];
-        assert_eq!(denied, ["该记录无法移除"; 3]);
+        assert_eq!(denied, [const { TransferError::DismissDenied }; 3]);
         assert_eq!(sequences, [7, 8, 9, 9]);
         assert_eq!(changed, [true, true, false]);
         if let crate::transfer::records::Update::Changed(frame) = &second {
@@ -1260,7 +1265,7 @@ mod tests {
             }))
             .unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;
-            assert_eq!(late.unwrap_err(), "该记录无法重新发送");
+            assert_eq!(late.unwrap_err(), TransferError::RetryDenied);
             assert!(retry_source(&tx, old).await.is_err());
             let extra_submits = submits.load(Ordering::SeqCst);
             assert_eq!(extra_submits, 0);
@@ -1333,7 +1338,7 @@ mod tests {
                     assert_eq!(replaced, new);
                     let delete_replaced = dismiss_records(&caller_tx, Some(old)).await;
                     let remaining_id = snapshot.lock().unwrap().records[0].transfer_id;
-                    assert_eq!(delete_replaced.unwrap_err(), "该记录无法移除");
+                    assert_eq!(delete_replaced.unwrap_err(), TransferError::DismissDenied);
                     assert_eq!(remaining_id, new);
                     caller_tx.send(Job::Stop).unwrap();
                 }

@@ -7,11 +7,9 @@ use local_first_core::discovery::DeviceInfo;
 use local_first_core::transfer::{ItemKind, OutgoingItem, TransferService};
 use uuid::Uuid;
 
+use super::TransferError;
 use super::source::FileSource;
 
-const OFFLINE: &str = "对方不在线，或对方版本不支持接收";
-const TOO_MANY: &str = "文件太多，请分批发送";
-const START_FAILED: &str = "无法开始发送";
 const MAX_FILE_NAME_BYTES: usize = 255;
 
 pub(super) struct Batch {
@@ -20,13 +18,17 @@ pub(super) struct Batch {
     pub(super) items: Vec<OutgoingItem>,
 }
 
-pub(super) fn checked_name(name: &OsStr) -> Result<String, String> {
+pub(super) fn checked_name(name: &OsStr) -> Result<String, TransferError> {
     let display = name.to_string_lossy();
     let Some(utf8) = name.to_str() else {
-        return Err(format!("文件名过长：「{display}」"));
+        return Err(TransferError::FileNameTooLong {
+            file_name: display.into_owned(),
+        });
     };
     if utf8.len() > MAX_FILE_NAME_BYTES {
-        return Err(format!("文件名过长：「{utf8}」"));
+        return Err(TransferError::FileNameTooLong {
+            file_name: utf8.to_owned(),
+        });
     }
     if matches!(utf8, "" | "." | "..")
         || utf8.contains(['/', '\\', ':'])
@@ -37,8 +39,10 @@ pub(super) fn checked_name(name: &OsStr) -> Result<String, String> {
     Ok(utf8.to_owned())
 }
 
-fn unreadable_name(name: &str) -> String {
-    format!("无法读取「{name}」")
+fn unreadable_name(name: &str) -> TransferError {
+    TransferError::FileUnreadable {
+        file_name: name.to_owned(),
+    }
 }
 
 fn path_label(path: &Path) -> String {
@@ -50,14 +54,14 @@ fn path_label(path: &Path) -> String {
 pub(super) async fn prepare(
     paths: &[PathBuf],
     lookup: impl FnOnce() -> (Option<DeviceInfo>, Vec<SocketAddrV4>),
-) -> Result<Batch, String> {
+) -> Result<Batch, TransferError> {
     let mut items = Vec::with_capacity(paths.len());
     for path in paths {
         let metadata = tokio::fs::metadata(&path)
             .await
             .map_err(|_| unreadable_name(&path_label(path)))?;
         if metadata.is_dir() {
-            return Err("暂不支持发送文件夹".into());
+            return Err(TransferError::FolderUnsupported);
         }
         let name = path
             .file_name()
@@ -77,7 +81,7 @@ pub(super) async fn prepare(
     }
     let (peer, candidates) = lookup();
     let Some(peer) = peer.filter(|_| !candidates.is_empty()) else {
-        return Err(OFFLINE.into());
+        return Err(TransferError::PeerOffline);
     };
     Ok(Batch {
         peer,
@@ -86,21 +90,25 @@ pub(super) async fn prepare(
     })
 }
 
-pub(super) async fn enqueue(service: &TransferService, batch: Batch) -> Result<Uuid, String> {
+pub(super) async fn enqueue(
+    service: &TransferService,
+    batch: Batch,
+) -> Result<Uuid, TransferError> {
     service
         .send_candidates(&batch.peer.device_id, batch.candidates, batch.items)
         .await
         .map_err(|error| {
             if error.kind() == ErrorKind::InvalidInput {
-                TOO_MANY.into()
+                TransferError::TooManyFiles
             } else {
-                START_FAILED.into()
+                TransferError::StartFailed
             }
         })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::TransferError;
     use super::{Batch, checked_name, enqueue, prepare};
     use local_first_core::discovery::DeviceInfo;
     use local_first_core::identity::{DeviceIdentity, Platform};
@@ -131,7 +139,9 @@ mod tests {
         assert_eq!(checked_name(OsStr::new(&n)).unwrap(), n);
         assert_eq!(
             checked_name(OsStr::new(&format!("{n}a"))).unwrap_err(),
-            format!("文件名过长：「{n}a」")
+            TransferError::FileNameTooLong {
+                file_name: format!("{n}a")
+            }
         );
         #[cfg(windows)]
         {
@@ -139,7 +149,9 @@ mod tests {
             use std::os::windows::ffi::OsStringExt;
             assert_eq!(
                 checked_name(&OsString::from_wide(&[0xd800])).unwrap_err(),
-                "文件名过长：「\u{fffd}」"
+                TransferError::FileNameTooLong {
+                    file_name: "\u{fffd}".into()
+                }
             );
         }
     }
@@ -180,8 +192,13 @@ mod tests {
             }
         );
         for (bad, message) in [
-            (folder, "暂不支持发送文件夹"),
-            (lost, "无法读取「丢失.txt」"),
+            (folder, TransferError::FolderUnsupported),
+            (
+                lost,
+                TransferError::FileUnreadable {
+                    file_name: "丢失.txt".into(),
+                },
+            ),
         ] {
             assert_eq!(
                 prepare(&[ok.clone(), bad], || panic!())
@@ -197,7 +214,9 @@ mod tests {
                 .await
                 .err()
                 .unwrap(),
-            format!("文件名过长：「{}a」", "中".repeat(85))
+            TransferError::FileNameTooLong {
+                file_name: format!("{}a", "中".repeat(85))
+            }
         );
         for p in [Some(peer.clone()), None] {
             assert_eq!(
@@ -205,7 +224,7 @@ mod tests {
                     .await
                     .err()
                     .unwrap(),
-                "对方不在线，或对方版本不支持接收"
+                TransferError::PeerOffline
             );
         }
     }
@@ -242,7 +261,7 @@ mod tests {
         };
         assert_eq!(
             enqueue(&service, batch).await.unwrap_err(),
-            "文件太多，请分批发送"
+            TransferError::TooManyFiles
         );
         service.shutdown().await.unwrap();
         assert!(events.try_recv().is_err());

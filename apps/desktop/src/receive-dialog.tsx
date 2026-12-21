@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { errorMessage, uiError, type UiError } from "@/i18n/errors";
 import { PinMarker } from "@/device-list";
 import {
   pendingReceives,
@@ -40,6 +42,7 @@ function FileName({ name }: { name: string }) {
 }
 
 function ReceivePrompt({ head, queued }: { head: PendingReceive; queued: number }) {
+  const { t } = useTranslation();
   const { files, expiresAt } = head.pending;
   const multiple = files.length > 1;
   const FileRow = multiple ? "label" : "div";
@@ -47,7 +50,7 @@ function ReceivePrompt({ head, queued }: { head: PendingReceive; queued: number 
   const allRef = useRef<HTMLInputElement>(null);
   const busyId = useRef<string | undefined>(undefined);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | undefined>(undefined);
+  const [error, setError] = useState<UiError>();
   const [selected, setSelected] = useState(() => new Set(files.map((file) => file.index)));
   const choice = useMemo(() => receiveChoice(files, selected), [files, selected]);
   const [left, setLeft] = useState(() => secondsLeft(expiresAt, Date.now()));
@@ -81,8 +84,8 @@ function ReceivePrompt({ head, queued }: { head: PendingReceive; queued: number 
       await respondToTransfer(id, indices);
     } catch (cause) {
       if (busyId.current !== id) return;
-      const message = String(cause);
-      if (message.includes("保存失败")) setError("保存失败");
+      const error = uiError(cause);
+      if (error.code !== "requestExpired") setError(error);
       setBusy(false);
       busyId.current = undefined;
     }
@@ -114,15 +117,17 @@ function ReceivePrompt({ head, queued }: { head: PendingReceive; queued: number 
       <div className="dialog-head">
         <PinMarker platform={head.peer.platform} />
         <div className="receive-source">
-          <strong id="dialog-title">来自 {head.peer.displayName}</strong>
+          <strong id="dialog-title">{t("receive.from", { name: head.peer.displayName })}</strong>
           {(multiple || queued > 0) && (
             <div className="receive-meta">
               {multiple && (
                 <span id="receive-total">
-                  {files.length} 个文件 · {formatSize(head.totalBytes)}
+                  {t("receive.files", { count: files.length })} · {formatSize(head.totalBytes)}
                 </span>
               )}
-              {queued > 0 && <span className="receive-queue">另有 {queued} 笔排队</span>}
+              {queued > 0 && (
+                <span className="receive-queue">{t("receive.queued", { count: queued })}</span>
+              )}
             </div>
           )}
         </div>
@@ -137,9 +142,10 @@ function ReceivePrompt({ head, queued }: { head: PendingReceive; queued: number 
               disabled={locked}
               onChange={toggleAll}
             />
-            <span className="name">全选</span>
+            <span className="name">{t("receive.all")}</span>
             <span className="size">
-              已选 {choice.indices.length}/{files.length} · {formatSize(choice.selectedBytes)}
+              {t("receive.selected", { selected: choice.indices.length, total: files.length })} ·{" "}
+              {formatSize(choice.selectedBytes)}
             </span>
           </label>
         )}
@@ -162,9 +168,9 @@ function ReceivePrompt({ head, queued }: { head: PendingReceive; queued: number 
       </div>
       <div className="dialog-foot">
         <span className="info">
-          <span className="receive-location">保存到「下载」</span>
+          <span className="receive-location">{t("receive.location")}</span>
           <br />
-          <span className="receive-countdown">{left} 秒后自动拒绝</span>
+          <span className="receive-countdown">{t("receive.countdown", { count: left })}</span>
         </span>
         <span className="buttons">
           <button
@@ -173,7 +179,7 @@ function ReceivePrompt({ head, queued }: { head: PendingReceive; queued: number 
             disabled={locked}
             onClick={() => decide([])}
           >
-            拒绝
+            {t("receive.reject")}
           </button>
           <button
             className="send-button"
@@ -184,13 +190,15 @@ function ReceivePrompt({ head, queued }: { head: PendingReceive; queued: number 
               void decide(choice.indices);
             }}
           >
-            {choice.label}
+            {choice.mixed
+              ? t("receive.partial", { count: choice.indices.length })
+              : t("receive.accept")}
           </button>
         </span>
       </div>
       {error && (
         <p className="receive-error" role="alert">
-          {error}
+          {errorMessage(t, error)}
         </p>
       )}
     </dialog>
@@ -202,6 +210,7 @@ export function ReceiveDialog({
 }: {
   records: readonly TransferRecord[];
 }): React.JSX.Element | null {
+  const { t } = useTranslation();
   const queue = useMemo(() => pendingReceives(records), [records]);
   const head = queue[0];
   const previousWaiting = useRef(new Set<string>());
@@ -230,7 +239,7 @@ export function ReceiveDialog({
     <>
       {timedOutTransfer && (
         <p className="receive-toast" role="status">
-          已超时，自动拒绝
+          {t("receive.expired")}
         </p>
       )}
       {head && <ReceivePrompt key={head.transferId} head={head} queued={queue.length - 1} />}

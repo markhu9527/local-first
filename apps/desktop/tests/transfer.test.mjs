@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createInstance } from "i18next";
+import { zhCN } from "../src/i18n/locales/zh-CN.ts";
 import { createPanelProgress } from "../src/panel-progress.ts";
 import { createPeerProgress, summarizePeer } from "../src/peer-progress.ts";
 import {
@@ -22,8 +24,12 @@ import {
   secondsLeft,
   splitTransfers,
   subscribeTransfers,
-  transferStatus,
+  transferStatus as localizedStatus,
 } from "../src/transfer.ts";
+
+const i18n = createInstance();
+await i18n.init({ lng: "zh-CN", resources: { "zh-CN": { translation: zhCN } } });
+const transferStatus = (record) => localizedStatus(i18n.t, record);
 
 const id = "00000000-0000-0000-0000-000000000001";
 
@@ -335,21 +341,18 @@ test("choiceUsesOriginalIndices", () => {
     selectedBytes: "9007199254741003",
     all: true,
     mixed: false,
-    label: "接收",
   });
   assert.deepEqual(choose(90, 7), {
     indices: [7, 90],
     selectedBytes: "9007199254740995",
     all: false,
     mixed: true,
-    label: "接收 2 个",
   });
   assert.deepEqual(choose(), {
     indices: [],
     selectedBytes: "0",
     all: false,
     mixed: false,
-    label: "接收",
   });
 });
 
@@ -442,13 +445,16 @@ test("retryContinuesAfterError", async () => {
     __TAURI_INTERNALS__: {
       invoke(command, args) {
         calls.push([command, args]);
-        if (args.transferId === "a1") return Promise.reject("无法读取「空.txt」");
+        if (args.transferId === "a1")
+          return Promise.reject({ code: "fileUnreadable", fileName: "空.txt" });
         return Promise.resolve(`new-${args.transferId}`);
       },
     },
   };
   try {
-    assert.deepEqual(await retryTransfers(["a1", "a2", "a3"]), ["无法读取「空.txt」"]);
+    assert.deepEqual(await retryTransfers(["a1", "a2", "a3"]), [
+      { code: "fileUnreadable", fileName: "空.txt" },
+    ]);
     assert.deepEqual(
       calls,
       ["a1", "a2", "a3"].map((transferId) => ["transfer_retry", { transferId }]),
@@ -584,13 +590,13 @@ test("cancelScopeByDevice", () => {
   assert.deepEqual(
     cancelActionsByPeer(records),
     new Map([
-      [a, { ids: ["connect", "wait", "send", "receive"], label: "取消收发" }],
-      [b, { ids: ["other"], label: "取消接收" }],
+      [a, { ids: ["connect", "wait", "send", "receive"], labelKey: "cancelBoth" }],
+      [b, { ids: ["other"], labelKey: "cancelReceive" }],
     ]),
   );
   assert.deepEqual(cancelActionsByPeer(records.slice(0, 3)).get(a), {
     ids: ["connect", "wait", "send"],
-    label: "取消发送",
+    labelKey: "cancelSend",
   });
   assert.equal(cancelActionsByPeer(records.slice(4)).has(a), false);
 });
@@ -607,7 +613,7 @@ test("cancelBatchIsBounded", async () => {
           return new Promise((resolve) => {
             release = resolve;
           });
-        if (args.transferId === "two") return Promise.reject("该记录无法取消");
+        if (args.transferId === "two") return Promise.reject({ code: "cancelDenied" });
         return Promise.resolve();
       },
     },
@@ -621,7 +627,7 @@ test("cancelBatchIsBounded", async () => {
       ["one", "two", "three"].map((transferId) => ["transfer_cancel", { transferId }]),
     );
     release();
-    assert.deepEqual(await result, ["该记录无法取消"]);
+    assert.deepEqual(await result, [{ code: "cancelDenied" }]);
     assert.equal(calls.length, 3);
     await cancelTransfer("solo");
     assert.deepEqual(calls.at(-1), ["transfer_cancel", { transferId: "solo" }]);

@@ -8,8 +8,25 @@ export type DeviceInfo = {
   platform: Platform;
 };
 
+type DiscoveryFailure =
+  | { code: "bind"; port: number }
+  | {
+      code:
+        | "noNetwork"
+        | "invalidPort"
+        | "socket"
+        | "multicast"
+        | "worker"
+        | "encode"
+        | "announce"
+        | "readTimeout"
+        | "receive";
+    };
+
 type DiscoveryStatus =
-  { kind: "starting" } | { kind: "running" } | { kind: "failed"; message: string };
+  | { kind: "starting" }
+  | { kind: "running" }
+  | { kind: "failed"; reason: DiscoveryFailure; message: string };
 
 export type DiscoverySnapshot = {
   sequence: number;

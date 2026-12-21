@@ -63,11 +63,30 @@ pub struct DeviceInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "camelCase")]
+pub enum DiscoveryFailure {
+    NoNetwork,
+    InvalidPort,
+    Socket,
+    Bind { port: u16 },
+    Multicast,
+    Worker,
+    Encode,
+    Announce,
+    ReadTimeout,
+    Receive,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum DiscoveryStatus {
     Starting,
     Running,
-    Failed { message: String },
+    /// reason 供界面本地化，message 保留底层诊断信息。
+    Failed {
+        reason: DiscoveryFailure,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,8 +247,9 @@ impl DiscoveryService {
                 self.worker = Some(worker);
                 Ok(())
             }
-            Err(error) => {
+            Err((reason, error)) => {
                 self.shared.set_status(DiscoveryStatus::Failed {
+                    reason,
                     message: error.to_string(),
                 });
                 Err(error)
@@ -275,6 +295,7 @@ impl DiscoveryService {
             let _ = self.start_on_interfaces(config, interfaces);
         } else {
             self.shared.reset(DiscoveryStatus::Failed {
+                reason: DiscoveryFailure::NoNetwork,
                 message: "无可用网络".into(),
             });
         }
@@ -304,11 +325,15 @@ impl DiscoveryService {
         }
     }
 
-    fn spawn_worker(&self, config: DiscoveryConfig, interfaces: &[Ipv4Addr]) -> io::Result<Worker> {
+    fn spawn_worker(
+        &self,
+        config: DiscoveryConfig,
+        interfaces: &[Ipv4Addr],
+    ) -> Result<Worker, (DiscoveryFailure, io::Error)> {
         if config.port == 0 {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "设备发现端口必须大于 0",
+            return Err((
+                DiscoveryFailure::InvalidPort,
+                io::Error::new(ErrorKind::InvalidInput, "设备发现端口必须大于 0"),
             ));
         }
         let socket = open_socket(config, interfaces)?;
@@ -318,15 +343,18 @@ impl DiscoveryService {
         let thread = thread::Builder::new()
             .name("local-first-discovery".into())
             .spawn(move || {
-                if let Err(message) =
+                if let Err((reason, message)) =
                     run_discovery(&shared, socket, &worker_signal, config.transfer_port)
                     && worker_signal.load(Ordering::Acquire) == WorkerSignal::Run as u8
                 {
-                    shared.set_status(DiscoveryStatus::Failed { message });
+                    shared.set_status(DiscoveryStatus::Failed { reason, message });
                 }
             })
             .map_err(|error| {
-                io::Error::new(error.kind(), format!("无法创建设备发现线程：{error}"))
+                (
+                    DiscoveryFailure::Worker,
+                    io::Error::new(error.kind(), format!("无法创建设备发现线程：{error}")),
+                )
             })?;
         Ok(Worker { signal, thread })
     }
@@ -343,17 +371,25 @@ fn run_discovery(
     socket: DiscoverySocket,
     signal: &AtomicU8,
     transfer_port: Option<NonZeroU16>,
-) -> Result<(), String> {
+) -> Result<(), (DiscoveryFailure, String)> {
     let packet = encode_announce(&Announcement {
         device: shared.local.clone(),
         instance_id: shared.instance_id,
         transfer_port,
     })
-    .map_err(|error| format!("无法编码本机公告：{error}"))?;
+    .map_err(|error| {
+        (
+            DiscoveryFailure::Encode,
+            format!("无法编码本机公告：{error}"),
+        )
+    })?;
     let announce = || {
-        socket
-            .announce(&packet)
-            .map_err(|error| format!("无法发送设备公告：{error}"))
+        socket.announce(&packet).map_err(|error| {
+            (
+                DiscoveryFailure::Announce,
+                format!("无法发送设备公告：{error}"),
+            )
+        })
     };
     if signal.load(Ordering::Acquire) != WorkerSignal::Run as u8 {
         return Ok(());
@@ -390,7 +426,12 @@ fn run_discovery(
             socket
                 .socket
                 .set_read_timeout(Some(timeout))
-                .map_err(|error| format!("无法设置设备发现接收超时：{error}"))?;
+                .map_err(|error| {
+                    (
+                        DiscoveryFailure::ReadTimeout,
+                        format!("无法设置设备发现接收超时：{error}"),
+                    )
+                })?;
             read_timeout = timeout;
         }
 
@@ -408,7 +449,12 @@ fn run_discovery(
                     error.kind(),
                     ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
                 ) => {}
-            Err(error) => return Err(format!("无法接收设备公告：{error}")),
+            Err(error) => {
+                return Err((
+                    DiscoveryFailure::Receive,
+                    format!("无法接收设备公告：{error}"),
+                ));
+            }
         }
     }
     if signal.load(Ordering::Acquire) == WorkerSignal::Exit as u8

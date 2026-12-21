@@ -3,6 +3,8 @@ import { IconContext } from "@phosphor-icons/react/dist/lib/context";
 import { isTauri } from "@tauri-apps/api/core";
 import { StrictMode, useCallback, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { useTranslation } from "react-i18next";
+import "@/i18n";
 import logo from "@/assets/logo.svg";
 import { DeviceList } from "@/device-list";
 import { createPanelProgress } from "@/panel-progress";
@@ -15,6 +17,7 @@ import { WindowControls } from "@/window-controls";
 import "./index.css";
 
 function App() {
+  const { t } = useTranslation();
   const [theme, setTheme] = useState<Theme>("light");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsButton = useRef<HTMLButtonElement>(null);
@@ -38,8 +41,8 @@ function App() {
           ref={settingsButton}
           className="settings-button icon-button"
           type="button"
-          aria-label="设置"
-          title="设置"
+          aria-label={t("settings.title")}
+          title={t("settings.title")}
           aria-pressed={settingsOpen}
           data-tauri-drag-region="false"
           onClick={() => setSettingsOpen(!settingsOpen)}

@@ -54,9 +54,9 @@ test("menuUsesAllEligibleRecords", () => {
   };
   const items = deviceMenuItems(b, state);
   assert.deepEqual(items, [
-    { key: "send", label: "发送文件…", disabled: false },
-    { key: "cancel", label: "取消收发", disabled: false, ids: ["w", "r"] },
-    { key: "retry", label: "重新发送", disabled: false, ids: ["d", "f"] },
+    { key: "send", labelKey: "pick", disabled: false },
+    { key: "cancel", labelKey: "cancelBoth", disabled: false, ids: ["w", "r"] },
+    { key: "retry", labelKey: "retry", disabled: false, ids: ["d", "f"] },
   ]);
   const busy = { ...state, sending: true, cancelling: new Set([b]), resending: new Set([b]) };
   assert.deepEqual(
@@ -68,20 +68,20 @@ test("menuUsesAllEligibleRecords", () => {
     [true, false, false],
   );
   assert.deepEqual(
-    deviceMenuItems("empty", state).map((i) => [i.label, i.disabled]),
+    deviceMenuItems("empty", state).map((i) => [i.labelKey, i.disabled]),
     [
-      ["发送文件…", false],
-      ["取消发送", true],
-      ["重新发送", true],
+      ["pick", false],
+      ["cancelSend", true],
+      ["retry", true],
     ],
   );
 });
 
 test("skipDisabledAndWrap", () => {
   const items = [
-    { key: "send", label: "发送文件…", disabled: false },
-    { key: "cancel", label: "取消收发", disabled: false, ids: ["w", "r"] },
-    { key: "retry", label: "重新发送", disabled: false, ids: ["d", "f"] },
+    { key: "send", labelKey: "pick", disabled: false },
+    { key: "cancel", labelKey: "cancelBoth", disabled: false, ids: ["w", "r"] },
+    { key: "retry", labelKey: "retry", disabled: false, ids: ["d", "f"] },
   ];
   const two = items.map((item) => (item.key === "cancel" ? { ...item, disabled: true } : item));
   const none = items.map((item) => ({ ...item, disabled: true }));

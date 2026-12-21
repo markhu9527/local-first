@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 
-use super::DiscoveryConfig;
+use super::{DiscoveryConfig, DiscoveryFailure};
 
 pub(super) const MULTICAST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 42, 99);
 pub(super) const SOCKET_TIMEOUT: Duration = Duration::from_millis(200);
@@ -58,13 +58,21 @@ pub(super) fn receive_datagram(
 pub(super) fn open_socket(
     config: DiscoveryConfig,
     interfaces: &[Ipv4Addr],
-) -> io::Result<DiscoverySocket> {
-    let socket_error = |error| operation_error("无法打开设备发现套接字", error);
+) -> Result<DiscoverySocket, (DiscoveryFailure, io::Error)> {
+    let socket_error = |error| {
+        (
+            DiscoveryFailure::Socket,
+            operation_error("无法打开设备发现套接字", error),
+        )
+    };
     let socket =
         Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(socket_error)?;
     socket.set_reuse_address(true).map_err(socket_error)?;
     bind_socket(&socket, config).map_err(|error| {
-        operation_error(&format!("无法绑定设备发现端口 {}", config.port), error)
+        (
+            DiscoveryFailure::Bind { port: config.port },
+            operation_error(&format!("无法绑定设备发现端口 {}", config.port), error),
+        )
     })?;
     #[cfg(debug_assertions)]
     check_loopback_fault(config, "network", ErrorKind::NetworkUnreachable)
@@ -91,14 +99,17 @@ fn operation_error(context: &str, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{context}：{error}"))
 }
 
-fn multicast_error(error: io::Error) -> io::Error {
-    let context = match error.kind() {
-        ErrorKind::NetworkDown | ErrorKind::NetworkUnreachable | ErrorKind::AddrNotAvailable => {
-            "无可用网络"
-        }
-        _ => "无法配置设备发现组播",
-    };
-    operation_error(context, error)
+fn multicast_error(error: io::Error) -> (DiscoveryFailure, io::Error) {
+    match error.kind() {
+        ErrorKind::NetworkDown | ErrorKind::NetworkUnreachable | ErrorKind::AddrNotAvailable => (
+            DiscoveryFailure::NoNetwork,
+            operation_error("无可用网络", error),
+        ),
+        _ => (
+            DiscoveryFailure::Multicast,
+            operation_error("无法配置设备发现组播", error),
+        ),
+    }
 }
 
 fn bind_socket(socket: &Socket, config: DiscoveryConfig) -> io::Result<()> {

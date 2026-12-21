@@ -98,7 +98,7 @@ fn discover_peer(
     let target = loop {
         let snapshot = discovery.snapshot();
         match snapshot.status {
-            DiscoveryStatus::Failed { message } => panic!("发现失败，{message}"),
+            DiscoveryStatus::Failed { message, .. } => panic!("发现失败，{message}"),
             DiscoveryStatus::Running if !snapshot.peers.is_empty() => {
                 let [peer] = snapshot.peers.as_slice() else {
                     panic!("预期仅有一个对端，收到 {:?}", snapshot.peers);

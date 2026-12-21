@@ -5,10 +5,9 @@ use serde::Serialize;
 use tauri::{AppHandle, DragDropEvent, Manager, State, Window, WindowEvent};
 use uuid::Uuid;
 
+use super::TransferError;
 use super::TransferRuntime;
 use crate::discovery::DiscoveryState;
-
-const STALE: &str = "拖放已失效，请重新拖入文件";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -120,10 +119,10 @@ impl Session {
         self.detail(Phase::Leave, None)
     }
 
-    fn take(&mut self, drop_id: u64) -> Result<Vec<PathBuf>, String> {
+    fn take(&mut self, drop_id: u64) -> Result<Vec<PathBuf>, TransferError> {
         match &self.staged {
             Some((id, _)) if *id == drop_id => Ok(self.staged.take().unwrap().1),
-            _ => Err(STALE.to_string()),
+            _ => Err(TransferError::StaleDrop),
         }
     }
 
@@ -256,13 +255,14 @@ pub(crate) async fn transfer_send_drop(
     discovery: State<'_, DiscoveryState>,
     drop_id: u64,
     device_id: String,
-) -> Result<Uuid, String> {
+) -> Result<Uuid, TransferError> {
     let paths = drag.0.lock().expect("拖放状态锁已损坏").take(drop_id)?;
     state.send_paths(&discovery, &device_id, paths).await
 }
 
 #[cfg(test)]
 mod tests {
+    use super::TransferError;
     use super::{Detail, Phase, Session, contains_folder, css};
     use serde_json::json;
     use std::path::PathBuf;
@@ -335,7 +335,7 @@ mod tests {
     fn latest_drop_once() {
         let (_dir, paths, _folder) = fixture();
         let mut s = Session::default();
-        let stale = "拖放已失效，请重新拖入文件";
+        let stale = TransferError::StaleDrop;
         let one = vec![paths[1].clone()];
         assert_eq!(s.take(1).unwrap_err(), stale);
         put(&mut s, Phase::Enter, paths.clone());

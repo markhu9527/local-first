@@ -13,9 +13,6 @@ export type FileDrag = {
 
 export type DragView = { fileCount: number; hasFolder: boolean; targetId?: string };
 
-const folderHint = "暂不支持发送文件夹，请只拖入文件";
-const missHint = "请把文件拖到设备上";
-
 export function sendDrop(dropId: number, deviceId: string): Promise<string> {
   return invoke<string>("transfer_send_drop", { dropId, deviceId });
 }
@@ -42,7 +39,7 @@ function sameView(current: DragView | undefined, next: DragView | undefined) {
 export function useFileDrag(
   peers: readonly DeviceInfo[],
   select: (id: string) => void,
-  report: (message: string | undefined) => void,
+  report: (error: unknown) => void,
 ): DragView | undefined {
   const [view, setView] = useState<DragView>();
   const last = useRef<{ x: number; y: number } | undefined>(undefined);
@@ -92,15 +89,15 @@ export function useFileDrag(
     hoverTarget.current = undefined;
     setView(undefined);
     if (detail.hasFolder) {
-      report(folderHint);
+      report({ code: "dropFolder" });
       return;
     }
     if (unmoved && previousGone) {
-      report(missHint);
+      report({ code: "dropMiss" });
       return;
     }
     if (!hit) {
-      report(missHint);
+      report({ code: "dropMiss" });
       return;
     }
     const dropId = detail.dropId;
@@ -108,7 +105,7 @@ export function useFileDrag(
     report(undefined);
     select(hit.deviceId);
     void sendDrop(dropId, hit.deviceId).catch((error: unknown) => {
-      report(String(error));
+      report(error);
     });
   });
 

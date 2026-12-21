@@ -4,11 +4,13 @@ import { MoonIcon } from "@phosphor-icons/react/Moon";
 import { SunIcon } from "@phosphor-icons/react/Sun";
 import { TranslateIcon } from "@phosphor-icons/react/Translate";
 import { useEffect, useRef } from "react";
+import { useTranslation } from "react-i18next";
+import { changeLanguage } from "@/i18n";
 import "./settings-page.css";
 
 const themes = [
-  { value: "light", label: "浅色", Icon: SunIcon },
-  { value: "dark", label: "深色", Icon: MoonIcon },
+  { value: "light", Icon: SunIcon },
+  { value: "dark", Icon: MoonIcon },
 ] as const;
 
 export type Theme = (typeof themes)[number]["value"];
@@ -42,6 +44,7 @@ export function SettingsPage({
   onThemeChange: (theme: Theme) => void;
   onBack: () => void;
 }) {
+  const { t, i18n } = useTranslation();
   const backButton = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     backButton.current?.focus();
@@ -59,18 +62,18 @@ export function SettingsPage({
           ref={backButton}
           className="icon-button"
           type="button"
-          aria-label="返回"
-          title="返回"
+          aria-label={t("settings.back")}
+          title={t("settings.back")}
           onClick={onBack}
         >
           <ArrowLeftIcon />
         </button>
-        <h1 id="settings-title">设置</h1>
+        <h1 id="settings-title">{t("settings.title")}</h1>
       </header>
       <fieldset>
-        <legend>主题</legend>
+        <legend>{t("settings.theme")}</legend>
         <div className="theme-options">
-          {themes.map(({ value, label, Icon }) => (
+          {themes.map(({ value, Icon }) => (
             <label key={value}>
               <input
                 className="sr-only"
@@ -84,7 +87,7 @@ export function SettingsPage({
                 <ThemePreview theme={value} />
                 <span className="theme-label">
                   <Icon />
-                  {label}
+                  {t(`settings.${value}`)}
                   {theme === value && <CheckCircleIcon weight="fill" size={18} />}
                 </span>
               </span>
@@ -94,12 +97,18 @@ export function SettingsPage({
       </fieldset>
       <div className="language-setting">
         <TranslateIcon size={20} />
-        <div>
-          <label htmlFor="language">语言</label>
-          <p id="language-hint">暂不支持切换</p>
-        </div>
-        <select id="language" disabled aria-describedby="language-hint">
-          <option value="zh-CN">简体中文</option>
+        <label htmlFor="language">{t("settings.language")}</label>
+        <select
+          id="language"
+          value={i18n.language}
+          onChange={(event) => changeLanguage(event.currentTarget.value)}
+        >
+          <option lang="zh-CN" value="zh-CN">
+            简体中文
+          </option>
+          <option lang="en" value="en">
+            English
+          </option>
         </select>
       </div>
     </section>

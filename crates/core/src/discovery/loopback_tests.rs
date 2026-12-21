@@ -59,7 +59,7 @@ fn peer_child() {
                 println!("{PREFIX}EVENT {json}");
             }
         }
-        DiscoveryStatus::Failed { message } => println!("{PREFIX}FAILED {message}"),
+        DiscoveryStatus::Failed { message, .. } => println!("{PREFIX}FAILED {message}"),
         DiscoveryStatus::Starting => {}
     });
 
@@ -490,6 +490,7 @@ fn recover_network_keeps_failure_retriable() {
             local_name: before.local_name.clone(),
             local_platform: before.local_platform,
             status: DiscoveryStatus::Failed {
+                reason: crate::discovery::DiscoveryFailure::NoNetwork,
                 message: "无可用网络".into(),
             },
             peers: vec![],
@@ -523,6 +524,7 @@ fn recover_network_keeps_failure_retriable() {
             DiscoverySnapshot {
                 sequence: starting.sequence + 1,
                 status: DiscoveryStatus::Failed {
+                    reason: crate::discovery::DiscoveryFailure::InvalidPort,
                     message: "设备发现端口必须大于 0".into(),
                 },
                 ..starting
@@ -573,6 +575,7 @@ fn retry_keeps_failed_start_retriable() {
     assert_eq!(
         first.status,
         DiscoveryStatus::Failed {
+            reason: crate::discovery::DiscoveryFailure::InvalidPort,
             message: "设备发现端口必须大于 0".into(),
         }
     );
@@ -633,6 +636,7 @@ fn retry_reaps_failed_worker() {
     assert_single_peer(&joined, &peer.device);
 
     let failure = DiscoveryStatus::Failed {
+        reason: crate::discovery::DiscoveryFailure::Receive,
         message: "测试发现线程回收".into(),
     };
     service.shared.set_status(failure.clone());

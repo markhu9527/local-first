@@ -7,6 +7,8 @@ import { FolderOpenIcon } from "@phosphor-icons/react/FolderOpen";
 import { MinusIcon } from "@phosphor-icons/react/Minus";
 import { XIcon } from "@phosphor-icons/react/X";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useTranslation } from "react-i18next";
+import { errorMessage, uiError, type UiError } from "@/i18n/errors";
 import type { PanelProgress } from "@/panel-progress";
 import { formatSize } from "@/receive-dialog";
 import {
@@ -35,11 +37,6 @@ function fileCount(record: TransferRecord) {
   return record.direction === "receive"
     ? (record.acceptedCount ?? record.fileCount)
     : record.fileCount;
-}
-
-function rowTitle(record: TransferRecord) {
-  const count = fileCount(record);
-  return count > 1 ? `${record.firstFileName} 等 ${count} 个文件` : record.firstFileName;
 }
 
 function isMoving(record: TransferRecord) {
@@ -80,13 +77,18 @@ function TransfersButton({
   onToggle: () => void;
 }) {
   const percent = usePanelValue(panel, null, () => panel.percent());
-  const progress = percent === null ? "" : `，总进度 ${percent}%`;
+  const { t } = useTranslation();
+  const title = !count
+    ? t("panel.title")
+    : percent === null
+      ? t("panel.titleActive", { count })
+      : t("panel.titleProgress", { count, percent });
   return (
     <button
       className="transfers-button icon-button"
       type="button"
-      aria-label="传输"
-      title={count ? `传输（${count} 笔进行中${progress}）` : "传输"}
+      aria-label={t("panel.title")}
+      title={title}
       aria-expanded={open}
       aria-controls="transfer-panel"
       data-tauri-drag-region="false"
@@ -131,6 +133,7 @@ function TransferRow({
   onDismiss: (id: string) => void;
   onAction: (action: "cancel" | "retry" | "reveal", id: string) => void;
 }) {
+  const { t } = useTranslation();
   const record = usePanelValue(panel, id, () => panel.get(id) ?? fallback);
   const [, setTick] = useState(0);
   useEffect(() => {
@@ -140,12 +143,19 @@ function TransferRow({
   }, [open, record]);
   const percent = isMoving(record) ? transferPercent(record) : null;
   const rate = percent === null ? null : formatRate(panel.rate(id));
-  const title = rowTitle(record);
+  const count = fileCount(record);
+  const title =
+    count > 1 ? t("panel.multiple", { name: record.firstFileName, count }) : record.firstFileName;
   const receiving = record.direction === "receive";
-  const peer = `${receiving ? "来自" : "发送给"} ${record.peer.displayName}`;
+  const peer = t(receiving ? "receive.from" : "panel.to", { name: record.peer.displayName });
   return (
     <div className="transfer" data-transfer-id={record.transferId}>
-      <span className="dir" role="img" aria-label={receiving ? "接收" : "发送"} title={peer}>
+      <span
+        className="dir"
+        role="img"
+        aria-label={t(receiving ? "panel.receiving" : "panel.sending")}
+        title={peer}
+      >
         {receiving ? <ArrowDownIcon /> : <ArrowUpIcon />}
       </span>
       <span className="t-head">
@@ -159,8 +169,8 @@ function TransferRow({
           <button
             type="button"
             data-act="cancel"
-            title={receiving ? "取消接收" : "取消发送"}
-            aria-label={receiving ? "取消接收" : "取消发送"}
+            title={t(receiving ? "actions.cancelReceive" : "actions.cancelSend")}
+            aria-label={t(receiving ? "actions.cancelReceive" : "actions.cancelSend")}
             disabled={busy}
             onClick={() => onAction("cancel", record.transferId)}
           >
@@ -171,8 +181,8 @@ function TransferRow({
           <button
             type="button"
             data-act="retry"
-            title="重新发送"
-            aria-label="重新发送"
+            title={t("actions.retry")}
+            aria-label={t("actions.retry")}
             disabled={busy}
             onClick={() => onAction("retry", record.transferId)}
           >
@@ -183,8 +193,8 @@ function TransferRow({
           <button
             type="button"
             data-act="reveal"
-            title="在文件夹中显示"
-            aria-label="在文件夹中显示"
+            title={t("actions.reveal")}
+            aria-label={t("actions.reveal")}
             disabled={busy}
             onClick={() => onAction("reveal", record.transferId)}
           >
@@ -195,8 +205,8 @@ function TransferRow({
           <button
             type="button"
             data-act="dismiss"
-            title="移除记录"
-            aria-label="移除记录"
+            title={t("actions.dismiss")}
+            aria-label={t("actions.dismiss")}
             disabled={busy}
             onClick={() => onDismiss(record.transferId)}
           >
@@ -209,7 +219,7 @@ function TransferRow({
           {record.peer.displayName}
         </span>
         <span className="t-status">
-          {percent === null ? transferStatus(record) : `${percent}%`}
+          {percent === null ? transferStatus(t, record) : `${percent}%`}
         </span>
         <span className="t-amount">{transferAmount(record)}</span>
       </span>
@@ -237,11 +247,12 @@ export function TransferPanel({
   records: readonly TransferRecord[];
   progress: PanelProgress;
 }): React.JSX.Element {
+  const { t } = useTranslation();
   const groups = useMemo(() => splitTransfers(records), [records]);
   const showGroupTitles = groups.active.length > 0 && groups.ended.length > 0;
   const pending = pendingReceives(records).length > 0;
   const [open, setOpen] = useState(false);
-  const [error, setError] = useState<string>();
+  const [error, setError] = useState<UiError>();
   const [busy, setBusy] = useState(false);
   const pendingIds = useRef(new Set<string>());
   const buttonRef = useRef<HTMLButtonElement | null>(null);
@@ -309,7 +320,7 @@ export function TransferPanel({
     try {
       await removeEnded(id);
     } catch (reason) {
-      setError(String(reason));
+      setError(uiError(reason));
     } finally {
       pendingIds.current.delete(key);
       setBusy(pendingIds.current.size > 0);
@@ -326,8 +337,8 @@ export function TransferPanel({
       else if (action === "retry") await retryTransfer(id);
       else await revealTransfer(id);
     } catch (reason) {
-      const message = String(reason);
-      if (!(action === "cancel" && message === "该记录无法取消")) setError(message);
+      const error = uiError(reason);
+      if (!(action === "cancel" && error.code === "cancelDenied")) setError(error);
     } finally {
       pendingIds.current.delete(id);
       setBusy(pendingIds.current.size > 0);
@@ -356,19 +367,19 @@ export function TransferPanel({
         <section
           className="transfer-panel"
           id="transfer-panel"
-          aria-label="传输"
+          aria-label={t("panel.title")}
           data-tauri-drag-region="false"
         >
           {records.length > 0 && (
             <header>
-              <h2 title="退出应用后自动清空传输记录">传输</h2>
+              <h2 title={t("panel.notice")}>{t("panel.title")}</h2>
               {groups.ended.length > 0 && (
                 <button
                   className="icon-button"
                   type="button"
                   data-act="clear-ended"
-                  title="清除已结束的传输记录"
-                  aria-label="清除已结束的传输记录"
+                  title={t("panel.clear")}
+                  aria-label={t("panel.clear")}
                   disabled={busy}
                   onClick={() => dismissOne()}
                 >
@@ -379,8 +390,8 @@ export function TransferPanel({
           )}
           <div className="transfer-panel-body">
             {groups.active.length ? (
-              <div data-group="进行中">
-                {showGroupTitles && <h3>进行中</h3>}
+              <div data-group="active">
+                {showGroupTitles && <h3>{t("panel.active")}</h3>}
                 {groups.active.map((record) => (
                   <TransferRow
                     key={record.transferId}
@@ -396,8 +407,8 @@ export function TransferPanel({
               </div>
             ) : null}
             {groups.ended.length ? (
-              <div data-group="已结束">
-                {showGroupTitles && <h3>已结束</h3>}
+              <div data-group="ended">
+                {showGroupTitles && <h3>{t("panel.ended")}</h3>}
                 {groups.ended.map((record) => (
                   <TransferRow
                     key={record.transferId}
@@ -412,10 +423,10 @@ export function TransferPanel({
                 ))}
               </div>
             ) : null}
-            {records.length ? null : <p className="empty">暂无传输</p>}
+            {records.length ? null : <p className="empty">{t("panel.empty")}</p>}
             {error ? (
               <p className="panel-error" role="alert">
-                {error}
+                {errorMessage(t, error)}
               </p>
             ) : null}
           </div>

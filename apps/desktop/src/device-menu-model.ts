@@ -8,10 +8,10 @@ export type DeviceMenuState = {
   resending: ReadonlySet<string>;
 };
 
-export type DeviceMenuItem = { label: string; disabled: boolean } & (
-  | { key: "send" }
-  | { key: "cancel" | "retry"; ids: readonly string[] }
-);
+export type DeviceMenuItem = {
+  labelKey: "pick" | "retry" | CancelAction["labelKey"];
+  disabled: boolean;
+} & ({ key: "send" } | { key: "cancel" | "retry"; ids: readonly string[] });
 
 export type MenuPoint = { x: number; y: number };
 export type MenuSize = { width: number; height: number };
@@ -21,16 +21,16 @@ export function deviceMenuItems(deviceId: string, state: DeviceMenuState): Devic
   const retryIds = state.retryIds.get(deviceId) ?? [];
   const cancelIds = cancel?.ids ?? [];
   return [
-    { key: "send", label: "发送文件…", disabled: state.sending },
+    { key: "send", labelKey: "pick", disabled: state.sending },
     {
       key: "cancel",
-      label: cancel?.label ?? "取消发送",
+      labelKey: cancel?.labelKey ?? "cancelSend",
       disabled: state.cancelling.has(deviceId) || cancelIds.length === 0,
       ids: cancelIds,
     },
     {
       key: "retry",
-      label: "重新发送",
+      labelKey: "retry",
       disabled: state.resending.has(deviceId) || retryIds.length === 0,
       ids: retryIds,
     },

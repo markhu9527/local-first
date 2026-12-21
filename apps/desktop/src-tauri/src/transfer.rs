@@ -32,11 +32,34 @@ use records::TransferSnapshot;
 use send::{enqueue, prepare};
 
 const DOWNLOAD_DIR_ENV: &str = "LOCAL_FIRST_DOWNLOAD_DIR";
-const RESPOND_FAILED: &str = "请求已失效";
-const SAVE_FAILED: &str = "保存失败";
-const REVEAL_DENIED: &str = "该记录无法在文件夹中显示";
-const REVEAL_FAILED: &str = "无法在文件夹中显示";
-const REVEAL_MOVED: &str = "文件已被移走或删除";
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(
+    tag = "code",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum TransferError {
+    PickFailed,
+    StartFailed,
+    RetryDenied,
+    RequestExpired,
+    SaveFailed,
+    RevealDenied,
+    RevealFailed,
+    FileMoved,
+    TooManyFiles,
+    PeerOffline,
+    FolderUnsupported,
+    StaleDrop,
+    InvalidIndex,
+    CancelFailed,
+    CancelDenied,
+    DismissDenied,
+    DismissFailed,
+    FileNameTooLong { file_name: String },
+    FileUnreadable { file_name: String },
+}
 
 pub(crate) struct TransferRuntime {
     jobs: mpsc::UnboundedSender<Job>,
@@ -127,7 +150,7 @@ impl TransferRuntime {
         discovery: &DiscoveryState,
         device_id: &str,
         paths: Vec<PathBuf>,
-    ) -> Result<Uuid, String> {
+    ) -> Result<Uuid, TransferError> {
         start_paths(&self.jobs, paths, None, || {
             discovery.transfer_target(device_id)
         })
@@ -147,25 +170,24 @@ impl TransferRuntime {
 }
 
 const TEST_PICK_FILES_ENV: &str = "LOCAL_FIRST_TEST_PICK_FILES";
-const PICK_FAILED: &str = "无法选择文件";
 
-fn test_files(raw: Option<&OsStr>) -> Result<Option<Vec<PathBuf>>, String> {
+fn test_files(raw: Option<&OsStr>) -> Result<Option<Vec<PathBuf>>, TransferError> {
     let Some(raw) = raw else {
         return Ok(None);
     };
-    let text = raw.to_str().ok_or_else(|| PICK_FAILED.to_string())?;
+    let text = raw.to_str().ok_or(TransferError::PickFailed)?;
     serde_json::from_str(text)
         .map(Some)
-        .map_err(|_| PICK_FAILED.to_string())
+        .map_err(|_| TransferError::PickFailed)
 }
 
-async fn pick_files(app: &tauri::AppHandle) -> Result<Vec<PathBuf>, String> {
+async fn pick_files(app: &tauri::AppHandle) -> Result<Vec<PathBuf>, TransferError> {
     if let Some(paths) = test_files(std::env::var_os(TEST_PICK_FILES_ENV).as_deref())? {
         return Ok(paths);
     }
     let main = app
         .get_webview_window("main")
-        .ok_or_else(|| PICK_FAILED.to_string())?;
+        .ok_or(TransferError::PickFailed)?;
     let (tx, rx) = oneshot::channel();
     app.dialog()
         .file()
@@ -173,29 +195,26 @@ async fn pick_files(app: &tauri::AppHandle) -> Result<Vec<PathBuf>, String> {
         .pick_files(move |files| {
             let _ = tx.send(files);
         });
-    let Some(files) = rx.await.map_err(|_| PICK_FAILED.to_string())? else {
+    let Some(files) = rx.await.map_err(|_| TransferError::PickFailed)? else {
         return Ok(Vec::new());
     };
     files
         .into_iter()
-        .map(|file: FilePath| file.into_path().map_err(|_| PICK_FAILED.to_string()))
+        .map(|file: FilePath| file.into_path().map_err(|_| TransferError::PickFailed))
         .collect()
 }
-
-const RETRY_DENIED: &str = "该记录无法重新发送";
-const START_FAILED: &str = "无法开始发送";
 
 async fn retry_source(
     jobs: &mpsc::UnboundedSender<Job>,
     id: Uuid,
-) -> Result<(String, Vec<PathBuf>), String> {
+) -> Result<(String, Vec<PathBuf>), TransferError> {
     let (reply, result) = oneshot::channel();
     jobs.send(Job::RetrySource(id, reply))
-        .map_err(|_| START_FAILED.to_string())?;
+        .map_err(|_| TransferError::StartFailed)?;
     result
         .await
-        .map_err(|_| START_FAILED.to_string())?
-        .ok_or_else(|| RETRY_DENIED.to_string())
+        .map_err(|_| TransferError::StartFailed)?
+        .ok_or(TransferError::RetryDenied)
 }
 
 async fn start_paths(
@@ -203,7 +222,7 @@ async fn start_paths(
     paths: Vec<PathBuf>,
     replaces: Option<Uuid>,
     lookup: impl FnOnce() -> (Option<DeviceInfo>, Vec<SocketAddrV4>),
-) -> Result<Uuid, String> {
+) -> Result<Uuid, TransferError> {
     let batch = prepare(&paths, lookup).await?;
     let (reply, result) = oneshot::channel();
     jobs.send(Job::Start {
@@ -212,8 +231,8 @@ async fn start_paths(
         replaces,
         reply,
     })
-    .map_err(|_| START_FAILED.to_string())?;
-    result.await.map_err(|_| START_FAILED.to_string())?
+    .map_err(|_| TransferError::StartFailed)?;
+    result.await.map_err(|_| TransferError::StartFailed)?
 }
 
 #[tauri::command]
@@ -226,7 +245,7 @@ pub(crate) async fn transfer_retry(
     state: State<'_, TransferRuntime>,
     discovery: State<'_, DiscoveryState>,
     transfer_id: Uuid,
-) -> Result<Uuid, String> {
+) -> Result<Uuid, TransferError> {
     let (device_id, paths) = retry_source(&state.jobs, transfer_id).await?;
     start_paths(&state.jobs, paths, Some(transfer_id), || {
         discovery.transfer_target(&device_id)
@@ -246,14 +265,14 @@ fn request_attention(app: &tauri::AppHandle) {
     });
 }
 
-fn download_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+fn download_dir(app: &tauri::AppHandle) -> io::Result<PathBuf> {
     match std::env::var_os(DOWNLOAD_DIR_ENV) {
-        Some(value) if value.is_empty() => Err(SAVE_FAILED.into()),
+        Some(value) if value.is_empty() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            DOWNLOAD_DIR_ENV,
+        )),
         Some(value) => Ok(PathBuf::from(value)),
-        None => app
-            .path()
-            .download_dir()
-            .map_err(|_| SAVE_FAILED.to_string()),
+        None => app.path().download_dir().map_err(io::Error::other),
     }
 }
 
@@ -261,16 +280,21 @@ fn download_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 pub(crate) async fn transfer_cancel(
     state: State<'_, TransferRuntime>,
     transfer_id: Uuid,
-) -> Result<(), String> {
+) -> Result<(), TransferError> {
     cancel_one(&state.jobs, transfer_id).await
 }
 
-fn reveal_saved(path: &Path, show: impl FnOnce(&Path) -> Result<(), ()>) -> Result<(), String> {
+fn reveal_saved(
+    path: &Path,
+    show: impl FnOnce(&Path) -> Result<(), ()>,
+) -> Result<(), TransferError> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_file() => show(path).map_err(|_| REVEAL_FAILED.to_string()),
-        Ok(_) => Err(REVEAL_FAILED.to_string()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(REVEAL_MOVED.to_string()),
-        Err(_) => Err(REVEAL_FAILED.to_string()),
+        Ok(meta) if meta.file_type().is_file() => {
+            show(path).map_err(|_| TransferError::RevealFailed)
+        }
+        Ok(_) => Err(TransferError::RevealFailed),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(TransferError::FileMoved),
+        Err(_) => Err(TransferError::RevealFailed),
     }
 }
 
@@ -278,7 +302,7 @@ fn reveal_saved(path: &Path, show: impl FnOnce(&Path) -> Result<(), ()>) -> Resu
 pub(crate) async fn transfer_dismiss(
     state: State<'_, TransferRuntime>,
     transfer_id: Option<Uuid>,
-) -> Result<(), String> {
+) -> Result<(), TransferError> {
     dismiss_records(&state.jobs, transfer_id).await
 }
 
@@ -286,14 +310,14 @@ pub(crate) async fn transfer_dismiss(
 pub(crate) async fn transfer_reveal(
     state: State<'_, TransferRuntime>,
     transfer_id: Uuid,
-) -> Result<(), String> {
+) -> Result<(), TransferError> {
     let (reply, result) = oneshot::channel();
     state
         .jobs
         .send(Job::Reveal(transfer_id, reply))
-        .map_err(|_| REVEAL_FAILED.to_string())?;
-    let Some(path) = result.await.map_err(|_| REVEAL_FAILED.to_string())? else {
-        return Err(REVEAL_DENIED.to_string());
+        .map_err(|_| TransferError::RevealFailed)?;
+    let Some(path) = result.await.map_err(|_| TransferError::RevealFailed)? else {
+        return Err(TransferError::RevealDenied);
     };
     tokio::task::spawn_blocking(move || {
         reveal_saved(&path, |saved| {
@@ -301,7 +325,7 @@ pub(crate) async fn transfer_reveal(
         })
     })
     .await
-    .map_err(|_| REVEAL_FAILED.to_string())?
+    .map_err(|_| TransferError::RevealFailed)?
 }
 
 #[tauri::command]
@@ -310,13 +334,13 @@ pub(crate) async fn transfer_respond(
     state: State<'_, TransferRuntime>,
     transfer_id: Uuid,
     indices: Vec<u32>,
-) -> Result<(), String> {
+) -> Result<(), TransferError> {
     let (reply, begun) = oneshot::channel();
     state
         .jobs
         .send(Job::Begin(transfer_id, indices, reply))
-        .map_err(|_| RESPOND_FAILED.to_string())?;
-    let files = begun.await.map_err(|_| RESPOND_FAILED.to_string())??;
+        .map_err(|_| TransferError::RequestExpired)?;
+    let files = begun.await.map_err(|_| TransferError::RequestExpired)??;
     if files.is_empty() {
         return Ok(());
     }
@@ -327,16 +351,16 @@ pub(crate) async fn transfer_respond(
                 receive::prepare(&dir, transfer_id, files, cleanups)
             })
             .await
-            .unwrap_or_else(|_| Err(io::Error::other(SAVE_FAILED)))
+            .unwrap_or_else(|error| Err(io::Error::other(error)))
         }
-        Err(_) => Err(io::Error::other(SAVE_FAILED)),
+        Err(error) => Err(error),
     };
     let (reply, finished) = oneshot::channel();
     state
         .jobs
         .send(Job::Finish(transfer_id, prepared, reply))
-        .map_err(|_| RESPOND_FAILED.to_string())?;
-    finished.await.map_err(|_| RESPOND_FAILED.to_string())?
+        .map_err(|_| TransferError::RequestExpired)?;
+    finished.await.map_err(|_| TransferError::RequestExpired)?
 }
 
 #[tauri::command]
@@ -345,7 +369,7 @@ pub(crate) async fn transfer_pick_and_send(
     state: State<'_, TransferRuntime>,
     discovery: State<'_, DiscoveryState>,
     device_id: String,
-) -> Result<Option<Uuid>, String> {
+) -> Result<Option<Uuid>, TransferError> {
     let paths = pick_files(&app).await?;
     if paths.is_empty() {
         return Ok(None);
@@ -358,9 +382,25 @@ pub(crate) async fn transfer_pick_and_send(
 
 #[cfg(test)]
 mod tests {
+    use super::TransferError;
     use super::test_files;
     use std::ffi::OsStr;
     use std::path::PathBuf;
+
+    #[test]
+    fn command_error_fields() {
+        use serde_json::json;
+        assert_eq!(
+            json!(TransferError::CancelDenied),
+            json!({"code":"cancelDenied"})
+        );
+        assert_eq!(
+            json!(TransferError::FileUnreadable {
+                file_name: "报告.pdf".into()
+            }),
+            json!({"code":"fileUnreadable","fileName":"报告.pdf"})
+        );
+    }
 
     #[test]
     fn picker_override() {
@@ -371,7 +411,7 @@ mod tests {
         );
         assert_eq!(
             test_files(Some(OsStr::new("bad"))).unwrap_err(),
-            "无法选择文件"
+            TransferError::PickFailed
         );
     }
 
@@ -389,12 +429,12 @@ mod tests {
         );
         assert_eq!(
             super::reveal_saved(&dst, |_| Err(())).unwrap_err(),
-            "无法在文件夹中显示"
+            TransferError::RevealFailed
         );
         std::fs::rename(&dst, dst.with_extension("moved")).unwrap();
         assert_eq!(
             super::reveal_saved(&dst, |_| unreachable!()).unwrap_err(),
-            "文件已被移走或删除"
+            TransferError::FileMoved
         );
     }
 }

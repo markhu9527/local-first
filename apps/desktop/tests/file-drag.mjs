@@ -232,7 +232,7 @@ export async function assertFileDrag(
       { dropId: 43, deviceId: c.deviceId },
     ],
   );
-  assert.ok(probe.drops.every((d) => d.error === "拖放已失效，请重新拖入文件"));
+  assert.ok(probe.drops.every((d) => d.error?.code === "staleDrop"));
   const alert = (await dragState()).alert;
   assert.equal(alert, "拖放已失效，请重新拖入文件");
   assert.deepEqual(
@@ -412,7 +412,7 @@ export async function assertFileDrag(
         await dispatch(detail("over", hover));
         const layout = await cdp.evaluate(`(() => {
           const hint = document.querySelector(".drop-hint");
-          const tip = document.querySelector(".drop-tip");
+          const tip = [...document.querySelectorAll(".drop-tip, .drop-recipient")].find(el => el.getClientRects().length);
           const plot = document.querySelector(".radar-plot");
           const pin = document.querySelector(".peers .pin[data-drop-target]");
           const hintBox = hint.getBoundingClientRect();
@@ -426,7 +426,7 @@ export async function assertFileDrag(
           const hit = document.elementFromPoint(hintBox.left + hintBox.width / 2, hintBox.top + hintBox.height / 2);
           return {
             hintInside: inside(hintBox, plotBox) || inside(hintBox, document.documentElement.getBoundingClientRect()),
-            tipInside: inside(tipBox, plotBox) || tipBox.width > 0,
+            tipInside: inside(tipBox, plotBox) && tipBox.width > 0,
             noHorizontalOverflow:
               document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1 &&
               document.body.scrollWidth <= document.body.clientWidth + 1,

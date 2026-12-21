@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use local_first_core::transfer::{Incoming, IncomingItem, Item, ItemKind};
 use uuid::Uuid;
 
+use super::TransferError;
 use super::download::{Cleanups, DownloadSink, FirstPath};
 use super::records::{OfferedFile, TransferRecord, TransferSnapshot};
 
@@ -17,9 +18,6 @@ pub(super) struct FirstDownload {
 
 pub(super) type Prepared = (Vec<IncomingItem>, FirstDownload);
 
-const EXPIRED: &str = "请求已失效";
-const BAD_INDEX: &str = "无效的文件序号";
-const SAVE_FAILED: &str = "保存失败";
 const DECIDE_FOR: Duration = Duration::from_secs(60);
 
 struct Slot {
@@ -77,18 +75,18 @@ impl Inbox {
         id: Uuid,
         indices: &[u32],
         now: Instant,
-    ) -> Result<Vec<OfferedFile>, String> {
+    ) -> Result<Vec<OfferedFile>, TransferError> {
         let Some(slot) = self.slots.get_mut(&id) else {
-            return Err(EXPIRED.into());
+            return Err(TransferError::RequestExpired);
         };
         if now >= slot.deadline || slot.preparing.is_some() {
-            return Err(EXPIRED.into());
+            return Err(TransferError::RequestExpired);
         }
         let files = select(&slot.incoming.offer.items, indices)?;
         if files.is_empty() {
             let slot = self.slots.remove(&id).expect("答复句柄应仍在");
             if !slot.incoming.reject() {
-                return Err(EXPIRED.into());
+                return Err(TransferError::RequestExpired);
             }
             return Ok(files);
         }
@@ -101,41 +99,41 @@ impl Inbox {
         id: Uuid,
         items: io::Result<Prepared>,
         now: Instant,
-    ) -> Result<(u32, u128, FirstDownload), String> {
+    ) -> Result<(u32, u128, FirstDownload), TransferError> {
         let Some(slot) = self.slots.get_mut(&id) else {
-            return Err(EXPIRED.into());
+            return Err(TransferError::RequestExpired);
         };
         let Some(total_bytes) = slot.preparing else {
-            return Err(EXPIRED.into());
+            return Err(TransferError::RequestExpired);
         };
         if now >= slot.deadline {
-            return Err(EXPIRED.into());
+            return Err(TransferError::RequestExpired);
         }
         let (items, first) = match items {
             Ok(prepared) => prepared,
             Err(_) => {
                 slot.preparing = None;
-                return Err(SAVE_FAILED.into());
+                return Err(TransferError::SaveFailed);
             }
         };
         let accepted_count = u32::try_from(items.len()).unwrap_or(u32::MAX);
         let slot = self.slots.remove(&id).expect("答复句柄应仍在");
         if !slot.incoming.accept(items) {
-            return Err(EXPIRED.into());
+            return Err(TransferError::RequestExpired);
         }
         Ok((accepted_count, total_bytes, first))
     }
 }
 
-pub(super) fn select(files: &[Item], indices: &[u32]) -> Result<Vec<OfferedFile>, String> {
+pub(super) fn select(files: &[Item], indices: &[u32]) -> Result<Vec<OfferedFile>, TransferError> {
     let mut remaining: BTreeMap<u32, &Item> = files.iter().map(|item| (item.index, item)).collect();
     let mut selected = Vec::with_capacity(indices.len());
     for index in indices {
         let Some(item) = remaining.remove(index) else {
-            return Err(BAD_INDEX.into());
+            return Err(TransferError::InvalidIndex);
         };
         let ItemKind::File { name } = &item.kind else {
-            return Err(BAD_INDEX.into());
+            return Err(TransferError::InvalidIndex);
         };
         selected.push(OfferedFile {
             index: item.index,
@@ -192,6 +190,7 @@ pub(super) fn prepare(
 
 #[cfg(test)]
 mod tests {
+    use super::TransferError;
     use super::{Inbox, prepare, select};
     use crate::transfer::download::Cleanups;
     use crate::transfer::queue::{Job, drive};
@@ -391,7 +390,7 @@ mod tests {
         let snapshot = snapshot.lock().unwrap().clone();
         assert_eq!(snapshot.records.len(), 1);
         assert!(duplicate.is_err());
-        assert_eq!(late_result.unwrap_err(), "请求已失效");
+        assert_eq!(late_result.unwrap_err(), TransferError::RequestExpired);
         assert!(snapshot.records[0].pending.is_none());
         assert_eq!(snapshot.records[0].state, expected);
         assert_eq!(snapshot.records[0].accepted_count, None);
@@ -571,7 +570,7 @@ mod tests {
         tx.send(Job::Finish(id, prepared, finish_reply)).unwrap();
         let result = finished.await.unwrap();
         let current = snapshot.lock().unwrap().clone();
-        assert_eq!(result.unwrap_err(), "保存失败");
+        assert_eq!(result.unwrap_err(), TransferError::SaveFailed);
         assert!(current.records[0].pending.is_some());
         assert_eq!(current.records[0].accepted_count, None);
         let (reject_reply, rejected) = oneshot::channel();

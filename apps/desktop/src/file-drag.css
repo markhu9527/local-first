@@ -35,7 +35,8 @@
   color: var(--accent-ink);
   font-size: 12px;
   font-weight: 600;
-  white-space: nowrap;
+  width: max-content;
+  text-align: center;
   box-shadow: var(--pin-shadow);
   pointer-events: none;
   transform: translateX(-50%);
@@ -43,15 +44,18 @@
 .drop-hint[data-tone="danger"] {
   border-color: var(--danger);
   color: var(--danger);
-  white-space: normal;
-  text-align: center;
+}
+.drop-recipient {
+  display: none;
 }
 .drop-tip {
   position: absolute;
   bottom: calc(100% + 14px);
   left: 50%;
   z-index: 4;
+  width: max-content;
   max-width: min(220px, 70vw);
+  overflow-wrap: anywhere;
   padding: 3px 9px;
   border-radius: 6px;
   background: var(--ink);
@@ -70,6 +74,19 @@
   border-top-color: var(--ink);
   content: "";
   transform: translateX(-50%);
+}
+/* 空间不足时，顶部只显示目标设备，避免两条提示重叠。 */
+@media (max-width: 660px), (max-height: 500px) {
+  .drop-tip,
+  .drop-recipient + span {
+    display: none;
+  }
+  .drop-recipient {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 }
 .workbench[data-collapsed="true"][data-drag] .sidebar-devices {
   overflow: auto;

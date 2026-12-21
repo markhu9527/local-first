@@ -3,6 +3,8 @@
   margin-left: auto;
 }
 .transfers-button {
+  display: flex;
+  align-items: center;
   gap: 8px;
   height: 28px;
   margin: 0 8px 0 0;

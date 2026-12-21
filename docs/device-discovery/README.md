@@ -13,7 +13,8 @@
 - 列表从空变为有设备时，默认选中第一台。点选侧栏中的设备会切到对应页，扫描图与侧栏按完整设备 ID 同步高亮。同名或同 IP 的设备可分别选中。
 - 同一设备在原行更换实例、改名或更新平台时保留选择。前面的设备离线导致所选设备跨页时，扫描图跟随选中项。所选设备离线后取消选择。
 - 再次点选、按 `Esc` 或手动翻页可取消选择。选择、翻页、折叠侧栏和切换明暗主题均在前端完成。
-- 点击标题栏的月亮切换到深色主题，点击太阳切回浅色主题。
+- 点击标题栏右上角的齿轮进入「设置」。选择「浅色」或「深色」后立即生效，重启应用后恢复浅色。语言暂时固定为简体中文。
+- 在设置页点击返回箭头、再次点击齿轮或按 `Esc` 可回到设备页。设备发现和传输继续运行，返回时保留侧栏状态、页码和仍在线的设备选择。
 - 在扫描图或侧栏的在线设备上右键，或聚焦该设备后按 Shift+F10、菜单键，会按完整设备 ID 选中它并打开菜单。若该设备在其他页，扫描图切到对应页。
 - 确认框打开时优先处理 `Esc`。设备菜单或传输面板展开时，第一次 `Esc` 只关闭菜单或面板并保留选择，再按 `Esc` 才取消选择。
 - 设备从列表消失后，传输面板仍显示该记录的原名称，并可查看进度和取消。侧栏在接收完成标记仍显示时提供「在文件夹中显示」。菜单项和传输操作详见[局域网数据传输](../data-transfer/README.md)。
@@ -169,5 +170,5 @@ WebView2 验证了同身份的两个进程互相过滤且都能发现第三台�
 
 - **Rust Core**　[设备身份](../../crates/core/src/identity.rs) · [服务调度](../../crates/core/src/discovery/mod.rs) · [组播收发](../../crates/core/src/discovery/transport.rs) · [报文编解码](../../crates/core/src/discovery/protocol.rs) · [设备表](../../crates/core/src/discovery/peers.rs)
 - **Tauri**　[生命周期与命令](../../apps/desktop/src-tauri/src/discovery.rs) · [Windows 网络监视](../../apps/desktop/src-tauri/src/discovery/network_monitor.rs)
-- **React**　[快照订阅](../../apps/desktop/src/discovery.ts) · [扫描图与侧栏](../../apps/desktop/src/device-list.tsx) · [主题样式](../../apps/desktop/src/index.css)
+- **React**　[快照订阅](../../apps/desktop/src/discovery.ts) · [扫描图与侧栏](../../apps/desktop/src/device-list.tsx) · [设置页](../../apps/desktop/src/settings-page.tsx) · [主题样式](../../apps/desktop/src/index.css)
 - **测试**　[Core 回环测试](../../crates/core/src/discovery/loopback_tests.rs) · [Windows 桌面端验收](../../apps/desktop/tests/discovery-sync.mjs)

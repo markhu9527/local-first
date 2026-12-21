@@ -297,7 +297,7 @@ function PeerButton({
   );
 }
 
-function useDeviceView() {
+function useDeviceView(hidden: boolean) {
   const [view, setView] = useState<DeviceView>({ page: 0 });
   const [retryError, setRetryError] = useState<string>();
   const [retrying, setRetrying] = useState(false);
@@ -320,13 +320,14 @@ function useDeviceView() {
   );
 
   useEffect(() => {
+    if (hidden) return;
     function clearSelection(event: KeyboardEvent) {
       if (event.key === "Escape" && !document.querySelector("dialog[open]"))
         setView((current) => ({ ...current, selectedId: undefined }));
     }
     document.addEventListener("keydown", clearSelection);
     return () => document.removeEventListener("keydown", clearSelection);
-  }, []);
+  }, [hidden]);
 
   async function handleRetry() {
     if (retryPending.current) return;
@@ -375,14 +376,16 @@ function revealRow(row: HTMLLIElement | null) {
 const sendHint = "先在扫描图或列表中选择设备，也可以把文件直接拖到设备上";
 
 export function DeviceList({
+  hidden,
   records,
   progress,
 }: {
+  hidden: boolean;
   records: readonly TransferRecord[];
   progress: PeerProgress;
 }) {
   const { view, togglePeer, selectPeer, showPage, handleRetry, retrying, retryError } =
-    useDeviceView();
+    useDeviceView(hidden);
   const retryIds = retryIdsByPeer(records);
   const cancelActions = cancelActionsByPeer(records);
   const { snapshot, selectedId, page, readError } = view;
@@ -510,6 +513,7 @@ export function DeviceList({
   return (
     <div
       className="workbench"
+      hidden={hidden}
       data-collapsed={collapsed}
       data-drag={drag ? (drag.hasFolder ? "folder" : "files") : undefined}
     >

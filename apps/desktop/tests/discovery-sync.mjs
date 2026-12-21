@@ -27,6 +27,7 @@ import { runLoad } from "./transfer-load.mjs";
 import { preparePairFiles, verifyFilePair } from "./transfer-pair.mjs";
 import { progressFrames, readDeviceProgress } from "./transfer-progress.mjs";
 import { assertPanel } from "./transfer-panel.mjs";
+import { setTheme, twoFrames } from "./ui.mjs";
 
 // Run from the repository root with the Core --lib test binary.
 const executable = resolve("target/debug/local-first.exe");
@@ -818,8 +819,6 @@ const uiRows = (peers) =>
   }));
 const readSnapshot = (cdp) =>
   cdp.evaluate("window.__TAURI_INTERNALS__.invoke('discovery_snapshot')");
-const twoFrames = (cdp) =>
-  cdp.evaluate("new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))");
 
 async function readProbe(cdp) {
   const probe = await cdp.evaluate("window.__discoverySyncProbe?.read()");
@@ -1309,7 +1308,7 @@ async function assertTitlebar(cdp) {
   assert.equal(bar.iconOnly, true);
   assert.deepEqual(bar.buttons, [
     ["传输", 32],
-    ["切换到深色主题", 32],
+    ["设置", 32],
     ["最小化", 40],
     ["最大化", 40],
     ["关闭", 40],
@@ -1434,14 +1433,38 @@ async function assertDeviceControls(cdp, snapshot) {
     cdp.evaluate('getComputedStyle(document.querySelector(".device-row .device-icon path")).fill');
   const lightFill = await deviceFill();
   assert.notEqual(lightFill, "none");
-  await click('[aria-label="切换到深色主题"]');
+  await click('.titlebar [aria-label="设置"]');
+  const settings = await cdp.evaluate(`({
+    devicesHidden: !document.querySelector(".workbench").getClientRects().length,
+    title: document.querySelector(".settings-page h1").textContent,
+    themes: [...document.querySelectorAll('input[name="theme"]')].map(input => [input.value, input.checked]),
+    language: document.querySelector("#language").value,
+    disabled: document.querySelector("#language").disabled,
+  })`);
+  assert.deepEqual(settings, {
+    devicesHidden: true,
+    title: "设置",
+    themes: [
+      ["light", true],
+      ["dark", false],
+    ],
+    language: "zh-CN",
+    disabled: true,
+  });
+  await click('input[name="theme"][value="dark"] + .theme-card');
+  await pressKey(cdp, "Escape", 27);
+  await twoFrames(cdp);
+  assert.equal(await cdp.evaluate('document.activeElement.matches(".settings-button")'), true);
+  assert.equal(await cdp.evaluate('document.querySelector(".workbench").hidden'), false);
+  await checkSelection(9, 1);
   assert.notEqual(await deviceFill(), lightFill, "device icon follows the theme");
   await click('[aria-label="收起设备列表"]');
   assert.equal(await cdp.evaluate('document.querySelector("main").dataset.theme'), "dark");
   assert.equal((await readUi(cdp)).countVisible, false);
   await checkSelection(9, 1);
+  await setTheme(cdp, "light");
+  assert.equal((await readUi(cdp)).countVisible, false);
   await click('[aria-label="展开设备列表"]');
-  await click('[aria-label="切换到浅色主题"]');
   assert.equal(await deviceFill(), lightFill);
   assert.equal(await cdp.evaluate('document.querySelector("main").dataset.theme'), "light");
   assert.equal((await readUi(cdp)).countVisible, true);
@@ -4062,11 +4085,7 @@ async function assertSendErrorLayout(cdp) {
       });
       await twoFrames(cdp);
       for (const theme of ["light", "dark"]) {
-        const current = await cdp.evaluate(`document.querySelector(".app")?.dataset.theme`);
-        if (current !== theme) {
-          await cdp.evaluate(`document.querySelector(".theme-button")?.click()`);
-          await twoFrames(cdp);
-        }
+        await setTheme(cdp, theme);
         const layout = await measure();
         assert.equal(
           layout.singleRow,
@@ -4090,11 +4109,7 @@ async function assertSendErrorLayout(cdp) {
     }
   } finally {
     await cdp.command("Emulation.clearDeviceMetricsOverride");
-    const theme = await cdp.evaluate(`document.querySelector(".app")?.dataset.theme`);
-    if (theme === "dark") {
-      await cdp.evaluate(`document.querySelector(".theme-button")?.click()`);
-      await twoFrames(cdp);
-    }
+    await setTheme(cdp, "light");
   }
 }
 
@@ -4917,11 +4932,7 @@ async function assertCancelLayout(cdp) {
       });
       await twoFrames(cdp);
       for (const theme of ["light", "dark"]) {
-        const current = await cdp.evaluate(`document.querySelector(".app")?.dataset.theme`);
-        if (current !== theme) {
-          await cdp.evaluate(`document.querySelector(".theme-button")?.click()`);
-          await twoFrames(cdp);
-        }
+        await setTheme(cdp, theme);
         assert.equal((await readUi(cdp)).rows.length, 1);
         const layout = await cdp.evaluate(`(() => {
           const button = document.querySelector("button.row-action[data-act=cancel]");
@@ -4941,11 +4952,7 @@ async function assertCancelLayout(cdp) {
     }
   } finally {
     await cdp.command("Emulation.clearDeviceMetricsOverride");
-    const current = await cdp.evaluate(`document.querySelector(".app")?.dataset.theme`);
-    if (current !== originalTheme) {
-      await cdp.evaluate(`document.querySelector(".theme-button")?.click()`);
-      await twoFrames(cdp);
-    }
+    await setTheme(cdp, originalTheme);
   }
 }
 

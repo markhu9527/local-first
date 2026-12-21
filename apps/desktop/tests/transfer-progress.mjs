@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { setTheme } from "./ui.mjs";
 
 const expectedRingPath =
   "M32,3 H41 A20,20 0 0 1 61,23 V41 A20,20 0 0 1 41,61 H23 A20,20 0 0 1 3,41 V23 A20,20 0 0 1 23,3 Z";
@@ -469,11 +470,7 @@ export async function progressFrames({ cdp, discovery, transfers, twoFrames, unt
       });
       await twoFrames(cdp);
       for (const theme of ["light", "dark"]) {
-        const current = await cdp.evaluate(`document.querySelector("main")?.dataset.theme`);
-        if (current !== theme) {
-          await cdp.evaluate(`document.querySelector(".theme-button")?.click()`);
-          await twoFrames(cdp);
-        }
+        await setTheme(cdp, theme);
         const layout = await readLayout(cdp, deviceA.deviceId);
         assert.equal(layout.d, expectedRingPath);
         assert.deepEqual(
@@ -498,20 +495,12 @@ export async function progressFrames({ cdp, discovery, transfers, twoFrames, unt
       other,
     ]);
     for (const theme of ["light", "dark"]) {
-      const current = await cdp.evaluate(`document.querySelector("main")?.dataset.theme`);
-      if (current !== theme) {
-        await cdp.evaluate(`document.querySelector(".theme-button")?.click()`);
-        await twoFrames(cdp);
-      }
+      await setTheme(cdp, theme);
       const layout = await readLayout(cdp, deviceA.deviceId);
       assert.equal(layout.errorBackground, layout.dark ? "rgb(255, 175, 162)" : "rgb(159, 50, 40)");
     }
   } finally {
     await cdp.command("Emulation.clearDeviceMetricsOverride");
-    const theme = await cdp.evaluate(`document.querySelector("main")?.dataset.theme`);
-    if (theme === "dark") {
-      await cdp.evaluate(`document.querySelector(".theme-button")?.click()`);
-      await twoFrames(cdp);
-    }
+    await setTheme(cdp, "light");
   }
 }

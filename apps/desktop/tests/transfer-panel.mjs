@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { setTheme, toggleSettings } from "./ui.mjs";
 
 const deviceA = {
   deviceId: "A".repeat(52),
@@ -440,22 +441,14 @@ async function panelFocusAndBounds(fixture, tools) {
       });
       await twoFrames(cdp);
       for (const theme of ["light", "dark"]) {
-        const current = await cdp.evaluate(`document.querySelector(".app")?.dataset.theme`);
-        if (current !== theme) {
-          await cdp.evaluate(`document.querySelector(".theme-button")?.click()`);
-          await twoFrames(cdp);
-        }
+        await setTheme(cdp, theme);
         await openPanel(cdp, twoFrames);
         await assertPanelLayout(cdp, { scrollable: true, canClear: true });
       }
     }
   } finally {
     await cdp.command("Emulation.clearDeviceMetricsOverride");
-    const theme = await cdp.evaluate(`document.querySelector(".app")?.dataset.theme`);
-    if (original.theme && theme !== original.theme) {
-      await cdp.evaluate(`document.querySelector(".theme-button")?.click()`);
-      await twoFrames(cdp);
-    }
+    await setTheme(cdp, original.theme);
   }
 
   await publishDiscovery(cdp, discovery, ++sequence, [deviceA, deviceB]);
@@ -489,12 +482,9 @@ async function panelFocusAndBounds(fixture, tools) {
     `document.querySelector('.device-row[data-device-id="${deviceB.deviceId}"]')?.click()`,
   );
   await openPanel(cdp, twoFrames);
-  const themeBefore = await cdp.evaluate(`document.querySelector(".app")?.dataset.theme`);
-  await cdp.evaluate(`document.querySelector(".theme-button")?.click()`);
-  await twoFrames(cdp);
+  await toggleSettings(cdp, true);
   const outside = await readPanel(cdp);
-  const themeChanged =
-    (await cdp.evaluate(`document.querySelector(".app")?.dataset.theme`)) !== themeBefore;
+  await toggleSettings(cdp, false);
   await openPanel(cdp, twoFrames);
   await cdp.evaluate(
     `document.querySelector('.device-row[data-device-id="${deviceB.deviceId}"]')?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }))`,
@@ -513,10 +503,7 @@ async function panelFocusAndBounds(fixture, tools) {
   );
   await twoFrames(cdp);
   const drag = await readPanel(cdp);
-  assert.deepEqual(
-    [outside.open, themeChanged, right.open, key.open, drag.open],
-    [false, true, false, false, false],
-  );
+  assert.deepEqual([outside.open, right.open, key.open, drag.open], [false, false, false, false]);
 
   await openPanel(cdp, twoFrames);
   await publishTransfers(cdp, ++sequence, [

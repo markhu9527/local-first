@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { setTheme, toggleSettings } from "./ui.mjs";
 
 const sameName = "Windows · K7QD";
 
@@ -153,6 +154,14 @@ export async function assertFileDrag(
     return { x: box.left + 12, y: box.top + 12, before: getComputedStyle(document.querySelector(".radar-plot")).backgroundColor };
   })()`);
   const beforeHover = await dragState();
+  await toggleSettings(cdp, true);
+  await dispatch(detail("enter", plot));
+  assert.equal((await dragState()).drag, null);
+  await dispatch(detail("drop", plot, { dropId: 50 }));
+  await toggleSettings(cdp, false);
+  assert.equal((await dragState()).alert, null);
+  assert.equal((await readProbe(cdp)).drops.length, 0);
+
   await dispatch(detail("enter", plot));
   await dispatch(detail("over", { x: plot.x + 1, y: plot.y + 1 }));
   const entered = await dragState();
@@ -395,11 +404,7 @@ export async function assertFileDrag(
       });
       await twoFrames(cdp);
       for (const theme of ["light", "dark"]) {
-        const current = await cdp.evaluate(`document.querySelector(".app")?.dataset.theme`);
-        if (current !== theme) {
-          await cdp.evaluate(`document.querySelector(".theme-button")?.click()`);
-          await twoFrames(cdp);
-        }
+        await setTheme(cdp, theme);
         await restoreChrome();
         await publish(peers);
         const hover = await pointOf(`.peers .pin[data-device-id="${b.deviceId}"] .pin-marker svg`);
@@ -441,10 +446,6 @@ export async function assertFileDrag(
     }
   } finally {
     await cdp.command("Emulation.clearDeviceMetricsOverride");
-    const theme = await cdp.evaluate(`document.querySelector(".app")?.dataset.theme`);
-    if (theme === "dark") {
-      await cdp.evaluate(`document.querySelector(".theme-button")?.click()`);
-      await twoFrames(cdp);
-    }
+    await setTheme(cdp, "light");
   }
 }

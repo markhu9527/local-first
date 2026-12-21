@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { toggleSettings } from "./ui.mjs";
 
 const sameName = "Windows · K7QD";
 
@@ -323,20 +324,9 @@ async function openAndDismiss(ctx) {
   const outside = await readMenu(cdp);
 
   await contextMenu(`.device-row[data-device-id="${b.deviceId}"]`);
-  const themeBefore = await cdp.evaluate(
-    `document.querySelector(".app")?.getAttribute("data-theme")`,
-  );
-  await cdp.evaluate(`document.querySelector(".theme-button")?.click()`);
-  await twoFrames(cdp);
+  await toggleSettings(cdp, true);
   const clicked = await readMenu(cdp);
-  const themeAfter = await cdp.evaluate(
-    `document.querySelector(".app")?.getAttribute("data-theme")`,
-  );
-  const themeChanged = themeBefore !== themeAfter;
-  if (themeChanged) {
-    await cdp.evaluate(`document.querySelector(".theme-button")?.click()`);
-    await twoFrames(cdp);
-  }
+  await toggleSettings(cdp, false);
 
   await contextMenu(`.device-row[data-device-id="${b.deviceId}"]`);
   await cdp.evaluate(`window.dispatchEvent(new Event("blur"))`);
@@ -357,7 +347,7 @@ async function openAndDismiss(ctx) {
   const localMenu = await readMenu(cdp);
   const blank = await contextMenu(".radar-plot");
   const blankMenu = await readMenu(cdp);
-  assert.deepEqual([localMenu.count, blankMenu.count, themeChanged], [0, 0, true]);
+  assert.deepEqual([localMenu.count, blankMenu.count], [0, 0]);
   void local;
   void blank;
 

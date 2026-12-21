@@ -12,7 +12,6 @@
   min-width: 320px;
   height: var(--app-height);
   overflow: hidden;
-  color-scheme: light;
   background: var(--window);
   color: var(--ink);
   font:
@@ -20,6 +19,10 @@
     "Microsoft YaHei UI",
     "PingFang SC",
     sans-serif;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
   --window: #fafafa;
   --sidebar: #f5f5f5;
   --surface: #fff;
@@ -38,7 +41,7 @@
   --pin-shadow: 0 2px 7px #00000014;
 }
 
-.app[data-theme="dark"] {
+[data-theme="dark"] {
   color-scheme: dark;
   --window: #121212;
   --sidebar: #181818;
@@ -113,8 +116,12 @@ button:focus-visible {
   width: 18px;
   height: 18px;
 }
-.theme-button {
+.settings-button {
   margin-right: 12px;
+}
+.settings-button[aria-pressed="true"] {
+  background: var(--selected);
+  color: var(--accent-ink);
 }
 .retry,
 .radar-pages button {
@@ -146,6 +153,9 @@ button:focus-visible {
   color: #fff;
 }
 
+.workbench[hidden] {
+  display: none;
+}
 .workbench {
   display: grid;
   grid-template-columns: 208px minmax(0, 1fr);
@@ -686,7 +696,7 @@ button:focus-visible {
   .titlebar {
     padding-left: 12px;
   }
-  .theme-button {
+  .settings-button {
     margin-right: 8px;
   }
   .window-button {

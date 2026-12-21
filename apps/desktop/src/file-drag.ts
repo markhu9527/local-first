@@ -28,7 +28,7 @@ function hitDevice(x: number, y: number, peers: readonly DeviceInfo[]): DeviceIn
 }
 
 function blocked() {
-  return !!document.querySelector("dialog[open]");
+  return !!document.querySelector("dialog[open], .workbench[hidden]");
 }
 
 function sameView(current: DragView | undefined, next: DragView | undefined) {

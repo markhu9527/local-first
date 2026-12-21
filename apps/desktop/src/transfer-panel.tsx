@@ -72,11 +72,13 @@ function TransfersButton({
   onToggle: () => void;
 }) {
   const percent = usePanelValue(panel, null, () => panel.percent());
+  const progress = percent === null ? "" : `，总进度 ${percent}%`;
   return (
     <button
-      className="transfers-button"
+      className="transfers-button icon-button"
       type="button"
       aria-label="传输"
+      title={count ? `传输（${count} 笔进行中${progress}）` : "传输"}
       aria-expanded={open}
       aria-controls="transfer-panel"
       data-tauri-drag-region="false"
@@ -84,9 +86,9 @@ function TransfersButton({
       onClick={onToggle}
     >
       {percent === null ? (
-        <ArrowsLeftRightIcon size={14} />
+        <ArrowsLeftRightIcon />
       ) : (
-        <svg className="mini-ring" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
+        <svg className="mini-ring" viewBox="0 0 16 16" aria-hidden="true">
           <circle className="track" cx="8" cy="8" r="6" />
           <circle
             className="value"
@@ -99,7 +101,6 @@ function TransfersButton({
           />
         </svg>
       )}
-      传输
       {count > 0 ? <span className="badge-count">{count}</span> : null}
     </button>
   );

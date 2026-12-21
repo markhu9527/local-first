@@ -2,16 +2,19 @@ import type { Icon } from "@phosphor-icons/react";
 import { AndroidLogoIcon } from "@phosphor-icons/react/AndroidLogo";
 import { AppleLogoIcon } from "@phosphor-icons/react/AppleLogo";
 import { ArrowClockwiseIcon } from "@phosphor-icons/react/ArrowClockwise";
+import { BroadcastIcon } from "@phosphor-icons/react/Broadcast";
 import { CaretLeftIcon } from "@phosphor-icons/react/CaretLeft";
 import { CaretRightIcon } from "@phosphor-icons/react/CaretRight";
 import { CheckIcon } from "@phosphor-icons/react/Check";
 import { DeviceMobileIcon } from "@phosphor-icons/react/DeviceMobile";
 import { ExclamationMarkIcon } from "@phosphor-icons/react/ExclamationMark";
 import { FolderOpenIcon } from "@phosphor-icons/react/FolderOpen";
+import { HourglassMediumIcon } from "@phosphor-icons/react/HourglassMedium";
 import { LinuxLogoIcon } from "@phosphor-icons/react/LinuxLogo";
+import { PaperPlaneTiltIcon } from "@phosphor-icons/react/PaperPlaneTilt";
 import { QuestionIcon } from "@phosphor-icons/react/Question";
 import { SidebarSimpleIcon } from "@phosphor-icons/react/SidebarSimple";
-import { UploadSimpleIcon } from "@phosphor-icons/react/UploadSimple";
+import { WarningCircleIcon } from "@phosphor-icons/react/WarningCircle";
 import { WindowsLogoIcon } from "@phosphor-icons/react/WindowsLogo";
 import { XIcon } from "@phosphor-icons/react/X";
 import { isTauri } from "@tauri-apps/api/core";
@@ -397,6 +400,8 @@ export function DeviceList({
   const status = snapshot?.status;
   const failed = !!readError || status?.kind === "failed";
   const running = status?.kind === "running";
+  const statusLabel = readError ? "读取失败" : statusLabels[status?.kind ?? "starting"];
+  const StatusIcon = failed ? WarningCircleIcon : running ? BroadcastIcon : HourglassMediumIcon;
   const peers = onlinePeers(snapshot);
   const drag = useFileDrag(peers, selectPeer, setSendError);
   const pageCount = Math.ceil(peers.length / pinsPerPage);
@@ -511,7 +516,7 @@ export function DeviceList({
       <aside className="sidebar" aria-label="设备侧栏">
         <div className="sidebar-header">
           <button
-            className="sidebar-toggle"
+            className="sidebar-toggle icon-button"
             type="button"
             aria-expanded={!collapsed}
             aria-controls="sidebar-devices"
@@ -519,7 +524,7 @@ export function DeviceList({
             title={toggleLabel}
             onClick={() => setCollapsed(!collapsed)}
           >
-            <SidebarSimpleIcon size={18} />
+            <SidebarSimpleIcon />
           </button>
           <h2 hidden={collapsed}>
             在线设备 {running && <span className="count">{peers.length}</span>}
@@ -593,23 +598,22 @@ export function DeviceList({
       <section className="radar" aria-labelledby="radar-heading" data-failed={failed}>
         <header className="radar-header">
           <h1 id="radar-heading">局域网设备</h1>
-          <div className="header-tools">
-            <p className="status" role="status">
-              {readError ? "读取失败" : statusLabels[status?.kind ?? "starting"]}
-            </p>
-            <span className="send-wrap" title={selected ? undefined : sendHint}>
-              <button
-                className="send-button"
-                type="button"
-                disabled={!selected || sending}
-                title={selected ? `发送给 ${selected.displayName}` : undefined}
-                onClick={() => selected && handleSend(selected.deviceId)}
-              >
-                <UploadSimpleIcon />
-                发送文件
-              </button>
-            </span>
-          </div>
+          <span className="status" role="status" title={statusLabel}>
+            <StatusIcon />
+            <span className="sr-only">{statusLabel}</span>
+          </span>
+          <span className="send-wrap" title={selected ? undefined : sendHint}>
+            <button
+              className="send-button icon-button"
+              type="button"
+              aria-label="发送文件"
+              disabled={!selected || sending}
+              title={selected ? `发送给 ${selected.displayName}` : undefined}
+              onClick={() => selected && handleSend(selected.deviceId)}
+            >
+              <PaperPlaneTiltIcon />
+            </button>
+          </span>
           {sendError && (
             <p className="send-error" role="alert">
               {sendError}

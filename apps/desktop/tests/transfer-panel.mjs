@@ -437,7 +437,7 @@ async function panelFocusAndBounds(fixture, tools) {
   const afterEsc = await cdp.evaluate(`({
     open: document.querySelector(".transfers-button")?.getAttribute("aria-expanded") === "true",
     selected: document.querySelector('.device-row[aria-pressed="true"]')?.getAttribute("data-device-id") ?? null,
-    focus: document.activeElement?.textContent?.includes("传输") ? "传输" : document.activeElement?.className,
+    focus: document.activeElement === document.querySelector(".transfers-button"),
   })`);
   await cdp.evaluate(
     `document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`,
@@ -448,7 +448,7 @@ async function panelFocusAndBounds(fixture, tools) {
   })`);
   assert.deepEqual(
     [afterEsc.open, afterEsc.selected, afterEsc.focus, secondEsc.selected],
-    [false, deviceB.deviceId, "传输", null],
+    [false, deviceB.deviceId, true, null],
   );
 
   await cdp.evaluate(

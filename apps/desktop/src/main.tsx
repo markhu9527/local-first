@@ -18,7 +18,7 @@ function App() {
   const [dark, setDark] = useState(false);
   const [progress] = useState(createPeerProgress);
   const [panel] = useState(createPanelProgress);
-  const nextTheme = dark ? "浅色" : "深色";
+  const themeLabel = dark ? "切换到浅色主题" : "切换到深色主题";
   const transfers = useTransfers(progress, panel);
 
   return (
@@ -30,13 +30,13 @@ function App() {
         </div>
         <TransferPanel records={transfers?.records ?? []} progress={panel} />
         <button
-          className="theme-button"
+          className="theme-button icon-button"
           type="button"
-          aria-label={`切换到${nextTheme}主题`}
+          aria-label={themeLabel}
+          title={themeLabel}
           onClick={() => setDark(!dark)}
         >
           {dark ? <SunIcon /> : <MoonIcon />}
-          {nextTheme}
         </button>
         {isTauri() && <WindowControls />}
       </header>

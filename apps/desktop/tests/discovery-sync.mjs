@@ -789,7 +789,8 @@ function inspectUi() {
     name: name?.textContent.trim(),
     nameVisible: visible(name),
     status: status?.textContent.trim(),
-    statusVisible: visible(status),
+    statusVisible: visible(status?.querySelector("svg")),
+    statusHint: status?.title,
     alert: alert?.textContent.trim(),
     alertVisible: visible(alert),
     emptyHint: visible(emptyHint) && emptyHint.textContent.trim(),
@@ -870,6 +871,7 @@ async function observeRendered(cdp, timeOrigin, peers, status = "发现中", tim
     timeout,
   );
   assert.ok(sample.page.nameVisible && sample.page.statusVisible);
+  assert.equal(sample.page.statusHint, status);
   assert.deepEqual(sample.page.pins, rows);
   const running = status === "发现中";
   assert.equal(sample.page.count, running ? peers.length : null);
@@ -1297,13 +1299,17 @@ async function assertTitlebar(cdp) {
     height: document.querySelector(".titlebar").offsetHeight,
     iconHeight: document.querySelector(".brand img").offsetHeight,
     buttons: [...document.querySelectorAll(".titlebar button")]
-      .map(button => [button.getAttribute("aria-label"), button.offsetHeight])
+      .map(button => [button.getAttribute("aria-label"), button.offsetHeight]),
+    iconOnly: [...document.querySelectorAll(".titlebar button")].every(button =>
+      button.title === button.getAttribute("aria-label") &&
+      !button.textContent.trim() && button.querySelector("svg")?.getClientRects().length)
   })`);
   assert.equal(bar.height, 40);
   assert.equal(bar.iconHeight, 24);
+  assert.equal(bar.iconOnly, true);
   assert.deepEqual(bar.buttons, [
-    ["传输", 28],
-    ["切换到深色主题", 28],
+    ["传输", 32],
+    ["切换到深色主题", 32],
     ["最小化", 40],
     ["最大化", 40],
     ["关闭", 40],
@@ -3904,10 +3910,12 @@ async function assertSendErrorLayout(cdp) {
   const measure = () =>
     cdp.evaluate(`(() => {
       const title = document.querySelector(".radar-header h1");
-      const button = document.querySelector(".send-button");
+      const status = document.querySelector(".radar-header [role=status]");
+      const button = document.querySelector(".radar-header .send-button");
       const error = document.querySelector(".send-error");
       const header = document.querySelector(".radar-header");
       const titleBox = title.getBoundingClientRect();
+      const statusBox = status.getBoundingClientRect();
       const buttonBox = button.getBoundingClientRect();
       const errorBox = error.getBoundingClientRect();
       const headerBox = header.getBoundingClientRect();
@@ -3922,7 +3930,9 @@ async function assertSendErrorLayout(cdp) {
       const longWraps = error.scrollWidth <= error.clientWidth + 1 && error.getBoundingClientRect().height > 16;
       error.textContent = original;
       return {
-        titleHorizontal: titleBox.width > titleBox.height && titleBox.height < 32,
+        singleRow: titleBox.right <= statusBox.left && statusBox.right <= buttonBox.left &&
+          titleBox.top >= buttonBox.top && titleBox.bottom <= buttonBox.bottom &&
+          statusBox.top >= buttonBox.top && statusBox.bottom <= buttonBox.bottom,
         errorOwnRow: errorBox.top >= Math.max(titleBox.bottom, buttonBox.bottom) - 1,
         errorWide: errorBox.width >= headerBox.width * 0.7,
         overlapsButton: overlap,
@@ -3954,9 +3964,9 @@ async function assertSendErrorLayout(cdp) {
         }
         const layout = await measure();
         assert.equal(
-          layout.titleHorizontal,
+          layout.singleRow,
           true,
-          `${width}x${height} ${theme} title stays horizontal`,
+          `${width}x${height} ${theme} heading, discovery status and send stay on one row`,
         );
         assert.equal(
           layout.errorOwnRow,
@@ -3985,10 +3995,11 @@ async function assertSendErrorLayout(cdp) {
 
 async function readSendButton(cdp) {
   return cdp.evaluate(`(() => {
-    const button = document.querySelector(".send-button");
+    const button = document.querySelector(".radar-header .send-button");
     const wrap = button?.parentElement;
     return {
-      text: button?.textContent.trim(),
+      label: button?.getAttribute("aria-label"),
+      iconOnly: !button?.textContent.trim() && !!button?.querySelector("svg")?.getClientRects().length,
       disabled: button?.disabled ?? true,
       hint: wrap?.getAttribute("title") ?? button?.getAttribute("title"),
       alert: document.querySelector(".send-error[role=alert]")?.textContent.trim(),
@@ -4233,7 +4244,8 @@ async function assertSend(fixture, scenario) {
   await pressKey(cdp, "Escape", 27);
   await twoFrames(cdp);
   const button = await readSendButton(cdp);
-  assert.equal(button.text, "发送文件");
+  assert.equal(button.label, "发送文件");
+  assert.equal(button.iconOnly, true);
   assert.equal(button.disabled, true);
   assert.equal(button.hint, "先在扫描图或列表中选择设备，也可以把文件直接拖到设备上");
   await cdp.evaluate(`document.querySelector(".device-row")?.focus()`);
@@ -4808,22 +4820,18 @@ async function assertCancelLayout(cdp) {
         assert.equal((await readUi(cdp)).rows.length, 1);
         const layout = await cdp.evaluate(`(() => {
           const button = document.querySelector("button.row-action[data-act=cancel]");
-          const name = document.querySelector(".device-row .device-name");
+          const row = document.querySelector(".device-row");
           const list = document.querySelector(".sidebar-devices");
-          if (!button || !name || !list) return { visible: false, overlap: true, overflow: true };
+          if (!button || !row || !list) return { visible: false };
           const visible = !!button.getClientRects().length && getComputedStyle(button).visibility === "visible";
           const buttonBox = button.getBoundingClientRect();
-          const nameBox = name.getBoundingClientRect();
-          const overlap = !(
-            buttonBox.bottom <= nameBox.top ||
-            buttonBox.top >= nameBox.bottom ||
-            buttonBox.right <= nameBox.left ||
-            buttonBox.left >= nameBox.right
-          );
+          const rowBox = row.getBoundingClientRect();
+          const besideRow = buttonBox.left >= rowBox.right &&
+            buttonBox.top >= rowBox.top && buttonBox.bottom <= rowBox.bottom;
           const overflow = list.scrollWidth > list.clientWidth + 1;
-          return { visible, overlap, overflow };
+          return { visible, besideRow, overflow };
         })()`);
-        assert.ok(layout.visible && !layout.overlap && !layout.overflow);
+        assert.ok(layout.visible && layout.besideRow && !layout.overflow);
       }
     }
   } finally {

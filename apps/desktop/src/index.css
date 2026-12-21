@@ -116,26 +116,6 @@ button:focus-visible {
 :is(.theme-button, .sidebar-toggle, .retry, .radar-pages button):enabled:hover {
   background: var(--hover);
 }
-.theme-icon {
-  position: relative;
-  width: 12px;
-  height: 12px;
-  border: 1.5px solid currentColor;
-  border-radius: 50%;
-}
-.theme-icon::after {
-  position: absolute;
-  inset: -3px 3px 3px -3px;
-  border-radius: 50%;
-  background: var(--surface);
-  content: "";
-}
-[data-theme="dark"] .theme-icon::after {
-  content: none;
-}
-.theme-button:hover .theme-icon::after {
-  background: var(--hover);
-}
 .window-controls {
   display: flex;
   align-self: stretch;
@@ -198,14 +178,6 @@ button:focus-visible {
   padding: 0;
   color: var(--muted);
 }
-.panel-icon {
-  width: 14px;
-  height: 12px;
-  border: 1.5px solid currentColor;
-  border-radius: 2.5px;
-  background:
-    linear-gradient(to right, currentColor 1px, transparent 1px) 4px 0 / 1px 100% no-repeat;
-}
 .sidebar-devices {
   min-height: 0;
   overflow: auto;
@@ -255,10 +227,6 @@ button:focus-visible {
 .row-action:focus-visible {
   outline: 2px solid currentColor;
   outline-offset: 2px;
-}
-.retry-icon {
-  width: 14px;
-  height: 14px;
 }
 .device-row:hover {
   background: var(--hover);
@@ -384,10 +352,6 @@ button:focus-visible {
 }
 .send-button:enabled:hover {
   filter: brightness(1.06);
-}
-.send-icon {
-  width: 15px;
-  height: 15px;
 }
 .send-error {
   flex: 1 0 100%;
@@ -608,9 +572,6 @@ button:focus-visible {
   place-items: center;
   border: 2px solid var(--window);
   border-radius: 50%;
-  font-size: 12px;
-  font-weight: 800;
-  line-height: 1;
   pointer-events: none;
 }
 .pin-badge.done {
@@ -672,11 +633,11 @@ button:focus-visible {
 .device-icon {
   display: block;
   flex: 0 0 auto;
-  width: 20px;
-  height: 18px;
   color: var(--accent-ink);
 }
 .pin-marker .device-icon {
+  width: 24px;
+  height: 24px;
   color: inherit;
 }
 .radar-pages {
@@ -690,9 +651,10 @@ button:focus-visible {
   color: var(--muted);
 }
 .radar-pages button {
+  display: grid;
   width: 28px;
   height: 26px;
-  font-size: 15px;
+  place-items: center;
 }
 .message {
   grid-row: 2;
@@ -837,6 +799,10 @@ button:focus-visible {
     width: 36px;
     height: 36px;
     border-radius: 11px;
+  }
+  .pin-marker .device-icon {
+    width: 20px;
+    height: 20px;
   }
   .pin-ring {
     top: -6px;

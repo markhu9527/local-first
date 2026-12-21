@@ -1,3 +1,19 @@
+import type { Icon } from "@phosphor-icons/react";
+import { AndroidLogoIcon } from "@phosphor-icons/react/AndroidLogo";
+import { AppleLogoIcon } from "@phosphor-icons/react/AppleLogo";
+import { ArrowClockwiseIcon } from "@phosphor-icons/react/ArrowClockwise";
+import { CaretLeftIcon } from "@phosphor-icons/react/CaretLeft";
+import { CaretRightIcon } from "@phosphor-icons/react/CaretRight";
+import { CheckIcon } from "@phosphor-icons/react/Check";
+import { DeviceMobileIcon } from "@phosphor-icons/react/DeviceMobile";
+import { ExclamationMarkIcon } from "@phosphor-icons/react/ExclamationMark";
+import { FolderOpenIcon } from "@phosphor-icons/react/FolderOpen";
+import { LinuxLogoIcon } from "@phosphor-icons/react/LinuxLogo";
+import { QuestionIcon } from "@phosphor-icons/react/Question";
+import { SidebarSimpleIcon } from "@phosphor-icons/react/SidebarSimple";
+import { UploadSimpleIcon } from "@phosphor-icons/react/UploadSimple";
+import { WindowsLogoIcon } from "@phosphor-icons/react/WindowsLogo";
+import { XIcon } from "@phosphor-icons/react/X";
 import { isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
@@ -60,49 +76,18 @@ function updateView(current: DeviceView, snapshot: DiscoverySnapshot): DeviceVie
   };
 }
 
-const platforms: Record<Platform, { label: string; path: string }> = {
-  windows: {
-    label: "Windows",
-    path: "M2 5 22 2v20L2 19ZM2 12h20M10.5 4v16",
-  },
-  macos: {
-    label: "macOS",
-    path: "M6 2h12q4 0 4 4v12q0 4-4 4H6q-4 0-4-4V6q0-4 4-4ZM14 2c-2 3-3 6-3 10h3c-1 4-1 7 0 10M7 8v2M18 8v2M7 15q5 4 10 0",
-  },
-  linux: {
-    label: "Linux",
-    path: "M6 18c-4 0-3-4 0-8 1-1 0-8 6-8s5 7 6 8c3 4 4 8 0 8M6 18q0-5 3-7m6 0q3 2 3 7M10 7h.1M14 7h.1M10 10l2 1 2-1M3 21l3-3 3 3h6l3-3 3 3",
-  },
-  android: {
-    label: "Android",
-    path: "M2 18a10 10 0 0 1 20 0ZM7 9 4 4m13 5 3-5M7.5 13.5v.5m9-.5v.5",
-  },
-  ios: {
-    label: "iOS",
-    path: "M8 2h8a3 3 0 0 1 3 3v14a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3V5a3 3 0 0 1 3-3ZM10 5h4m-4 14h4",
-  },
-  unknown: {
-    label: "未知设备",
-    path: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM9 9a3 3 0 1 1 4 3c-1 .4-1 1-1 2m0 3v.1",
-  },
+const platforms: Record<Platform, { label: string; Icon: Icon }> = {
+  windows: { label: "Windows", Icon: WindowsLogoIcon },
+  macos: { label: "macOS", Icon: AppleLogoIcon },
+  linux: { label: "Linux", Icon: LinuxLogoIcon },
+  android: { label: "Android", Icon: AndroidLogoIcon },
+  ios: { label: "iOS", Icon: DeviceMobileIcon },
+  unknown: { label: "未知设备", Icon: QuestionIcon },
 };
 
 function DeviceIcon({ platform }: { platform: Platform }): React.JSX.Element {
-  return (
-    <svg
-      className="device-icon"
-      data-platform={platform}
-      aria-hidden="true"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d={platforms[platform].path} />
-    </svg>
-  );
+  const { Icon } = platforms[platform];
+  return <Icon className="device-icon" data-platform={platform} weight="fill" size={20} />;
 }
 
 const ringPath =
@@ -153,12 +138,12 @@ export function PinMarker({
       <DeviceIcon platform={platform} />
       {done && (
         <span className="pin-badge done" aria-hidden="true">
-          ✓
+          <CheckIcon weight="bold" />
         </span>
       )}
       {summary?.kind === "error" && (
         <span className="pin-badge failed" aria-hidden="true">
-          !
+          <ExclamationMarkIcon weight="bold" />
         </span>
       )}
     </span>
@@ -206,7 +191,7 @@ function RevealAction({
           });
       }}
     >
-      ▤
+      <FolderOpenIcon />
     </button>
   );
 }
@@ -386,58 +371,6 @@ function revealRow(row: HTMLLIElement | null) {
 
 const sendHint = "先在扫描图或列表中选择设备，也可以把文件直接拖到设备上";
 
-function RetryIcon() {
-  return (
-    <svg
-      className="retry-icon"
-      aria-hidden="true"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d="M20 12a8 8 0 1 1-2.34-5.66L20 8.5M20 3.5v5h-5" />
-    </svg>
-  );
-}
-
-function SendIcon() {
-  return (
-    <svg
-      className="send-icon"
-      aria-hidden="true"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d="M12 15V3m0 0L7.5 7.5M12 3l4.5 4.5M4 14v4a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-4" />
-    </svg>
-  );
-}
-
-function CancelIcon() {
-  return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M6 6l12 12M18 6 6 18" />
-    </svg>
-  );
-}
-
 export function DeviceList({
   records,
   progress,
@@ -586,7 +519,7 @@ export function DeviceList({
             title={toggleLabel}
             onClick={() => setCollapsed(!collapsed)}
           >
-            <span className="panel-icon" aria-hidden="true" />
+            <SidebarSimpleIcon size={18} />
           </button>
           <h2 hidden={collapsed}>
             在线设备 {running && <span className="count">{peers.length}</span>}
@@ -627,7 +560,7 @@ export function DeviceList({
                         disabled={cancelling.has(peer.deviceId)}
                         onClick={() => handleCancel(peer.deviceId, action.ids)}
                       >
-                        <CancelIcon />
+                        <XIcon />
                       </button>
                     )}
                     {!collapsed && (
@@ -646,7 +579,7 @@ export function DeviceList({
                         disabled={resending.has(peer.deviceId)}
                         onClick={() => handleResend(peer.deviceId, ids)}
                       >
-                        <RetryIcon />
+                        <ArrowClockwiseIcon />
                       </button>
                     ) : null}
                   </li>
@@ -672,7 +605,7 @@ export function DeviceList({
                 title={selected ? `发送给 ${selected.displayName}` : undefined}
                 onClick={() => selected && handleSend(selected.deviceId)}
               >
-                <SendIcon />
+                <UploadSimpleIcon />
                 发送文件
               </button>
             </span>
@@ -734,7 +667,7 @@ export function DeviceList({
                 disabled={!page}
                 onClick={() => showPage(page - 1)}
               >
-                ‹
+                <CaretLeftIcon />
               </button>
               {shownPage + 1} / {pageCount}
               <button
@@ -743,7 +676,7 @@ export function DeviceList({
                 disabled={page + 1 === pageCount}
                 onClick={() => showPage(page + 1)}
               >
-                ›
+                <CaretRightIcon />
               </button>
             </nav>
           )}
@@ -779,7 +712,6 @@ export function DeviceList({
             cancelling,
             resending,
           })}
-          icons={{ send: <SendIcon />, cancel: <CancelIcon />, retry: <RetryIcon /> }}
           onAction={runMenuAction}
           onClose={closeMenu}
         />

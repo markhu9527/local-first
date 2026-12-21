@@ -1,3 +1,10 @@
+import { ArrowClockwiseIcon } from "@phosphor-icons/react/ArrowClockwise";
+import { ArrowDownIcon } from "@phosphor-icons/react/ArrowDown";
+import { ArrowUpIcon } from "@phosphor-icons/react/ArrowUp";
+import { ArrowsLeftRightIcon } from "@phosphor-icons/react/ArrowsLeftRight";
+import { FolderOpenIcon } from "@phosphor-icons/react/FolderOpen";
+import { MinusIcon } from "@phosphor-icons/react/Minus";
+import { XIcon } from "@phosphor-icons/react/X";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { PanelProgress } from "@/panel-progress";
 import { formatSize } from "@/receive-dialog";
@@ -77,16 +84,7 @@ function TransfersButton({
       onClick={onToggle}
     >
       {percent === null ? (
-        <svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
-          <path
-            d="M3 5h8l-2-2m2 2-2 2M13 11H5l2-2m-2 2 2 2"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.4"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
+        <ArrowsLeftRightIcon size={14} />
       ) : (
         <svg className="mini-ring" width="14" height="14" viewBox="0 0 16 16" aria-hidden="true">
           <circle className="track" cx="8" cy="8" r="6" />
@@ -138,7 +136,7 @@ function TransferRow({
   return (
     <div className="transfer" data-transfer-id={record.transferId}>
       <span className="dir" aria-hidden="true">
-        {record.direction === "receive" ? "↓" : "↑"}
+        {record.direction === "receive" ? <ArrowDownIcon /> : <ArrowUpIcon />}
       </span>
       <span className="t-title" title={title}>
         {title}
@@ -153,7 +151,7 @@ function TransferRow({
             disabled={busy}
             onClick={() => onAction("cancel", record.transferId)}
           >
-            ×
+            <XIcon />
           </button>
         ) : null}
         {canRetry(record) ? (
@@ -165,7 +163,7 @@ function TransferRow({
             disabled={busy}
             onClick={() => onAction("retry", record.transferId)}
           >
-            ↻
+            <ArrowClockwiseIcon />
           </button>
         ) : null}
         {canReveal(record) ? (
@@ -177,7 +175,7 @@ function TransferRow({
             disabled={busy}
             onClick={() => onAction("reveal", record.transferId)}
           >
-            ▤
+            <FolderOpenIcon />
           </button>
         ) : null}
         {isTerminal(record) ? (
@@ -189,7 +187,7 @@ function TransferRow({
             disabled={busy}
             onClick={() => onDismiss(record.transferId)}
           >
-            –
+            <MinusIcon />
           </button>
         ) : null}
       </span>

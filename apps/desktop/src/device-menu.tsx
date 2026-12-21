@@ -1,3 +1,6 @@
+import { ArrowClockwiseIcon } from "@phosphor-icons/react/ArrowClockwise";
+import { UploadSimpleIcon } from "@phosphor-icons/react/UploadSimple";
+import { XIcon } from "@phosphor-icons/react/X";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   type DeviceMenuItem,
@@ -6,6 +9,12 @@ import {
   placeDeviceMenu,
 } from "@/device-menu-model";
 import "./device-menu.css";
+
+const icons = {
+  send: <UploadSimpleIcon />,
+  cancel: <XIcon />,
+  retry: <ArrowClockwiseIcon />,
+};
 
 export type DeviceMenuTarget = {
   deviceId: string;
@@ -17,7 +26,6 @@ type DeviceMenuProps = {
   target: DeviceMenuTarget;
   name: string;
   items: readonly DeviceMenuItem[];
-  icons: Record<DeviceMenuItem["key"], React.ReactNode>;
   onAction: (item: DeviceMenuItem) => void;
   onClose: (restoreFocus: boolean) => void;
 };
@@ -39,7 +47,6 @@ export function DeviceMenu({
   target,
   name,
   items,
-  icons,
   onAction,
   onClose,
 }: DeviceMenuProps): React.JSX.Element {

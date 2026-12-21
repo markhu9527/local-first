@@ -1424,13 +1424,19 @@ async function assertDeviceControls(cdp, snapshot) {
   await click(".device-list li:last-child button");
   await checkSelection(9, 1);
   assert.deepEqual((await readUi(cdp)).pins, uiRows(peers.slice(8)));
+  const deviceFill = () =>
+    cdp.evaluate('getComputedStyle(document.querySelector(".device-row .device-icon path")).fill');
+  const lightFill = await deviceFill();
+  assert.notEqual(lightFill, "none");
   await click('[aria-label="切换到深色主题"]');
+  assert.notEqual(await deviceFill(), lightFill, "device icon follows the theme");
   await click('[aria-label="收起设备列表"]');
   assert.equal(await cdp.evaluate('document.querySelector("main").dataset.theme'), "dark");
   assert.equal((await readUi(cdp)).countVisible, false);
   await checkSelection(9, 1);
   await click('[aria-label="展开设备列表"]');
   await click('[aria-label="切换到浅色主题"]');
+  assert.equal(await deviceFill(), lightFill);
   assert.equal(await cdp.evaluate('document.querySelector("main").dataset.theme'), "light");
   assert.equal((await readUi(cdp)).countVisible, true);
   await click('[aria-label="上一页"]');

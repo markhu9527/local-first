@@ -1,3 +1,6 @@
+import { MoonIcon } from "@phosphor-icons/react/Moon";
+import { SunIcon } from "@phosphor-icons/react/Sun";
+import { IconContext } from "@phosphor-icons/react/dist/lib/context";
 import { isTauri } from "@tauri-apps/api/core";
 import { StrictMode, useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -32,7 +35,7 @@ function App() {
           aria-label={`切换到${nextTheme}主题`}
           onClick={() => setDark(!dark)}
         >
-          <span className="theme-icon" aria-hidden="true" />
+          {dark ? <SunIcon /> : <MoonIcon />}
           {nextTheme}
         </button>
         {isTauri() && <WindowControls />}
@@ -50,6 +53,8 @@ if (!root) {
 
 createRoot(root).render(
   <StrictMode>
-    <App />
+    <IconContext value={{ size: 16, weight: "regular", "aria-hidden": true }}>
+      <App />
+    </IconContext>
   </StrictMode>,
 );

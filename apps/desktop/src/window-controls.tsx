@@ -1,11 +1,15 @@
+import { CopySimpleIcon } from "@phosphor-icons/react/CopySimple";
+import { MinusIcon } from "@phosphor-icons/react/Minus";
+import { SquareIcon } from "@phosphor-icons/react/Square";
+import { XIcon } from "@phosphor-icons/react/X";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useState } from "react";
 
 const controls = {
-  minimize: { label: "最小化", path: "M2 7.5h10" },
-  maximize: { label: "最大化", path: "M2.5 2.5h9v9h-9z" },
-  restore: { label: "还原", path: "M1.5 4.5h8v8h-8zM4.5 4.5v-3h8v8h-3" },
-  close: { label: "关闭", path: "M2 2l10 10M12 2 2 12" },
+  minimize: { label: "最小化", Icon: MinusIcon },
+  maximize: { label: "最大化", Icon: SquareIcon },
+  restore: { label: "还原", Icon: CopySimpleIcon },
+  close: { label: "关闭", Icon: XIcon },
 };
 
 type WindowButtonProps = {
@@ -14,7 +18,7 @@ type WindowButtonProps = {
 };
 
 function WindowButton({ action, onClick }: WindowButtonProps) {
-  const { label, path } = controls[action];
+  const { label, Icon } = controls[action];
   return (
     <button
       type="button"
@@ -23,16 +27,7 @@ function WindowButton({ action, onClick }: WindowButtonProps) {
       title={label}
       onClick={() => onClick().catch((error) => console.error(`${label}窗口失败`, error))}
     >
-      <svg
-        aria-hidden="true"
-        width="14"
-        height="14"
-        viewBox="0 0 14 14"
-        fill="none"
-        stroke="currentColor"
-      >
-        <path d={path} />
-      </svg>
+      <Icon />
     </button>
   );
 }

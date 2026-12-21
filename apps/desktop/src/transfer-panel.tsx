@@ -2,6 +2,7 @@ import { ArrowClockwiseIcon } from "@phosphor-icons/react/ArrowClockwise";
 import { ArrowDownIcon } from "@phosphor-icons/react/ArrowDown";
 import { ArrowUpIcon } from "@phosphor-icons/react/ArrowUp";
 import { ArrowsLeftRightIcon } from "@phosphor-icons/react/ArrowsLeftRight";
+import { BroomIcon } from "@phosphor-icons/react/Broom";
 import { FolderOpenIcon } from "@phosphor-icons/react/FolderOpen";
 import { MinusIcon } from "@phosphor-icons/react/Minus";
 import { XIcon } from "@phosphor-icons/react/X";
@@ -25,7 +26,7 @@ import {
 import "./transfer-panel.css";
 
 function formatRate(rate: bigint | null) {
-  if (rate === null) return "—";
+  if (rate === null) return null;
   if (rate === 0n) return "0 B/s";
   return `${formatSize(rate.toString())}/s`;
 }
@@ -43,6 +44,13 @@ function rowTitle(record: TransferRecord) {
 
 function isMoving(record: TransferRecord) {
   return record.state.kind === "sending" || record.state.kind === "receiving";
+}
+
+function transferAmount(record: TransferRecord) {
+  const { transferredBytes, totalBytes } = record;
+  const total = formatSize(totalBytes);
+  const partial = transferredBytes !== "0" && transferredBytes !== totalBytes;
+  return isMoving(record) || partial ? `${formatSize(transferredBytes)} / ${total}` : total;
 }
 
 function isWaiting(record: TransferRecord) {
@@ -130,25 +138,29 @@ function TransferRow({
     const timer = window.setInterval(() => setTick((value) => value + 1), 500);
     return () => window.clearInterval(timer);
   }, [open, record]);
-  const moving = isMoving(record);
-  const waiting = isWaiting(record);
+  const percent = isMoving(record) ? transferPercent(record) : null;
+  const rate = percent === null ? null : formatRate(panel.rate(id));
   const title = rowTitle(record);
-  const peer = `${record.direction === "receive" ? "来自" : "发送给"} ${record.peer.displayName}`;
+  const receiving = record.direction === "receive";
+  const peer = `${receiving ? "来自" : "发送给"} ${record.peer.displayName}`;
   return (
     <div className="transfer" data-transfer-id={record.transferId}>
-      <span className="dir" aria-hidden="true">
-        {record.direction === "receive" ? <ArrowDownIcon /> : <ArrowUpIcon />}
+      <span className="dir" role="img" aria-label={receiving ? "接收" : "发送"} title={peer}>
+        {receiving ? <ArrowDownIcon /> : <ArrowUpIcon />}
       </span>
-      <span className="t-title" title={title}>
-        {title}
+      <span className="t-head">
+        <span className="t-title" title={title}>
+          {title}
+        </span>
+        {rate && <span className="t-rate">{rate}</span>}
       </span>
       <span className="t-action">
         {canCancel(record) ? (
           <button
             type="button"
             data-act="cancel"
-            title={record.direction === "receive" ? "取消接收" : "取消发送"}
-            aria-label={record.direction === "receive" ? "取消接收" : "取消发送"}
+            title={receiving ? "取消接收" : "取消发送"}
+            aria-label={receiving ? "取消接收" : "取消发送"}
             disabled={busy}
             onClick={() => onAction("cancel", record.transferId)}
           >
@@ -194,21 +206,18 @@ function TransferRow({
       </span>
       <span className="t-meta">
         <span className="t-peer" title={peer}>
-          {peer}
+          {record.peer.displayName}
         </span>
-        <span className="t-status">{transferStatus(record)}</span>
-        <span className="t-amount">
-          {formatSize(record.transferredBytes)} / {formatSize(record.totalBytes)}
+        <span className="t-status">
+          {percent === null ? transferStatus(record) : `${percent}%`}
         </span>
-        {moving ? (
-          <span className="t-rate">{formatRate(panel.rate(record.transferId))}</span>
-        ) : null}
+        <span className="t-amount">{transferAmount(record)}</span>
       </span>
-      {moving ? (
+      {percent !== null ? (
         <span className="t-bar">
-          <span style={{ width: `${transferPercent(record)}%` }} />
+          <span style={{ width: `${percent}%` }} />
         </span>
-      ) : waiting ? (
+      ) : isWaiting(record) ? (
         <span className="t-bar" data-indeterminate="">
           <span />
         </span>
@@ -229,6 +238,7 @@ export function TransferPanel({
   progress: PanelProgress;
 }): React.JSX.Element {
   const groups = useMemo(() => splitTransfers(records), [records]);
+  const showGroupTitles = groups.active.length > 0 && groups.ended.length > 0;
   const pending = pendingReceives(records).length > 0;
   const [open, setOpen] = useState(false);
   const [error, setError] = useState<string>();
@@ -349,13 +359,28 @@ export function TransferPanel({
           aria-label="传输"
           data-tauri-drag-region="false"
         >
-          <header>
-            传输<span className="muted">本次运行</span>
-          </header>
+          {records.length > 0 && (
+            <header>
+              <h2 title="退出应用后自动清空传输记录">传输</h2>
+              {groups.ended.length > 0 && (
+                <button
+                  className="icon-button"
+                  type="button"
+                  data-act="clear-ended"
+                  title="清除已结束的传输记录"
+                  aria-label="清除已结束的传输记录"
+                  disabled={busy}
+                  onClick={() => dismissOne()}
+                >
+                  <BroomIcon />
+                </button>
+              )}
+            </header>
+          )}
           <div className="transfer-panel-body">
             {groups.active.length ? (
               <div data-group="进行中">
-                <h3>进行中</h3>
+                {showGroupTitles && <h3>进行中</h3>}
                 {groups.active.map((record) => (
                   <TransferRow
                     key={record.transferId}
@@ -372,7 +397,7 @@ export function TransferPanel({
             ) : null}
             {groups.ended.length ? (
               <div data-group="已结束">
-                <h3>已结束</h3>
+                {showGroupTitles && <h3>已结束</h3>}
                 {groups.ended.map((record) => (
                   <TransferRow
                     key={record.transferId}
@@ -394,17 +419,6 @@ export function TransferPanel({
               </p>
             ) : null}
           </div>
-          <footer>
-            <span>关闭应用后清空</span>
-            <button
-              type="button"
-              data-act="clear-ended"
-              disabled={busy || groups.ended.length === 0}
-              onClick={() => dismissOne()}
-            >
-              清除已结束
-            </button>
-          </footer>
         </section>
       ) : null}
     </div>

@@ -147,6 +147,7 @@ async function readPanel(cdp) {
     const rows = [...(panel?.querySelectorAll("[data-transfer-id]") ?? [])].map((row) => ({
       id: row.getAttribute("data-transfer-id"),
       title: row.querySelector(".t-title")?.textContent.trim() ?? "",
+      direction: row.querySelector(".dir")?.getAttribute("aria-label"),
       peer: row.querySelector(".t-peer")?.textContent.trim() ?? "",
       status: row.querySelector(".t-status")?.textContent.trim() ?? "",
       amount: row.querySelector(".t-amount")?.textContent.trim() ?? "",
@@ -159,7 +160,8 @@ async function readPanel(cdp) {
         ? Number(button.querySelector(".badge-count").textContent)
         : null,
       dash: button?.querySelector(".mini-ring .value")?.getAttribute("stroke-dasharray") ?? null,
-      text: panel?.querySelector(".empty")?.textContent.trim() ?? "",
+      text: panel?.querySelector(".empty") ? panel.textContent.trim() : "",
+      headings: [...(panel?.querySelectorAll("h3") ?? [])].map((node) => node.textContent),
       clearDisabled: panel?.querySelector("[data-act=clear-ended]")?.disabled ?? null,
       active: groups.find((group) => group.name === "进行中")?.ids ?? [],
       ended: groups.find((group) => group.name === "已结束")?.ids ?? [],
@@ -188,10 +190,11 @@ async function openPanel(cdp, twoFrames) {
   await twoFrames(cdp);
 }
 
-async function assertPanelLayout(cdp, { scrollable }) {
+async function assertPanelLayout(cdp, { scrollable, canClear }) {
   const layout = await cdp.evaluate(`(() => {
     const panel = document.querySelector(".transfer-panel");
     const body = panel.querySelector(".transfer-panel-body");
+    const clear = panel.querySelector("[data-act=clear-ended]");
     const header = document.querySelector(".titlebar").getBoundingClientRect();
     const close = document.querySelector(".window-close").getBoundingClientRect();
     const hit = (element) => {
@@ -206,7 +209,10 @@ async function assertPanelLayout(cdp, { scrollable }) {
       headerFits: header.height === 40 && close.right <= innerWidth + 1,
       bodyHeight: body.clientHeight,
       bodyVisible: hit(body),
-      footerVisible: hit(panel.querySelector("[data-act=clear-ended]")),
+      rowsFit: body.scrollWidth <= body.clientWidth &&
+        [...body.querySelectorAll(".t-peer")].every((peer) => peer.scrollWidth <= peer.clientWidth),
+      clearVisible: !!clear && hit(clear) && clear.title === clear.getAttribute("aria-label") &&
+        !!clear.querySelector("svg"),
       scroll: body.scrollHeight > body.clientHeight,
     };
   })()`);
@@ -214,10 +220,9 @@ async function assertPanelLayout(cdp, { scrollable }) {
   const detail = JSON.stringify(layout);
   assert.ok(box.left >= 7 && box.right <= width - 7 && box.bottom <= height - 7, detail);
   assert.ok(Math.abs(box.width - Math.min(340, width - 16)) < 1, detail);
-  assert.ok(
-    layout.headerFits && layout.bodyHeight > 0 && layout.bodyVisible && layout.footerVisible,
-    detail,
-  );
+  assert.ok(layout.headerFits && layout.bodyHeight > 0 && layout.bodyVisible, detail);
+  assert.ok(layout.rowsFit, detail);
+  assert.equal(layout.clearVisible, canClear, detail);
   assert.equal(layout.scroll, scrollable, detail);
 }
 
@@ -240,11 +245,11 @@ async function panelFrames(fixture, tools) {
   }, "first transfer snapshot");
 
   await openPanel(cdp, twoFrames);
-  await assertPanelLayout(cdp, { scrollable: false });
+  await assertPanelLayout(cdp, { scrollable: false, canClear: false });
   const empty = await readPanel(cdp);
   assert.deepEqual(
     [empty.text, empty.clearDisabled, empty.count, empty.dash],
-    ["暂无传输", true, null, null],
+    ["暂无传输", null, null, null],
   );
 
   let sequence = 1_000_000;
@@ -253,7 +258,8 @@ async function panelFrames(fixture, tools) {
   await publishTransfers(cdp, ++sequence, list);
   await twoFrames(cdp);
   const first = await readPanel(cdp);
-  const doneStatus = first.rows.find((row) => row.id === ids.done)?.status;
+  const done = first.rows.find((row) => row.id === ids.done);
+  assert.deepEqual(first.headings, ["进行中", "已结束"]);
   assert.deepEqual([first.count, first.dash], [4, "27 100"]);
   assert.deepEqual(
     [first.active, first.ended],
@@ -262,7 +268,10 @@ async function panelFrames(fixture, tools) {
       [ids.done, ids.error],
     ],
   );
-  assert.equal(doneStatus, "已送达 2/3 个文件");
+  assert.deepEqual(
+    [done.direction, done.status, done.amount],
+    ["发送", "已送达 2/3 个文件", "100 B"],
+  );
 
   await cdp.evaluate(`document.querySelector(".transfers-button")?.click()`);
   await twoFrames(cdp);
@@ -288,8 +297,16 @@ async function panelFrames(fixture, tools) {
     [4, "27 100", "30 100", "75 100"],
   );
   assert.deepEqual(
-    [aRows, aPins, offlineRow.peer, offlineRow.amount, offlineRow.width],
-    [0, 0, "来自 同名设备", "210 B / 300 B", "70%"],
+    [
+      aRows,
+      aPins,
+      offlineRow.direction,
+      offlineRow.peer,
+      offlineRow.status,
+      offlineRow.amount,
+      offlineRow.width,
+    ],
+    [0, 0, "接收", "同名设备", "70%", "210 B / 300 B", "70%"],
   );
 
   await publishTransfers(cdp, ++sequence, [
@@ -307,7 +324,7 @@ async function panelFrames(fixture, tools) {
   await publishProgress(cdp, ids.rate, "1024");
   const positiveRate = await until(async () => {
     const rate = (await readPanel(cdp)).rows.find((row) => row.id === ids.rate)?.rate;
-    return rate && rate !== "—" ? rate : undefined;
+    return rate || undefined;
   }, "positive rate");
   assert.ok(positiveRate.endsWith("/s") && positiveRate !== "0 B/s");
   const stalledRate = await until(
@@ -338,6 +355,10 @@ async function panelFrames(fixture, tools) {
   await twoFrames(cdp);
   const waitingOnly = await readPanel(cdp);
   assert.deepEqual([waitingOnly.count, waitingOnly.dash], [1, null]);
+  assert.deepEqual(
+    [waitingOnly.headings, waitingOnly.clearDisabled, waitingOnly.rows[0].amount],
+    [[], null, "100 B"],
+  );
 
   await publishTransfers(cdp, ++sequence, [
     record({
@@ -351,6 +372,7 @@ async function panelFrames(fixture, tools) {
   await twoFrames(cdp);
   const endedOnly = await readPanel(cdp);
   assert.deepEqual([endedOnly.count, endedOnly.dash], [null, null]);
+  assert.deepEqual([endedOnly.headings, endedOnly.clearDisabled], [[], false]);
 
   await cdp.evaluate(
     `document.querySelector('[data-transfer-id="${ids.error}"] button[data-act=dismiss]')?.click()`,
@@ -374,7 +396,7 @@ async function panelFocusAndBounds(fixture, tools) {
   let sequence = 2_000_000;
   await publishDiscovery(cdp, discovery, ++sequence, [deviceA, deviceB]);
   const longName = "这是一段用来检查省略的超长中文文件名称样本.bin";
-  const many = Array.from({ length: 30 }, (_, index) =>
+  const many = Array.from({ length: 29 }, (_, index) =>
     record({
       id: `00000000-0000-4000-8000-${String(index + 20).padStart(12, "0")}`,
       peer: index % 2 ? deviceA : deviceB,
@@ -384,6 +406,18 @@ async function panelFocusAndBounds(fixture, tools) {
       endedAt: index < 4 ? undefined : 20000 + index,
       firstFileName: longName,
       fileCount: 2,
+    }),
+  );
+  many.push(
+    record({
+      id: ids.error,
+      peer: deviceA,
+      direction: "receive",
+      state: { kind: "failed", reason: "peerStorage" },
+      transferredBytes: "910000000000",
+      totalBytes: "1014000000000",
+      endedAt: 21000,
+      firstFileName: longName,
     }),
   );
   await publishTransfers(cdp, ++sequence, many);
@@ -412,7 +446,7 @@ async function panelFocusAndBounds(fixture, tools) {
           await twoFrames(cdp);
         }
         await openPanel(cdp, twoFrames);
-        await assertPanelLayout(cdp, { scrollable: true });
+        await assertPanelLayout(cdp, { scrollable: true, canClear: true });
       }
     }
   } finally {
@@ -638,7 +672,7 @@ async function panelDuplex(fixture, tools) {
   await twoFrames(cdp);
   await openPanel(cdp, twoFrames);
   const offline = await readPanel(cdp);
-  const peerName = offline.rows.find((row) => row.id === out)?.peer?.replace(/^发送给 /, "");
+  const peerName = offline.rows.find((row) => row.id === out)?.peer;
   await cdp.evaluate("window.__discoverySyncProbe.holdNextCancel()");
   await cdp.evaluate(
     `document.querySelector('[data-transfer-id="${out}"] button[data-act=cancel]')?.click()`,

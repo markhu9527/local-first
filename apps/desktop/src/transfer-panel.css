@@ -53,46 +53,46 @@
 }
 .transfer-panel > header {
   display: flex;
-  align-items: baseline;
+  flex: none;
+  min-height: 40px;
+  align-items: center;
   justify-content: space-between;
-  padding: 10px 14px;
+  padding: 4px 8px 4px 16px;
   border-bottom: 1px solid var(--line);
   font-size: 13px;
-  font-weight: 650;
+  font-weight: 600;
 }
-.transfer-panel .muted {
+.transfer-panel .icon-button {
   color: var(--muted);
-  font-size: 11px;
-  font-weight: 400;
 }
 .transfer-panel-body {
   min-height: 0;
   overflow: auto;
 }
 .transfer-panel h3 {
-  padding: 8px 14px 0;
+  padding: 8px 16px 0;
   color: var(--muted);
   font-size: 11px;
   font-weight: 600;
 }
 .transfer-panel .empty {
-  padding: 18px 14px;
+  padding: 20px 16px;
   color: var(--muted);
   font-size: 12px;
   text-align: center;
 }
 .transfer-panel .panel-error {
-  padding: 0 14px 8px;
+  padding: 0 16px 8px;
   color: var(--danger);
   font-size: 12px;
 }
 .transfer {
   display: grid;
   grid-template-columns: 24px minmax(0, 1fr) 24px;
-  column-gap: 10px;
-  row-gap: 3px;
+  column-gap: 8px;
+  row-gap: 4px;
   align-items: center;
-  padding: 8px 10px 8px 14px;
+  padding: 8px 12px 8px 16px;
 }
 .transfer .dir {
   display: grid;
@@ -105,9 +105,14 @@
   background: var(--selected);
   color: var(--accent-ink);
 }
-.t-title {
+.t-head {
+  display: flex;
   grid-row: 1;
   grid-column: 2;
+  align-items: center;
+  gap: 8px;
+}
+.t-title {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -125,30 +130,39 @@
 .t-action button {
   display: grid;
   width: 24px;
-  height: 22px;
+  height: 24px;
   place-items: center;
   padding: 0;
   border: 0;
+  border-radius: 6px;
   background: transparent;
+}
+.t-action button:enabled:hover {
+  background: var(--hover);
+}
+.t-rate,
+.t-meta {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.t-rate {
+  flex: none;
+  margin-left: auto;
 }
 .t-meta {
   display: flex;
   grid-row: 2;
   grid-column: 2;
-  gap: 8px;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--muted);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  column-gap: 8px;
 }
-.t-peer,
-.t-status,
-.t-amount,
-.t-rate {
+.t-peer {
+  flex: 1 1 6em;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .t-bar {
   grid-row: 3;
@@ -166,22 +180,6 @@
 .t-bar[data-indeterminate] > span {
   width: 40%;
   animation: panel-wait 1.2s linear infinite;
-}
-.transfer-panel > footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 7px 10px 7px 14px;
-  border-top: 1px solid var(--line);
-  color: var(--muted);
-  font-size: 11px;
-}
-.transfer-panel > footer button {
-  padding: 3px 8px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--surface);
-  font-size: 11px;
 }
 @keyframes panel-wait {
   from {

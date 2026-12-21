@@ -830,13 +830,15 @@ async function runOfflinePanel(tools) {
             const later = events.find(
               (entry) => BigInt(entry.transferredBytes) > BigInt(first.transferredBytes),
             );
-            const amount = await a.cdp.evaluate(
-              `document.querySelector(${JSON.stringify(`[data-transfer-id="${id}"] .t-amount`)})?.textContent.trim()`,
-            );
-            const status = await a.cdp.evaluate(
-              `document.querySelector(${JSON.stringify(`[data-transfer-id="${id}"] .t-status`)})?.textContent.trim()`,
-            );
-            return later && amount && status?.startsWith("↓")
+            const { amount, status, direction } = await a.cdp.evaluate(`(() => {
+              const row = document.querySelector(${JSON.stringify(`[data-transfer-id="${id}"]`)});
+              return {
+                amount: row?.querySelector(".t-amount")?.textContent.trim(),
+                status: row?.querySelector(".t-status")?.textContent.trim(),
+                direction: row?.querySelector(".dir")?.getAttribute("aria-label"),
+              };
+            })()`);
+            return later && amount && direction === "接收" && /^\d+%$/.test(status)
               ? { later, amount, status }
               : undefined;
           },

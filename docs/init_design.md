@@ -38,7 +38,8 @@ local-first/
 ├── pnpm-workspace.yaml
 ├── pnpm-lock.yaml
 ├── package.json              # 仓库根目录的开发与构建命令
-└── README.md
+├── README.md
+└── README.en.md              # 英文版 README
 ```
 
 pnpm Workspace 管理 `apps/desktop`。根目录的 `package.json` 将前端和 Tauri 命令转发到该目录执行。Cargo Workspace 包含 `apps/desktop/src-tauri` 和 `crates/core` 两个成员。[pnpm 工作目录选项](https://pnpm.io/pnpm-cli) · [Cargo 工作区](https://doc.rust-lang.org/cargo/reference/workspaces.html)

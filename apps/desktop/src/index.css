@@ -91,6 +91,10 @@ button:focus-visible {
   /* WebView2 直接处理窗口拖动，其他环境由 Tauri 的拖动区域接管。 */
   app-region: drag;
 }
+.titlebar[data-native-controls="true"] {
+  /* 原生窗口按钮占 60px，左右各留 14px。 */
+  padding-left: 88px;
+}
 .titlebar > :not(.brand) {
   app-region: no-drag;
 }

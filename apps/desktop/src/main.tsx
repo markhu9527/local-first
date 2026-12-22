@@ -16,6 +16,9 @@ import { TransferPanel } from "@/transfer-panel";
 import { WindowControls } from "@/window-controls";
 import "./index.css";
 
+const isDesktop = isTauri();
+const nativeControls = isDesktop && import.meta.env.IS_MACOS;
+
 function App() {
   const { t } = useTranslation();
   const [theme, setTheme] = useState<Theme>("light");
@@ -31,7 +34,11 @@ function App() {
 
   return (
     <main className="app" data-theme={theme}>
-      <header className="titlebar" data-tauri-drag-region="deep">
+      <header
+        className="titlebar"
+        data-tauri-drag-region="deep"
+        data-native-controls={nativeControls}
+      >
         <div className="brand">
           <img src={logo} alt="" width="24" height="24" draggable={false} />
           <span>Local First</span>
@@ -49,7 +56,7 @@ function App() {
         >
           <GearSixIcon />
         </button>
-        {isTauri() && <WindowControls />}
+        {isDesktop && !nativeControls && <WindowControls />}
       </header>
       <DeviceList hidden={settingsOpen} records={transfers?.records ?? []} progress={progress} />
       {settingsOpen && (

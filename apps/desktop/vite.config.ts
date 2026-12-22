@@ -3,6 +3,9 @@ import { defineConfig } from "vite";
 
 export default defineConfig({
   plugins: [react()],
+  define: {
+    "import.meta.env.IS_MACOS": (process.env.TAURI_ENV_PLATFORM ?? process.platform) === "darwin",
+  },
   resolve: { tsconfigPaths: true },
   clearScreen: false,
   server: {

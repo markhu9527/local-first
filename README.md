@@ -1,14 +1,44 @@
-# Local First
+<h1 align="center">
+  <img src="./apps/desktop/src/assets/logo.svg" width="72" alt=""><br>
+  Local First
+</h1>
 
-[English](./README.en.md)
+<p align="center">
+  <strong>局域网内，文件直传。</strong><br>
+  无需互联网，无需账号，无需配对。
+</p>
 
-Local First 是一款面向局域网的点对点文件与文字传输工具。目标是让设备在没有外网的情况下也能直接传输，无需账号或中心服务器。设备之间无需配对，不维护受信设备列表，由接收方逐笔确认传输请求。
+<p align="center">
+  简体中文 · <a href="./README.en.md">English</a><br>
+  <a href="#快速上手">快速上手</a> · <a href="./docs/README.md">技术文档</a> · <a href="#windows-开发">Windows 开发</a> · <a href="./docs/init_design.md#后续版本规划">路线图</a>
+</p>
 
-点击右上角的齿轮，在「设置」的「语言」中切换简体中文或 English。首次启动默认使用简体中文，之后自动记住选择。
+Local First 是一款开源的局域网文件传输工具。在两台电脑上打开应用，把文件拖到对方的设备图标上。对方确认后，选中的文件就会在两台电脑之间直接加密传输，无需云端中转。
 
-桌面应用目前提供局域网设备发现，并在启动后监听传输端口、在发现公告中附带该端口。选中设备后，点击扫描图右上角的纸飞机按钮即可多选文件并立即发送，也可以把文件拖到扫描图或侧栏中的设备上松开即发送。在扫描图或侧栏的设备上右键，或聚焦后按 Shift+F10、菜单键，可打开菜单向该设备发送文件、取消进行中的收发或重新发送。发送未成功时，可在侧栏对该设备重新发送。收到的文件请求按到达顺序逐笔确认，可全部接收或部分接收，所选文件保存到「下载」。扫描图和侧栏按设备显示收发方向、汇总进度和结束标记。侧栏可一次取消同一设备上进行中的收发，接收完成后的 5 秒内可在文件夹中显示收到的首个文件。点击标题栏的双向箭头或进度环可打开「传输」面板。面板列出本次运行的全部收发，支持逐笔取消、重发、定位文件或移除已结束记录。Rust Core 提供双向 TLS 认证、文字与文件混合收发、部分接收、进度上报和取消。[局域网设备发现](./docs/device-discovery/README.md) · [局域网数据传输](./docs/data-transfer/README.md)
+![Local First 桌面端的扫描图和设备列表，显示一笔发送和一笔接收的进度](./docs/data-transfer/images/desktop-zh.png)
 
-[文档导航](./docs/README.md) · [初版范围与版本路线图](./docs/init_design.md)
+*图中的设备和传输进度为示例数据。平台测试情况见[验证范围](./docs/data-transfer/README.md#验证范围)。*
+
+## 核心特性
+
+- **自动发现**　打开应用就能看到同一网段内的在线设备，无需输入 IP 地址。
+- **加密直传**　两台设备通过 TLS 1.3 建立加密连接，断开外网也能传输。
+- **按需接收**　一次可发送多个文件。接收方逐笔确认，只有勾选的文件才会传输。
+- **传输管理**　扫描图按设备显示收发进度。在「传输」面板中可以取消传输、重发文件或打开接收文件所在的文件夹。
+
+## 快速上手
+
+1. 在同一局域网的两台电脑上打开 Local First。首次从源码运行可参考 [Windows 安装与启动](#安装与启动)。
+2. 在发送端，将一个或多个文件拖到扫描图或侧栏中的目标设备上。
+3. 在接收端，核对发送设备，选择要接收的文件并确认。文件会保存到「下载」文件夹。
+
+如果看不到对方，请确认两台电脑在同一 IPv4 网段，且网络允许 UDP 组播。详见[设备发现](./docs/device-discovery/README.md)。
+
+## 技术架构
+
+桌面端使用 React 和 Tauri。独立的 Rust 核心库负责设备发现、双向 TLS 认证和文件传输，文件内容无需经过前端。
+
+[设备发现](./docs/device-discovery/README.md) · [文件收发与传输面板](./docs/data-transfer/README.md) · [传输协议](./docs/data-transfer/protocol.md)
 
 ## Windows 开发
 
@@ -51,3 +81,7 @@ cargo tree --locked --manifest-path crates/core/Cargo.toml --target all
 pnpm tauri build --no-bundle
 .\target\release\local-first.exe
 ```
+
+## 许可证
+
+[MIT](./LICENSE)

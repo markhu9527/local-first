@@ -1,14 +1,48 @@
-# Local First
+<h1 align="center">
+  <img src="./apps/desktop/src/assets/logo.svg" width="72" alt=""><br>
+  Local First
+</h1>
 
-[中文](./README.md)
+<p align="center">
+  <strong>Direct file sharing over your local network.</strong><br>
+  No internet. No accounts. No pairing.
+</p>
 
-Local First is a peer-to-peer file and text transfer tool for local networks. Devices can transfer directly without internet access, accounts, or a central server. Devices do not pair, and the app keeps no trusted-device list; the receiver confirms each transfer request.
+<p align="center">
+  <a href="./README.md">简体中文</a> · English<br>
+  <a href="#quick-start">Quick start</a> · <a href="./docs/README.md">Documentation</a> · <a href="#windows-development">Windows development</a> · <a href="./docs/init_design.md#后续版本规划">Roadmap</a>
+</p>
 
-To switch to English, click the gear in the upper-right corner and select **English** under **语言** (Language). The app starts in Simplified Chinese and remembers your choice on this device.
+Local First is an open-source app for sharing files on a local network. Drag files onto a nearby device and let the recipient choose which ones to accept. The files travel directly between devices over an encrypted connection, with no cloud relay.
 
-The desktop app currently provides LAN device discovery. After launch it listens on a transfer port and includes that port in discovery announcements. After selecting a device, click the paper-plane button in the top-right of the radar plot to multi-select files and send them immediately, or drag files onto a device on the radar plot or in the sidebar and drop to send. Right-click a device on the radar plot or in the sidebar, or focus the device and press Shift+F10 or the Menu key, to open a menu that can send files to that device, cancel in-progress transfers, or resend. If a send did not succeed, you can resend to that device from the sidebar. Incoming file requests are confirmed one by one in arrival order; you can accept all files or only some of them, and the selected files are saved to Downloads. The radar plot and sidebar show transfer direction, aggregate progress, and completion marks for each device. The sidebar can cancel every in-progress transfer with one device at once; for 5 seconds after a receive completes, you can show the first received file in its folder. Click the two-way arrow or progress ring in the title bar to open the Transfers panel. The panel lists every transfer from this run and supports canceling, resending, locating files, or removing finished records one by one. The Rust Core provides mutual TLS authentication, mixed text and file transfer, partial receive, progress reporting, and cancel. The following topic guides are in Chinese. [LAN device discovery](./docs/device-discovery/README.md) · [LAN data transfer](./docs/data-transfer/README.md)
+![The Local First desktop radar and device list showing one outgoing and one incoming transfer](./docs/data-transfer/images/desktop-en.png)
 
-[Documentation](./docs/README.md) · [Initial scope and version roadmap](./docs/init_design.md)
+*The devices and transfer progress shown here are sample data. See [tested configurations](./docs/data-transfer/README.md#验证范围) for platform coverage.*
+
+## Features
+
+- **Automatic discovery** — Find devices on the same subnet without entering IP addresses.
+- **Encrypted transfers** — Devices connect directly over TLS 1.3, even without internet access.
+- **Selective receiving** — Send multiple files at once. The recipient reviews each request and only the selected files are transferred.
+- **Transfer controls** — Track progress by device on the radar. Open the Transfers panel to cancel a transfer, resend files, or locate received files.
+
+## Quick start
+
+1. Open Local First on two computers on the same local network. To run from source, see [Install and start on Windows](#install-and-start).
+2. Drag one or more files onto the receiving device on the radar or in the sidebar.
+3. On the receiving computer, check the sender, choose the files you want, and confirm. The files are saved to Downloads.
+
+To switch from Simplified Chinese to English, click the gear icon and select **English** under **语言** (Language).
+
+If the other computer doesn’t appear, check that both computers are on the same IPv4 subnet and that the network allows UDP multicast. See [device discovery](./docs/device-discovery/README.md).
+
+## Architecture
+
+The desktop app uses React and Tauri. A standalone Rust library handles device discovery, mutual TLS authentication, and file transfers. File contents stay in Rust and never pass through the frontend.
+
+The following guides are in Chinese.
+
+[Device discovery](./docs/device-discovery/README.md) · [File transfers and the Transfers panel](./docs/data-transfer/README.md) · [Transfer protocol](./docs/data-transfer/protocol.md)
 
 ## Windows development
 
@@ -51,3 +85,7 @@ Close the development process, then build and run the Windows executable directl
 pnpm tauri build --no-bundle
 .\target\release\local-first.exe
 ```
+
+## License
+
+[MIT](./LICENSE)

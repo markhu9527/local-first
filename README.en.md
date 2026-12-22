@@ -28,7 +28,7 @@ Local First is an open-source app for sharing files on a local network. Drag fil
 
 ## Quick start
 
-1. Open Local First on two computers on the same local network. To run from source, see [Install and start on Windows](#install-and-start).
+1. Open Local First on two computers on the same local network. For setup, see [Install and start on Windows](#install-and-start) or [Build and install on macOS](#build-and-install-on-macos).
 2. Drag one or more files onto the receiving device on the radar or in the sidebar.
 3. On the receiving computer, check the sender, choose the files you want, and confirm. The files are saved to Downloads.
 
@@ -85,6 +85,20 @@ Close the development process, then build and run the Windows executable directl
 pnpm tauri build --no-bundle
 .\target\release\local-first.exe
 ```
+
+## Build and install on macOS
+
+The DMG targets Macs with Apple silicon only. Install the Xcode Command Line Tools, Node.js, pnpm, and Rust on macOS, then run these commands from the repository root.
+
+```sh
+rustup target add aarch64-apple-darwin
+pnpm install --frozen-lockfile
+pnpm build:dmg
+```
+
+Open the DMG in `target/aarch64-apple-darwin/release/bundle/dmg/` and drag **Local First** into Applications. On first launch, allow local network access so the app can discover nearby devices.
+
+This command skips certificate signing and Apple notarization. macOS may block the app if you download it from the internet. Only if you trust the source, choose **Open Anyway** in **System Settings → Privacy & Security**.
 
 ## License
 

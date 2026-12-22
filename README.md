@@ -28,7 +28,7 @@ Local First 是一款开源的局域网文件传输工具。在两台电脑上�
 
 ## 快速上手
 
-1. 在同一局域网的两台电脑上打开 Local First。首次从源码运行可参考 [Windows 安装与启动](#安装与启动)。
+1. 在同一局域网的两台电脑上打开 Local First。首次使用可参考 [Windows 安装与启动](#安装与启动)或 [macOS 打包与安装](#macos-打包与安装)。
 2. 在发送端，将一个或多个文件拖到扫描图或侧栏中的目标设备上。
 3. 在接收端，核对发送设备，选择要接收的文件并确认。文件会保存到「下载」文件夹。
 
@@ -81,6 +81,20 @@ cargo tree --locked --manifest-path crates/core/Cargo.toml --target all
 pnpm tauri build --no-bundle
 .\target\release\local-first.exe
 ```
+
+## macOS 打包与安装
+
+当前仅为 Apple 芯片的 Mac 构建 DMG。安装 Xcode 命令行工具、Node.js、pnpm 和 Rust 后，在仓库根目录运行以下命令。
+
+```sh
+rustup target add aarch64-apple-darwin
+pnpm install --frozen-lockfile
+pnpm build:dmg
+```
+
+打开 `target/aarch64-apple-darwin/release/bundle/dmg/` 下的 DMG，将 **Local First** 拖入「应用程序」。首次启动时请允许访问本地网络，以便发现附近的设备。
+
+此命令跳过证书签名和 Apple 公证。通过网络下载的应用可能会被 macOS 拦截。仅在确认来源可信后，才在「系统设置 → 隐私与安全性」中选择「仍要打开」。
 
 ## 许可证
 

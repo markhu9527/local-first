@@ -4,7 +4,7 @@ mod peers;
 mod protocol;
 mod transport;
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod loopback_tests;
 
 use std::io::{self, ErrorKind};
@@ -305,6 +305,15 @@ impl DiscoveryService {
     pub fn snapshot(&self) -> DiscoverySnapshot {
         let state = self.shared.state.lock().expect("设备发现状态锁已损坏");
         self.shared.snapshot(&state)
+    }
+
+    /// 供网络监视器检查重试条件，避免定时复制整个在线设备表。
+    pub fn failure(&self) -> Option<DiscoveryFailure> {
+        let state = self.shared.state.lock().expect("设备发现状态锁已损坏");
+        match &state.status {
+            DiscoveryStatus::Failed { reason, .. } => Some(reason.clone()),
+            _ => None,
+        }
     }
 
     /// 按完整设备 ID 查询当前实例未过期的传输地址，最近收到公告的来源在前。

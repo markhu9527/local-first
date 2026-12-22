@@ -53,7 +53,7 @@ $env:LOCAL_FIRST_IDENTITY_DIR = Join-Path $env:LOCALAPPDATA 'LocalFirst-Test\B'
 ```mermaid
 flowchart TB
     UI["React · 扫描图与侧栏"] <-->|命令与快照| Runtime["Tauri · DiscoveryRuntime"]
-    Monitor["Windows 网络监视器"] -->|网络变化或唤醒| Runtime
+    Monitor["Windows / macOS 网络监视器"] -->|网络变化或唤醒| Runtime
     subgraph Core["Rust Core"]
         Service["DiscoveryService"]
         Service <--> IO["UDP 组播与报文编解码"]
@@ -138,7 +138,11 @@ Tauri 仅在主窗口的应用页面派发 `discovery-changed` DOM 事件。页�
 
 ## 网络恢复与重试
 
-Windows 桌面端每 2 秒检查支持组播的 IPv4 网卡、地址、网关和系统唤醒时间。一个 UDP 套接字在多张网卡上加入组播组，逐个接口发送，只要有一个接口发送成功，服务即可继续运行。其他桌面平台使用系统默认组播接口，未接入这套网络监视机制。
+Windows 和 macOS 桌面端启动时立即采样，此后每 2 秒检查支持组播的 IPv4 网卡、地址、子网和网关。Core 用同一个 UDP 套接字在各网卡上加入组播组，逐个指定出口发送公告和下线通知。只要有一个接口入组并发送成功，服务就能继续运行。其他桌面平台使用系统默认组播接口。
+
+- **Windows** 使用接口索引选择网卡，通过网络标识、路由度量和上次唤醒时间等信息检测变化。
+- **macOS** 用 `getifaddrs` 枚举已启用、正在运行的接口，排除回环与点对点隧道。每张网卡选择一个本机 IPv4 地址，优先使用非链路本地地址。即使默认组播路由指向 VPN 隧道，Wi-Fi 和有线网卡也能分别公告。支持端口复用的本机实例可同时监听同一组播端口。
+- macOS 通过 `SCDynamicStore` 读取各接口对应的网关，并在每次采样时合并入选网卡的链路、IPv4 变化和 `NSWorkspace` 唤醒通知。收到这些通知后，即使 IP 不变也会重建发现会话。采样失败时保留上次有效结果，首次采样失败则等待下一次采样，避免使用默认出口。
 
 ```mermaid
 flowchart TB
@@ -151,7 +155,11 @@ flowchart TB
     Start -->|失败| Failed["显示故障原因，允许重试"]
 ```
 
-换网时不发送 `goodbye`，旧网络中的对端按超时规则移除本机。网络恢复后，Windows 会自动重建监听，公告仍带启动时取得的传输端口。离线期间传输服务保持运行。发现失败时，点击重试会调用 `discovery_retry`，请求完成前禁用按钮。若服务已恢复或仍无网络配置，命令直接返回当前快照。
+换网时不发送 `goodbye`，旧网络中的对端按超时规则移除本机。网络恢复后，Windows 和 macOS 会自动重建监听，公告沿用原实例 ID 和启动时取得的传输端口。离线期间传输服务保持运行。
+
+macOS 已选中网卡但出现网络不可用、组播配置失败或公告收发失败时，依次等待约 2、4、8、16 秒自动重试，最多 4 次。若持续失败，可等待下一次网络变化或手动重试。请在系统设置的「隐私与安全性 → 本地网络」中允许 Local First 访问局域网。
+
+点击重试会调用 `discovery_retry`，请求完成前禁用按钮。若服务已恢复或仍无网络配置，命令直接返回当前快照。
 
 ## 验证范围
 
@@ -165,6 +173,10 @@ Windows 本机回环组播测试中，桌面进程与独立的 Core 对端通过
 
 Core 通过了 512 字节边界、非法报文不续期、同身份过滤、实例替换及迟到下线测试。可控时钟测试验证了各来源独立过期、端口变更及撤回。Windows 回环组播测试用 `127.0.0.1` 和 `127.0.0.2` 验证了双来源候选顺序、公告端口、模拟换网清表和旧网络重放。
 
+macOS 本机 Debug 和 Release 测试中，默认组播路由指向点对点接口 `utun4`，监视器只选中 Wi-Fi 接口 `en0`。使用两个临时身份和随机 UDP 端口，两端均从 `en0` 的 IPv4 地址收到公告，约 3.02 秒后互相可见。随后 4 秒内快照保持不变。向测试进程的工作区通知中心投递唤醒通知后，约 2 秒内重建并重新发现设备。回环测试还覆盖了同一端口多实例收发、模拟断网重连、切换网络清表和下线通知。
+
+在 macOS 运行 `cargo test --locked -p local-first --bin local-first discovery::` 可复验桌面端采样和恢复逻辑。另行运行 `cargo test --locked -p local-first --bin local-first lan_discovery_uses_each_selected_source -- --ignored --nocapture` 会在当前局域网发送测试组播，核对同机双方收到的来源地址并模拟唤醒。
+
 WebView2 验证了中英文即时切换、刷新后恢复语言、无效偏好回退、切换时保留设备选择与页码。它还验证了同身份的两个进程互相过滤且都能发现第三台设备、同名选择、跨页高亮、六种图标和未知平台回退。页面刷新、故障重试和模拟换网恢复均通过，稳定心跳期间没有额外的快照请求或变更事件。Debug、开发和 Release 验收均确认桌面公告带与进程监听一致的传输端口，双桌面实例的端口分别匹配各自 PID。
 
 在仓库根目录执行 `cargo test --locked -p local-first-core --lib discovery::` 可复验 Core。Windows 桌面验收脚本以 `cargo test --locked -p local-first-core --lib --no-run` 输出的测试程序路径为首个参数，用 `--acceptance` 选择 `dev`、`debug-exe` 或 `release`。`--retry` 和 `--recovery` 可分别复验故障重试与模拟网络恢复。`--transfer` 复验传输端口公告、入站待确认后主动拒绝、刷新后仍保留拒绝记录，以及退出后端口释放。`--drop` 复验拖放命中和提示。`--cancel` 的取消与退出验收见[局域网数据传输的验证范围](../data-transfer/README.md#验证范围)。默认开发端口仍是 `1420`。若该端口被系统排除，可设置 `LOCAL_FIRST_TEST_DEV_PORT` 为可用端口；外部 Vite 使用同一端口，Debug 构建通过 `TAURI_CONFIG` 覆盖 `build.devUrl`。
@@ -174,6 +186,6 @@ WebView2 验证了中英文即时切换、刷新后恢复语言、无效偏好�
 ## 实现入口
 
 - **Rust Core**　[设备身份](../../crates/core/src/identity.rs) · [服务调度](../../crates/core/src/discovery/mod.rs) · [组播收发](../../crates/core/src/discovery/transport.rs) · [报文编解码](../../crates/core/src/discovery/protocol.rs) · [设备表](../../crates/core/src/discovery/peers.rs)
-- **Tauri**　[生命周期与命令](../../apps/desktop/src-tauri/src/discovery.rs) · [Windows 网络监视](../../apps/desktop/src-tauri/src/discovery/network_monitor.rs)
+- **Tauri**　[生命周期与命令](../../apps/desktop/src-tauri/src/discovery.rs) · [网络监视](../../apps/desktop/src-tauri/src/discovery/network_monitor.rs) · [Windows 采样](../../apps/desktop/src-tauri/src/discovery/network_monitor/windows.rs) · [macOS 采样与通知](../../apps/desktop/src-tauri/src/discovery/network_monitor/macos.rs)
 - **React**　[快照订阅](../../apps/desktop/src/discovery.ts) · [扫描图与侧栏](../../apps/desktop/src/device-list.tsx) · [设置页](../../apps/desktop/src/settings-page.tsx) · [语言与词典](../../apps/desktop/src/i18n/index.ts) · [主题样式](../../apps/desktop/src/index.css)
 - **测试**　[Core 回环测试](../../crates/core/src/discovery/loopback_tests.rs) · [Windows 桌面端验收](../../apps/desktop/tests/discovery-sync.mjs)

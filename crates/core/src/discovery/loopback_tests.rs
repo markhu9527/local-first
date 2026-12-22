@@ -34,7 +34,7 @@ const FIRST_PACKET_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[test]
-#[ignore = "started by the Windows UDP loopback tests"]
+#[ignore = "started by the UDP loopback tests"]
 fn peer_child() {
     let port = env::var(PORT_ENV).unwrap().parse().unwrap();
     let dir = PathBuf::from(env::var_os(IDENTITY_DIR_ENV).unwrap());
@@ -347,9 +347,7 @@ fn recover_network_replaces_socket_without_goodbye() {
     assert_ne!(old_port, new_port);
 
     let a = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 45679);
-    let b = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 45680);
     let sender = loopback_sender(*a.ip());
-    let secondary = loopback_sender(*b.ip());
     let old_network = (MULTICAST_GROUP, old_port);
     let new_network = (MULTICAST_GROUP, new_port);
     let old_peer = Announcement {
@@ -363,11 +361,6 @@ fn recover_network_replaces_socket_without_goodbye() {
     let id = &old_peer.device.device_id;
     let new_id = &new_peer.device.device_id;
     let old_packet = encode_announce(&old_peer).unwrap();
-    let secondary_packet = encode_announce(&Announcement {
-        transfer_port: NonZeroU16::new(b.port()),
-        ..old_peer.clone()
-    })
-    .unwrap();
     let new_packet = encode_announce(&new_peer).unwrap();
     let (mut service, events) = service_with_events();
 
@@ -387,12 +380,23 @@ fn recover_network_replaces_socket_without_goodbye() {
         old_peer
     );
 
-    secondary.send_to(&secondary_packet, old_network).unwrap();
-    let deadline = Instant::now() + DISCOVERY_TIMEOUT;
-    while service.transfer_candidates(id).len() < 2 && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(10));
+    // macOS 默认只为 lo0 分配 127.0.0.1，Windows 可用第二个回环地址。
+    #[cfg(windows)]
+    {
+        let b = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 45680);
+        let secondary = loopback_sender(*b.ip());
+        let packet = encode_announce(&Announcement {
+            transfer_port: NonZeroU16::new(b.port()),
+            ..old_peer.clone()
+        })
+        .unwrap();
+        secondary.send_to(&packet, old_network).unwrap();
+        let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+        while service.transfer_candidates(id).len() < 2 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(service.transfer_candidates(id), [b, a]);
     }
-    assert_eq!(service.transfer_candidates(id), [b, a]);
     assert_eq!(service.snapshot(), before);
     assert_eq!(events.try_iter().count(), 0);
 
@@ -704,18 +708,22 @@ fn solo_announcement_cadence() {
     assert_eq!(wire, repeated);
     assert_eq!(wire.instance_id, a.instance_id);
     assert_eq!(wire.instance_id.get_version_num(), 4);
-    assert_eq!(wire.device.platform, Platform::Windows);
-    assert_eq!(wire.transfer_port, None);
     let identity = DeviceIdentity::load_or_create(a.identity_dir.path()).unwrap();
+    assert_eq!(wire.device.platform, identity.platform());
+    assert_eq!(wire.transfer_port, None);
     assert_eq!(
         wire.device.display_name,
-        format!("Windows · {}", &identity.device_id()[..4])
+        format!(
+            "{} · {}",
+            identity.platform().label(),
+            &identity.device_id()[..4]
+        )
     );
 
     let snapshot = a.snapshot();
     assert_eq!(wire.device.device_id, identity.device_id());
     assert_eq!(snapshot.local_name, wire.device.display_name);
-    assert_eq!(snapshot.local_platform, Platform::Windows);
+    assert_eq!(snapshot.local_platform, identity.platform());
     assert_eq!(snapshot.status, DiscoveryStatus::Running);
     assert!(snapshot.peers.is_empty());
     println!(
@@ -759,7 +767,7 @@ fn stop_sends_one_goodbye_and_releases_socket() {
     assert_eq!(
         serde_json::to_value(&joined.peers[0]).unwrap(),
         json!({
-            "deviceId": b_row.device_id, "displayName": b_row.display_name, "platform": "windows"
+            "deviceId": b_row.device_id, "displayName": b_row.display_name, "platform": std::env::consts::OS
         })
     );
     assert_eq!(a.snapshot(), joined);
@@ -862,7 +870,10 @@ fn replayed_announcements_keep_device_order_across_sources() {
     assert!(initial.peers.is_empty());
 
     let primary = loopback_sender(Ipv4Addr::LOCALHOST);
+    #[cfg(windows)]
     let secondary = loopback_sender(Ipv4Addr::new(127, 0, 0, 2));
+    #[cfg(target_os = "macos")]
+    let secondary = loopback_sender(Ipv4Addr::LOCALHOST);
     let group = SocketAddr::from((MULTICAST_GROUP, port));
     let local_source = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let send_and_observe = |sender: &UdpSocket, packet: &[u8]| {

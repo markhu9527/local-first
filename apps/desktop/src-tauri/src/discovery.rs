@@ -10,17 +10,17 @@ use local_first_core::discovery::{
 use local_first_core::identity::DeviceIdentity;
 use tauri::{Manager, RunEvent, State};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod network_monitor;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use network_monitor::{NetworkMonitor, NetworkSource};
 
 const LOOPBACK_PORT_ENV: &str = "LOCAL_FIRST_DISCOVERY_LOOPBACK_PORT";
 const IDENTITY_DIR_ENV: &str = "LOCAL_FIRST_IDENTITY_DIR";
 pub(crate) struct DiscoveryState {
     runtime: Arc<Mutex<DiscoveryRuntime>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     monitor: Mutex<Option<NetworkMonitor>>,
 }
 
@@ -31,7 +31,7 @@ struct DiscoveryRuntime {
 }
 
 impl DiscoveryRuntime {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn apply_network_change(&mut self, config: Option<DiscoveryConfig>, interfaces: Vec<Ipv4Addr>) {
         self.config = config;
         self.interfaces = interfaces;
@@ -93,12 +93,12 @@ pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Erro
     }));
     app.manage(DiscoveryState {
         runtime: Arc::clone(&runtime),
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         monitor: Mutex::new(None),
     });
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if let Some(source) = NetworkSource::for_config(config) {
-        match NetworkMonitor::start(source, config, Arc::clone(&runtime)) {
+        match NetworkMonitor::start(source.clone(), config, Arc::clone(&runtime)) {
             Ok(monitor) => {
                 *app.state::<DiscoveryState>()
                     .monitor
@@ -106,7 +106,11 @@ pub(crate) fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Erro
                     .expect("设备发现网络监视锁已损坏") = Some(monitor);
                 return Ok(());
             }
-            Err(error) => eprintln!("无法启动设备发现网络监视：{error}"),
+            Err(error) => {
+                eprintln!("无法启动设备发现网络监视：{error}");
+                source.start_once(config, &mut runtime.lock().expect("设备发现服务锁已损坏"));
+                return Ok(());
+            }
         }
     }
     // Core 会在快照中报告组播启动失败，页面可照常打开。
@@ -155,7 +159,7 @@ pub(crate) fn on_run_event(app: &tauri::AppHandle, event: RunEvent) {
         return;
     }
     if let Some(state) = app.try_state::<DiscoveryState>() {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let monitor = state
                 .monitor

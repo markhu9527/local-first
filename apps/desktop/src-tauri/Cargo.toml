@@ -18,6 +18,15 @@ tempfile = "3"
 tokio = { version = "1", features = ["fs", "rt", "sync", "macros", "io-util", "time"] }
 uuid = { version = "1", features = ["serde"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWorkspace"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFDictionary", "CFString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSNotification", "NSOperation", "NSString", "block2"] }
+objc2-system-configuration = { version = "0.3", default-features = false, features = ["std", "SCDynamicStore"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",

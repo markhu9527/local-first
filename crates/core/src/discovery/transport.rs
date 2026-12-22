@@ -68,6 +68,9 @@ pub(super) fn open_socket(
     let socket =
         Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(socket_error)?;
     socket.set_reuse_address(true).map_err(socket_error)?;
+    // macOS 上同机多个实例需要在绑定通配地址前都声明端口复用。
+    #[cfg(target_os = "macos")]
+    socket.set_reuse_port(true).map_err(socket_error)?;
     bind_socket(&socket, config).map_err(|error| {
         (
             DiscoveryFailure::Bind { port: config.port },

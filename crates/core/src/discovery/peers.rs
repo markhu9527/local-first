@@ -205,7 +205,7 @@ mod tests {
 
         shared.receive_datagram(&packet_a, *A.ip(), at(0));
         let online = events.try_recv().unwrap();
-        assert_eq!(online.peers, [p.device.clone()]);
+        assert_eq!(online.peers, std::slice::from_ref(&p.device));
         assert_eq!(c(0), [A]);
         assert!(service.transfer_candidates(&id[..4]).is_empty());
         shared.receive_datagram(&packet_b, *B.ip(), at(3000));
@@ -259,7 +259,7 @@ mod tests {
 
         shared.receive_datagram(&no_port, *A.ip(), at(0));
         let online = events.try_recv().unwrap();
-        assert_eq!(online.peers, [p.device.clone()]);
+        assert_eq!(online.peers, std::slice::from_ref(&p.device));
         assert!(c(0).is_empty());
         let changed = SocketAddrV4::new(*A.ip(), 45681);
         for source in [A, B, changed] {

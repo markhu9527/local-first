@@ -42,7 +42,7 @@ Local First 是一款开源的局域网文件传输工具。在两台电脑上�
 
 ## Windows 开发
 
-本机验证环境为 Windows 11 x64、Node.js 22.22.2、pnpm 10.33.0、Rust 和 Cargo 1.100.1（`stable-x86_64-pc-windows-msvc`）、Visual Studio Community 2022 17.8.7（含 C++ 桌面开发工具）、Windows SDK 10.0.22621.0 和 WebView2 159.0.4402.55。
+本机验证环境为 Windows 11 x64、Node.js 22.22.2、pnpm 10.33.0、Rust 和 Cargo 1.100.1（`stable-x86_64-pc-windows-msvc`）、Visual Studio Community 2022 17.8.7（含 C++ 桌面开发工具）、Windows SDK 10.0.22621.0 和 WebView2 159.0.4402.78。
 
 首次配置请参考 [Tauri 的 Windows 前置条件](https://v2.tauri.app/start/prerequisites/#windows)。通过 [rustup](https://rust-lang.org/tools/install/) 安装 Rust 后，重新打开终端。以下命令均在仓库根目录执行。
 
@@ -55,6 +55,8 @@ pnpm tauri dev
 ```
 
 `pnpm tauri dev` 会自动启动 Vite 并打开桌面窗口。单独调试前端时可以运行 `pnpm dev`，访问 `http://127.0.0.1:1420`。两种方式共用同一端口。
+
+Windows 默认使用系统原生窗口按钮。在 Windows 11 上，悬停最大化或还原按钮可打开贴靠布局。原生标题栏适配失败时，应用自动切回自绘按钮。需要手动切换时，在 PowerShell 中执行 `$env:LOCAL_FIRST_WINDOWS_TITLEBAR = "custom"` 后启动桌面端。执行 `Remove-Item Env:LOCAL_FIRST_WINDOWS_TITLEBAR` 后重启应用可恢复默认模式。
 
 体验[局域网设备发现](./docs/device-discovery/README.md)时，请在同一局域网的两台设备上打开桌面应用。单独运行前端无法启动发现服务。
 

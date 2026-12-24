@@ -39,6 +39,8 @@ const faultDirectory = "LOCAL_FIRST_DISCOVERY_FAULT_DIR";
 const networkStateFile = "LOCAL_FIRST_DISCOVERY_NETWORK_STATE_FILE";
 const testDevPortEnv = "LOCAL_FIRST_TEST_DEV_PORT";
 const testPickFilesEnv = "LOCAL_FIRST_TEST_PICK_FILES";
+const titlebarEnv = "LOCAL_FIRST_WINDOWS_TITLEBAR";
+const titlebarMode = process.env[titlebarEnv] === "custom" ? "custom" : "dwm";
 const defaultDevPort = 1420;
 
 function parseTestDevPort(value) {
@@ -1293,7 +1295,18 @@ async function assertFullSnapshotsForVisibleChanges(
   return removed;
 }
 
-async function assertTitlebar(cdp) {
+async function assertTitlebar(cdp, expected = titlebarMode) {
+  await until(
+    () => cdp.evaluate(`!!document.querySelector('.titlebar[data-controls="${expected}"]')`),
+    `titlebar mode ${expected}`,
+  );
+  const native = expected === "dwm";
+  if (native) {
+    // 模拟晚于新布局到达的初始快照，不应挂载第二组按钮。
+    await cdp.evaluate(`window.dispatchEvent(new CustomEvent("titlebar-changed",
+      {detail: { mode: "custom", revision: 0 }}))`);
+    await twoFrames(cdp);
+  }
   const bar = await cdp.evaluate(`({
     height: document.querySelector(".titlebar").offsetHeight,
     iconHeight: document.querySelector(".brand img").offsetHeight,
@@ -1309,39 +1322,83 @@ async function assertTitlebar(cdp) {
   assert.deepEqual(bar.buttons, [
     ["传输", 32],
     ["设置", 32],
-    ["最小化", 40],
-    ["最大化", 40],
-    ["关闭", 40],
+    ...(native
+      ? []
+      : [
+          ["最小化", 40],
+          ["最大化", 40],
+          ["关闭", 40],
+        ]),
   ]);
 
   async function checkMaximized(maximized) {
-    const label = maximized ? "还原" : "最大化";
     await until(
-      () => cdp.evaluate(`!!document.querySelector('.titlebar button[aria-label="${label}"]')`),
-      `titlebar action ${label}`,
+      async () =>
+        (await cdp.evaluate('window.__TAURI_INTERNALS__.invoke("plugin:window|is_maximized")')) ===
+        maximized,
+      `real maximized state ${maximized}`,
     );
-    assert.equal(
-      await cdp.evaluate('window.__TAURI_INTERNALS__.invoke("plugin:window|is_maximized")'),
-      maximized,
-    );
+    if (!native) {
+      const label = maximized ? "还原" : "最大化";
+      await until(
+        () => cdp.evaluate(`!!document.querySelector('.titlebar button[aria-label="${label}"]')`),
+        `titlebar action ${label}`,
+      );
+    }
+    await twoFrames(cdp);
   }
 
-  // 双击嵌套的应用图标也应触发标题栏行为，随后用还原按钮回到普通窗口。
-  const point = await cdp.evaluate(`(() => {
-    const { x, y, width, height } = document.querySelector(".brand img").getBoundingClientRect();
-    return { x: x + width / 2, y: y + height / 2 };
-  })()`);
-  for (const type of ["mousePressed", "mouseReleased"]) {
-    await cdp.command("Input.dispatchMouseEvent", {
-      type,
-      ...point,
-      button: "left",
-      clickCount: 2,
-    });
+  for (const maximized of [true, false]) {
+    const point = await cdp.evaluate(`(() => {
+      const { x, y, width, height } = document.querySelector(".brand img").getBoundingClientRect();
+      return { x: x + width / 2, y: y + height / 2 };
+    })()`);
+    for (const type of ["mousePressed", "mouseReleased"]) {
+      await cdp.command("Input.dispatchMouseEvent", {
+        type,
+        ...point,
+        button: "left",
+        clickCount: 2,
+      });
+    }
+    await checkMaximized(maximized);
   }
-  await checkMaximized(true);
-  await cdp.evaluate(`document.querySelector('.titlebar button[aria-label="还原"]').click()`);
-  await checkMaximized(false);
+  if (!native) {
+    await cdp.evaluate('document.querySelector(".window-maximize").click()');
+    await checkMaximized(true);
+    await cdp.evaluate('document.querySelector(".window-restore").click()');
+    await checkMaximized(false);
+  }
+}
+
+async function assertTitlebarFallback({ app, cdp, desktopPid }) {
+  await assertTitlebar(cdp, "custom");
+  assert.match(app.stderr, /模拟安装裁剪后失败/u);
+  // 最小化后进程的 MainWindowHandle 可能指向其他窗口，先保存主窗口句柄。
+  const hwnd = await windowsJson(`(Get-Process -Id ${desktopPid}).MainWindowHandle.ToInt64()`);
+  assert.ok(hwnd);
+  await cdp.evaluate('document.querySelector(".window-minimize").click()');
+  const minimized = await windowsJson(`
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CaptionTest {
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hwnd, int command);
+}
+'@
+$handle = [IntPtr]${hwnd}
+for ($i = 0; $i -lt 40 -and ![CaptionTest]::IsIconic($handle); $i++) {
+  Start-Sleep -Milliseconds 50
+}
+$minimized = [CaptionTest]::IsIconic($handle)
+if ($minimized) { [void][CaptionTest]::ShowWindowAsync($handle, 9) }
+ConvertTo-Json -InputObject $minimized`);
+  assert.equal(minimized, true);
+  await twoFrames(cdp);
+  await cdp.evaluate('setTimeout(() => document.querySelector(".window-close").click(), 0)');
+  await until(() => exited(app), "web close button");
+  assert.equal(app.child.exitCode, 0);
 }
 
 async function assertRadarResize(cdp) {
@@ -1486,7 +1543,14 @@ async function assertDeviceControls(cdp, snapshot) {
     document.querySelector("label[for=language]").textContent,
     ...[...document.querySelectorAll(".titlebar button")].map(b => b.getAttribute("aria-label"))
   ]`),
-    ["Settings", "Dark", "Language", "Transfers", "Settings", "Minimize", "Maximize", "Close"],
+    [
+      "Settings",
+      "Dark",
+      "Language",
+      "Transfers",
+      "Settings",
+      ...(titlebarMode === "dwm" ? [] : ["Minimize", "Maximize", "Close"]),
+    ],
   );
   await click('[aria-label="Back"]');
   await checkSelection(9, 1);
@@ -2286,7 +2350,15 @@ async function replaceNetworkState(path, sample) {
 async function withDiscoveryFixture(
   peerExe,
   verify,
-  { fault, recovery = false, acceptance, sameIdentity = false, pick, receive = false } = {},
+  {
+    fault,
+    recovery = false,
+    acceptance,
+    sameIdentity = false,
+    pick,
+    receive = false,
+    titlebar,
+  } = {},
 ) {
   if (acceptance) {
     const vite = await tcpListeners(devPort);
@@ -2372,6 +2444,7 @@ async function withDiscoveryFixture(
       profile,
       debugPort,
       {
+        ...(titlebar ? { [titlebarEnv]: titlebar } : {}),
         [discoveryPort]: String(port),
         [faultDirectory]: marker || recovery ? faults : undefined,
         [networkStateFile]: statePath,
@@ -3501,6 +3574,7 @@ async function assertOfflineLifecycle(fixture, variant) {
     viteOwners,
   });
   assertHealthyEmpty(initial.page, initialSnapshot);
+  await assertTitlebar(cdp);
   assert.ok(initial.page.nameVisible && initial.page.statusVisible && initial.page.countVisible);
   assert.match(aDevice.displayName, /^Windows · [A-Z2-7]{4}$/u);
   assert.equal(aDevice.displayName, initialSnapshot.localName);
@@ -5477,6 +5551,7 @@ async function main() {
     }
   } else {
     await withDiscoveryFixture(peerExe, assertDiscoverySync);
+    await withDiscoveryFixture(peerExe, assertTitlebarFallback, { titlebar: "fail" });
     await withDiscoveryFixture(peerExe, assertSameIdentityFiltered, { sameIdentity: true });
     console.log("T04 WebView2 discovery sync passed");
   }

@@ -46,7 +46,7 @@ The following guides are in Chinese.
 
 ## Windows development
 
-The local verification environment is Windows 11 x64, Node.js 22.22.2, pnpm 10.33.0, Rust and Cargo 1.100.1 (`stable-x86_64-pc-windows-msvc`), Visual Studio Community 2022 17.8.7 with the Desktop development with C++ workload, Windows SDK 10.0.22621.0, and WebView2 159.0.4402.55.
+The local verification environment is Windows 11 x64, Node.js 22.22.2, pnpm 10.33.0, Rust and Cargo 1.100.1 (`stable-x86_64-pc-windows-msvc`), Visual Studio Community 2022 17.8.7 with the Desktop development with C++ workload, Windows SDK 10.0.22621.0, and WebView2 159.0.4402.78.
 
 For first-time setup, see [Tauri Windows prerequisites](https://v2.tauri.app/start/prerequisites/#windows). After installing Rust with [rustup](https://rust-lang.org/tools/install/), reopen the terminal. Run the commands below from the repository root.
 
@@ -59,6 +59,8 @@ pnpm tauri dev
 ```
 
 `pnpm tauri dev` starts Vite and opens the desktop window. To debug the frontend alone, run `pnpm dev` and open `http://127.0.0.1:1420`. Both modes share the same port.
+
+Windows uses native caption buttons by default. On Windows 11, hover over Maximize or Restore to open Snap Layouts. The app falls back to its own controls if native setup fails. To use the app’s controls manually, run `$env:LOCAL_FIRST_WINDOWS_TITLEBAR = "custom"` in PowerShell before starting the desktop app. Run `Remove-Item Env:LOCAL_FIRST_WINDOWS_TITLEBAR` and restart the app to restore the default.
 
 To try [LAN device discovery](./docs/device-discovery/README.md), open the desktop app on two devices on the same LAN. Running the frontend alone does not start the discovery service.
 

@@ -196,8 +196,13 @@ async function assertPanelLayout(cdp, { scrollable, canClear }) {
     const panel = document.querySelector(".transfer-panel");
     const body = panel.querySelector(".transfer-panel-body");
     const clear = panel.querySelector("[data-act=clear-ended]");
-    const header = document.querySelector(".titlebar").getBoundingClientRect();
-    const close = document.querySelector(".window-close").getBoundingClientRect();
+    const titlebar = document.querySelector(".titlebar");
+    const header = titlebar.getBoundingClientRect();
+    const close = document.querySelector(".window-close")?.getBoundingClientRect();
+    const settings = titlebar.querySelector(".settings-button").getBoundingClientRect();
+    const reserved = parseFloat(getComputedStyle(titlebar).paddingRight);
+    const native = titlebar.dataset.controls === "dwm";
+    const panelBox = panel.getBoundingClientRect();
     const hit = (element) => {
       const { x, y, width, height } = element.getBoundingClientRect();
       return element.contains(document.elementFromPoint(x + width / 2, y + height / 2));
@@ -206,8 +211,11 @@ async function assertPanelLayout(cdp, { scrollable, canClear }) {
       width: innerWidth,
       height: innerHeight,
       theme: document.querySelector(".app").dataset.theme,
-      box: panel.getBoundingClientRect().toJSON(),
-      headerFits: header.height === 40 && close.right <= innerWidth + 1,
+      box: panelBox.toJSON(),
+      headerFits: header.height === 40 && (native
+        ? !close && reserved > 0 && settings.right <= innerWidth - reserved &&
+          (panelBox.right <= innerWidth - reserved || panelBox.top >= header.bottom)
+        : close && close.right <= innerWidth + 1),
       bodyHeight: body.clientHeight,
       bodyVisible: hit(body),
       rowsFit: body.scrollWidth <= body.clientWidth &&
@@ -430,6 +438,8 @@ async function panelFocusAndBounds(fixture, tools) {
   try {
     for (const [width, height] of [
       [800, 540],
+      [601, 400],
+      [600, 400],
       [540, 400],
       [320, 400],
     ]) {

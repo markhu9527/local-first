@@ -302,7 +302,10 @@ function PeerButton({
 }
 
 function useDeviceView(hidden: boolean) {
-  const [view, setView] = useState<DeviceView>({ page: 0 });
+  const [view, setView] = useState<DeviceView>(() => ({
+    page: 0,
+    readError: isTauri() ? undefined : "desktopOnly",
+  }));
   const [retryError, setRetryError] = useState(false);
   const [retrying, setRetrying] = useState(false);
   const retryPending = useRef(false);
@@ -313,16 +316,14 @@ function useDeviceView(hidden: boolean) {
   }, []);
 
   const handleReadError = useCallback((error: unknown) => {
-    if (isTauri()) console.error(error);
-    const readError = isTauri() ? "readError" : "desktopOnly";
+    console.error(error);
     // 首次读取失败前可能已经收到更晚的变更事件。
-    setView((current) => (current.snapshot ? current : { ...current, readError }));
+    setView((current) => (current.snapshot ? current : { ...current, readError: "readError" }));
   }, []);
 
-  useEffect(
-    () => subscribeDiscovery(acceptSnapshot, handleReadError),
-    [acceptSnapshot, handleReadError],
-  );
+  useEffect(() => {
+    if (isTauri()) return subscribeDiscovery(acceptSnapshot, handleReadError);
+  }, [acceptSnapshot, handleReadError]);
 
   useEffect(() => {
     if (hidden) return;
@@ -335,7 +336,7 @@ function useDeviceView(hidden: boolean) {
   }, [hidden]);
 
   async function handleRetry() {
-    if (retryPending.current) return;
+    if (!isTauri() || retryPending.current) return;
     retryPending.current = true;
     setRetrying(true);
     setRetryError(false);

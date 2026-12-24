@@ -5,12 +5,14 @@
 .app {
   --title-height: 40px;
   --radar-header-height: 63px;
-  --app-height: max(400px, 100vh);
+  --frame-top: 0px;
+  --app-height: max(400px, 100vh - var(--frame-top));
   position: relative;
   display: grid;
   grid-template-rows: var(--title-height) minmax(0, 1fr);
   min-width: 320px;
   height: var(--app-height);
+  margin-top: var(--frame-top);
   overflow: hidden;
   background: var(--window);
   color: var(--ink);
@@ -91,9 +93,15 @@ button:focus-visible {
   /* WebView2 直接处理窗口拖动，其他环境由 Tauri 的拖动区域接管。 */
   app-region: drag;
 }
-.titlebar[data-native-controls="true"] {
+.titlebar[data-controls="macos"] {
   /* 原生窗口按钮占 60px，左右各留 14px。 */
   padding-left: 88px;
+}
+.titlebar[data-controls="pending"] {
+  padding-right: min(50vw, 12rem);
+}
+.titlebar[data-controls="dwm"] {
+  padding-right: var(--caption-width);
 }
 .titlebar > :not(.brand) {
   app-region: no-drag;
@@ -781,6 +789,11 @@ button:focus-visible {
     left: 66%;
   }
 }
+@media (max-width: 420px) {
+  .titlebar:is([data-controls="pending"], [data-controls="dwm"]) .brand span {
+    display: none;
+  }
+}
 @media (max-width: 360px) {
   .brand span {
     display: none;
@@ -835,6 +848,14 @@ button:focus-visible {
 }
 .receive-dialog::backdrop {
   background: #0000002e;
+}
+.titlebar[data-controls="dwm"] ~ .receive-dialog {
+  top: calc(var(--frame-top) + var(--title-height));
+  max-height: calc(var(--app-height) - var(--title-height) - 16px);
+}
+.titlebar[data-controls="dwm"] ~ .receive-dialog::backdrop {
+  /* 遮罩从标题栏下方开始，避免在系统按钮和缩放边缘留下亮块。 */
+  top: calc(var(--frame-top, 0px) + var(--title-height, 40px));
 }
 .app[data-theme="dark"] .receive-dialog::backdrop {
   background: #00000070;

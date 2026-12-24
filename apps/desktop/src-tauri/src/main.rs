@@ -3,6 +3,8 @@
 mod discovery;
 mod page_events;
 mod transfer;
+#[cfg(windows)]
+mod windows_titlebar;
 
 #[tauri::command]
 fn core_version() -> &'static str {
@@ -11,6 +13,21 @@ fn core_version() -> &'static str {
 
 fn main() {
     let mut context = tauri::generate_context!();
+    #[cfg(windows)]
+    let titlebar = windows_titlebar::Titlebar::from_env();
+    #[cfg(windows)]
+    if titlebar.enabled() {
+        let window = context
+            .config_mut()
+            .app
+            .windows
+            .iter_mut()
+            .find(|window| window.label == "main")
+            .expect("未找到主窗口配置");
+        window.decorations = true;
+        // 先移除标准标题栏，再显示窗口。DWM 按钮边界只能在显示后测量。
+        window.visible = false;
+    }
     if cfg!(target_os = "macos") {
         let window = context
             .config_mut()
@@ -30,11 +47,17 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .setup(discovery::setup)
+        .setup(move |app| {
+            #[cfg(windows)]
+            titlebar.setup(app);
+            discovery::setup(app)
+        })
         .manage(transfer::drag::DragState::default())
         .on_window_event(transfer::drag::on_window_event)
         .invoke_handler(tauri::generate_handler![
             core_version,
+            #[cfg(windows)]
+            windows_titlebar::titlebar_layout,
             discovery::discovery_snapshot,
             discovery::discovery_retry,
             transfer::transfer_snapshot,

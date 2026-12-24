@@ -23,6 +23,10 @@
   line-height: 14px;
   text-align: center;
 }
+.titlebar[data-controls="dwm"] .badge-count {
+  /* 顶部缩放条由宿主窗口处理。 */
+  bottom: 17px;
+}
 .mini-ring .track,
 .mini-ring .value {
   fill: none;
@@ -43,7 +47,7 @@
   display: flex;
   flex-direction: column;
   width: min(340px, calc(100vw - 16px));
-  max-height: calc(100vh - var(--panel-top) - 8px);
+  max-height: calc(var(--app-height) - var(--panel-top) - 8px);
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -192,6 +196,8 @@
 @media (max-width: 600px) {
   .transfer-panel {
     position: fixed;
+    top: calc(var(--frame-top) + var(--title-height));
+    max-height: calc(var(--app-height) - var(--title-height) - 8px);
     left: 0;
     margin-inline: auto;
   }

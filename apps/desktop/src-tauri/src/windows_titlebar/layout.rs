@@ -59,6 +59,9 @@ impl Geometry {
         if dpi == 0
             || buttons.left < 0
             || buttons.left >= buttons.right
+            // 按钮右缘距外窗右边最多留出两侧边框的总宽。跨屏时 DWM
+            // 可能仍按旧宽度定位按钮，此时等下一次测量再裁剪 WebView。
+            || buttons.right < width
             || buttons.right > window.right - window.left
             || buttons.top < 0
             || buttons.top >= buttons.bottom
@@ -129,6 +132,25 @@ mod tests {
         assert_eq!(clip.layout(120), Layout::Dwm { right: 145, top: 0 });
         assert_eq!(css_pixels(218, 144), 146);
         assert_eq!(css_pixels(290, 192), 145);
+    }
+
+    #[test]
+    fn moving_to_higher_dpi_waits_for_caption_to_reach_the_new_right_edge() {
+        // 100% 拖到 150% 时的实测值。按钮宽度已更新，位置仍按旧窗口计算。
+        let measure = |buttons| {
+            Geometry::measure(
+                rect(-543, 180, 680, 1001),
+                rect(-532, 180, 669, 990),
+                buttons,
+                None,
+                6,
+                144,
+            )
+        };
+        assert!(measure(rect(585, 0, 805, 44)).is_none());
+        let clip = measure(rect(993, 0, 1213, 44)).unwrap();
+        assert_eq!(clip.left, 982);
+        assert_eq!(clip.layout(144), Layout::Dwm { right: 146, top: 0 });
     }
 
     #[test]

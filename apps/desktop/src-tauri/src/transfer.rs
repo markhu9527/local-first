@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::discovery::DiscoveryState;
 
+mod clipboard;
 mod download;
 pub(crate) mod drag;
 mod queue;
@@ -51,6 +52,9 @@ pub(crate) enum TransferError {
     TooManyFiles,
     EmptyText,
     TextTooLarge,
+    NoClipboardText,
+    ClipboardReadFailed,
+    ClipboardWriteFailed,
     PeerOffline,
     FolderUnsupported,
     StaleDrop,
@@ -392,6 +396,36 @@ pub(crate) async fn transfer_send_text(
     text: String,
 ) -> Result<Uuid, TransferError> {
     state.send_text(&discovery, &device_id, text).await
+}
+
+#[tauri::command]
+pub(crate) async fn transfer_read_clipboard(
+    app: tauri::AppHandle,
+) -> Result<String, TransferError> {
+    clipboard::read(app).await
+}
+
+#[tauri::command]
+pub(crate) async fn transfer_send_clipboard(
+    app: tauri::AppHandle,
+    state: State<'_, TransferRuntime>,
+    discovery: State<'_, DiscoveryState>,
+    device_id: String,
+) -> Result<Uuid, TransferError> {
+    clipboard::send(clipboard::read(app), |text| {
+        state.send_text(&discovery, &device_id, text)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn transfer_copy_text(
+    app: tauri::AppHandle,
+    text: String,
+) -> Result<(), TransferError> {
+    clipboard::deliver_text(app, clipboard::TextAction::Copy, text)
+        .await
+        .into_copy_result()
 }
 
 #[tauri::command]

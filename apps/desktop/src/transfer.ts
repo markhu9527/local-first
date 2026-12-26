@@ -120,6 +120,18 @@ export function sendText(deviceId: string, text: string): Promise<string> {
   return invoke<string>("transfer_send_text", { deviceId, text });
 }
 
+export function readClipboard(): Promise<string> {
+  return invoke<string>("transfer_read_clipboard");
+}
+
+export function sendClipboard(deviceId: string): Promise<string> {
+  return invoke<string>("transfer_send_clipboard", { deviceId });
+}
+
+export function copyText(text: string): Promise<void> {
+  return invoke("transfer_copy_text", { text });
+}
+
 export function canRetry(record: TransferRecord): boolean {
   if (record.kind !== "files" || record.direction !== "send") return false;
   switch (record.state.kind) {

@@ -12,18 +12,21 @@ import {
   cancelTransfers,
   canRetry,
   canReveal,
+  copyText,
   dismissTransfer,
   latestByPeer,
   transferStatus as localizedStatus,
   mergeTransfer,
   pendingReceives,
   pickAndSend,
+  readClipboard,
   receiveChoice,
   respondToTransfer,
   retryIdsByPeer,
   retryTransfers,
   revealTransfer,
   secondsLeft,
+  sendClipboard,
   sendText,
   splitTransfers,
   subscribeTransfers,
@@ -262,6 +265,46 @@ test("lockedTarget sends the full device ID and original text in a single call",
     assert.deepEqual(calls, [["transfer_send_text", { deviceId, text }]]);
   } finally {
     globalThis.window = originalWindow;
+  }
+});
+
+test("clipboardCalls keep the direct send body out of IPC", async () => {
+  const originalWindow = globalThis.window;
+  const calls = [];
+  const text = "\t甲🙂\r\n";
+  const deviceId = "A".repeat(52);
+  const replies = [id, text, undefined];
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke(command, args) {
+        calls.push([command, args]);
+        return Promise.resolve(replies.shift());
+      },
+    },
+  };
+  try {
+    assert.equal(await sendClipboard(deviceId), id);
+    assert.deepEqual(calls, [["transfer_send_clipboard", { deviceId }]]);
+    assert.equal(await readClipboard(), text);
+    await copyText(text);
+    assert.deepEqual(calls.slice(1), [
+      ["transfer_read_clipboard", {}],
+      ["transfer_copy_text", { text }],
+    ]);
+  } finally {
+    globalThis.window = originalWindow;
+  }
+});
+
+test("clipboardCalls distinguish missing text, read failure and copy failure in both languages", () => {
+  for (const { errors } of [zhCN, en]) {
+    const messages = [
+      errors.noClipboardText,
+      errors.clipboardReadFailed,
+      errors.clipboardWriteFailed,
+    ];
+    assert.ok(messages.every(Boolean));
+    assert.equal(new Set(messages).size, 3);
   }
 });
 

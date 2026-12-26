@@ -45,6 +45,7 @@ fn main() {
     }
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
@@ -63,6 +64,9 @@ fn main() {
             transfer::transfer_snapshot,
             transfer::transfer_pick_and_send,
             transfer::transfer_send_text,
+            transfer::transfer_read_clipboard,
+            transfer::transfer_send_clipboard,
+            transfer::transfer_copy_text,
             transfer::transfer_respond,
             transfer::transfer_retry,
             transfer::drag::transfer_send_drop,

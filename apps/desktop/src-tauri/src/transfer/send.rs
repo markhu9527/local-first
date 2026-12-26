@@ -1,5 +1,5 @@
 use std::ffi::OsStr;
-use std::io::ErrorKind;
+use std::io::{Cursor, ErrorKind};
 use std::net::SocketAddrV4;
 use std::path::{Path, PathBuf};
 
@@ -11,11 +11,33 @@ use super::TransferError;
 use super::source::FileSource;
 
 const MAX_FILE_NAME_BYTES: usize = 255;
+pub(super) const MAX_TEXT_BYTES: usize = 1_048_576;
 
 pub(super) struct Batch {
     pub(super) peer: DeviceInfo,
     pub(super) candidates: Vec<SocketAddrV4>,
     pub(super) items: Vec<OutgoingItem>,
+}
+
+pub(super) fn validate_text(text: &str) -> Result<(), TransferError> {
+    match text.len() {
+        0 => Err(TransferError::EmptyText),
+        1..=MAX_TEXT_BYTES => Ok(()),
+        _ => Err(TransferError::TextTooLarge),
+    }
+}
+
+pub(super) fn prepare_text(
+    text: String,
+    lookup: impl FnOnce() -> (Option<DeviceInfo>, Vec<SocketAddrV4>),
+) -> Result<Batch, TransferError> {
+    validate_text(&text)?;
+    let item = OutgoingItem {
+        kind: ItemKind::Text,
+        size: text.len() as u64,
+        source: Box::new(Cursor::new(text.into_bytes())),
+    };
+    target_batch(vec![item], lookup())
 }
 
 pub(super) fn checked_name(name: &OsStr) -> Result<String, TransferError> {
@@ -79,7 +101,13 @@ pub(super) async fn prepare(
             source: Box::new(source),
         });
     }
-    let (peer, candidates) = lookup();
+    target_batch(items, lookup())
+}
+
+fn target_batch(
+    items: Vec<OutgoingItem>,
+    (peer, candidates): (Option<DeviceInfo>, Vec<SocketAddrV4>),
+) -> Result<Batch, TransferError> {
     let Some(peer) = peer.filter(|_| !candidates.is_empty()) else {
         return Err(TransferError::PeerOffline);
     };
@@ -94,11 +122,15 @@ pub(super) async fn enqueue(
     service: &TransferService,
     batch: Batch,
 ) -> Result<Uuid, TransferError> {
+    let files = batch
+        .items
+        .first()
+        .is_some_and(|item| matches!(item.kind, ItemKind::File { .. }));
     service
         .send_candidates(&batch.peer.device_id, batch.candidates, batch.items)
         .await
         .map_err(|error| {
-            if error.kind() == ErrorKind::InvalidInput {
+            if files && error.kind() == ErrorKind::InvalidInput {
                 TransferError::TooManyFiles
             } else {
                 TransferError::StartFailed
@@ -109,12 +141,13 @@ pub(super) async fn enqueue(
 #[cfg(test)]
 mod tests {
     use super::TransferError;
-    use super::{Batch, checked_name, enqueue, prepare};
+    use super::{Batch, checked_name, enqueue, prepare, prepare_text};
     use local_first_core::discovery::DeviceInfo;
     use local_first_core::identity::{DeviceIdentity, Platform};
     use local_first_core::transfer::{ItemKind, ListenConfig, TransferService};
     use std::ffi::OsStr;
     use std::net::{Ipv4Addr, SocketAddrV4};
+    use tokio::io::AsyncReadExt;
     use tokio::sync::mpsc::unbounded_channel;
 
     fn peer() -> DeviceInfo {
@@ -131,6 +164,44 @@ mod tests {
 
     fn sample() -> Vec<u8> {
         (0..65_539).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[tokio::test]
+    async fn text_source() {
+        let online = || (Some(peer()), vec![addr()]);
+        let mut batch = prepare_text("\t甲🙂\n".into(), online).unwrap();
+        assert_eq!(batch.peer, peer());
+        assert_eq!(batch.candidates, [addr()]);
+        assert_eq!(batch.items.len(), 1);
+        assert_eq!(batch.items[0].kind, ItemKind::Text);
+        assert_eq!(batch.items[0].size, 9);
+        let mut bytes = Vec::new();
+        batch.items[0].source.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, "\t甲🙂\n".as_bytes());
+
+        assert_eq!(prepare_text(" ".into(), online).unwrap().items[0].size, 1);
+        assert_eq!(
+            prepare_text(" ".repeat(1_048_576), online).unwrap().items[0].size,
+            1_048_576
+        );
+        assert!(matches!(
+            prepare_text(String::new(), || panic!()),
+            Err(TransferError::EmptyText)
+        ));
+        assert!(matches!(
+            prepare_text("a".repeat(1_048_577), || panic!()),
+            Err(TransferError::TextTooLarge)
+        ));
+        assert!(matches!(
+            prepare_text("🙂".repeat(262_144) + "a", || panic!()),
+            Err(TransferError::TextTooLarge)
+        ));
+        for target in [(None, vec![]), (None, vec![addr()]), (Some(peer()), vec![])] {
+            assert!(matches!(
+                prepare_text("甲".into(), || target),
+                Err(TransferError::PeerOffline)
+            ));
+        }
     }
 
     #[test]
@@ -262,6 +333,12 @@ mod tests {
         assert_eq!(
             enqueue(&service, batch).await.unwrap_err(),
             TransferError::TooManyFiles
+        );
+        let mut text = prepare_text("甲".into(), || (Some(peer()), vec![addr()])).unwrap();
+        text.items[0].size = 1_048_577;
+        assert_eq!(
+            enqueue(&service, text).await.unwrap_err(),
+            TransferError::StartFailed
         );
         service.shutdown().await.unwrap();
         assert!(events.try_recv().is_err());

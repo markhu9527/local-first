@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createInstance } from "i18next";
+import { en } from "../src/i18n/locales/en.ts";
 import { zhCN } from "../src/i18n/locales/zh-CN.ts";
 import { createPanelProgress } from "../src/panel-progress.ts";
 import { createPeerProgress, summarizePeer } from "../src/peer-progress.ts";
@@ -13,7 +14,7 @@ import {
   canReveal,
   dismissTransfer,
   latestByPeer,
-  revealTransfer,
+  transferStatus as localizedStatus,
   mergeTransfer,
   pendingReceives,
   pickAndSend,
@@ -21,10 +22,11 @@ import {
   respondToTransfer,
   retryIdsByPeer,
   retryTransfers,
+  revealTransfer,
   secondsLeft,
+  sendText,
   splitTransfers,
   subscribeTransfers,
-  transferStatus as localizedStatus,
 } from "../src/transfer.ts";
 
 const i18n = createInstance();
@@ -239,6 +241,35 @@ test("pickOnlyUsesDeviceId", async () => {
     assert.deepEqual(calls, Array(2).fill(["transfer_pick_and_send", { deviceId }]));
   } finally {
     globalThis.window = originalWindow;
+  }
+});
+
+test("lockedTarget sends the full device ID and original text in a single call", async () => {
+  const originalWindow = globalThis.window;
+  const calls = [];
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke(command, args) {
+        calls.push([command, args]);
+        return Promise.resolve(id);
+      },
+    },
+  };
+  try {
+    const deviceId = `AAAA${"B".repeat(47)}A`;
+    const text = "\t甲🙂\n";
+    assert.equal(await sendText(deviceId, text), id);
+    assert.deepEqual(calls, [["transfer_send_text", { deviceId, text }]]);
+  } finally {
+    globalThis.window = originalWindow;
+  }
+});
+
+test("textValidationErrors explain the size limit and avoid file-only wording", () => {
+  for (const { errors } of [zhCN, en]) {
+    assert.ok(errors.emptyText);
+    assert.match(errors.textTooLarge, /1 MiB/);
+    assert.doesNotMatch(errors.peerOffline, /文件|files/i);
   }
 });
 

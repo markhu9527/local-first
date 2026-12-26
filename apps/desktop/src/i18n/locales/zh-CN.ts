@@ -137,6 +137,8 @@ export const zhCN = {
     revealFailed: "无法在文件夹中显示",
     fileMoved: "文件已被移走或删除",
     tooManyFiles: "文件太多，请分批发送",
+    emptyText: "文本不能为空",
+    textTooLarge: "文本超过 1 MiB",
     peerOffline: "对方不在线，或对方版本不支持接收",
     folderUnsupported: "暂不支持发送文件夹",
     staleDrop: "拖放已失效，请重新拖入文件",

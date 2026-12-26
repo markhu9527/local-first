@@ -116,6 +116,10 @@ export function pickAndSend(deviceId: string): Promise<string | null> {
   return invoke<string | null>("transfer_pick_and_send", { deviceId });
 }
 
+export function sendText(deviceId: string, text: string): Promise<string> {
+  return invoke<string>("transfer_send_text", { deviceId, text });
+}
+
 export function canRetry(record: TransferRecord): boolean {
   if (record.kind !== "files" || record.direction !== "send") return false;
   switch (record.state.kind) {

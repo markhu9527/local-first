@@ -62,6 +62,7 @@ fn main() {
             discovery::discovery_retry,
             transfer::transfer_snapshot,
             transfer::transfer_pick_and_send,
+            transfer::transfer_send_text,
             transfer::transfer_respond,
             transfer::transfer_retry,
             transfer::drag::transfer_send_drop,

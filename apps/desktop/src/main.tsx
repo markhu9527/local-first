@@ -1,23 +1,36 @@
 import { GearSixIcon } from "@phosphor-icons/react/GearSix";
 import { IconContext } from "@phosphor-icons/react/dist/lib/context";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { type CSSProperties, StrictMode, useCallback, useEffect, useRef, useState } from "react";
+import {
+  type CSSProperties,
+  StrictMode,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { createRoot } from "react-dom/client";
 import { useTranslation } from "react-i18next";
 import "@/i18n";
 import logo from "@/assets/logo.svg";
 import { DeviceList } from "@/device-list";
+import type { DeviceInfo } from "@/discovery";
+import { uiError, type UiError } from "@/i18n/errors";
 import { createPanelProgress } from "@/panel-progress";
 import { createPeerProgress } from "@/peer-progress";
-import { ReceiveDialog } from "@/receive-dialog";
+import { ReceiveDialog, useReceives } from "@/receive-dialog";
 import { SettingsPage, type Theme } from "@/settings-page";
-import { useTransfers } from "@/transfer";
+import { TextEditor } from "@/text-dialog";
+import { applyPrefill, type Draft } from "@/text-flow";
+import { readClipboard, sendText, type TransferRecord, useTransfers } from "@/transfer";
 import { TransferPanel } from "@/transfer-panel";
 import { WindowControls } from "@/window-controls";
 import "./index.css";
 
 const isDesktop = isTauri();
 const isWindows = isDesktop && import.meta.env.IS_WINDOWS;
+const noRecords: readonly TransferRecord[] = [];
 
 type WindowsLayout = { revision: number } & (
   | { mode: "pending" | "custom" }
@@ -55,6 +68,81 @@ function useTitlebar(theme: Theme) {
   return { mode: import.meta.env.IS_MACOS ? "macos" : "custom" } as const;
 }
 
+type EditSession = Draft & { error?: UiError; busy?: boolean };
+
+function useTextEditor() {
+  const token = useRef(0);
+  const active = useRef<EditSession>(undefined);
+  const [draft, setDraft] = useState<EditSession>();
+
+  // 事件与 IPC 回调同步检查本次会话。迟到的正文不能被 React 的待执行更新闭包持有。
+  const update = useCallback((next?: EditSession) => {
+    active.current = next;
+    setDraft(next);
+  }, []);
+
+  const open = useCallback(
+    (peer: DeviceInfo) => {
+      const id = ++token.current;
+      update({ token: id, peer, text: "", dirty: false, selection: [0, 0] });
+      void readClipboard().then(
+        (text) => {
+          const next = applyPrefill(active.current, id, text);
+          if (next !== active.current) update(next);
+        },
+        (cause) => {
+          const current = active.current;
+          if (current?.token === id && !current.dirty)
+            update({ ...current, error: uiError(cause) });
+        },
+      );
+    },
+    [update],
+  );
+
+  const suspend = useCallback(
+    (id: number, selection: Draft["selection"]) => {
+      const current = active.current;
+      if (current?.token === id) update({ ...current, selection });
+    },
+    [update],
+  );
+
+  function edit(text: string) {
+    const current = active.current;
+    if (!current || current.busy) return;
+    update({ ...current, text, dirty: true, error: undefined });
+  }
+
+  function release(id: number) {
+    const current = active.current;
+    if (current?.token !== id) return;
+    // 收件插队时选区可能已更新，清除 React 保留的最后一份草稿正文。
+    current.text = "";
+    update(undefined);
+  }
+
+  async function submit() {
+    const current = active.current;
+    if (!current || current.busy) return;
+    update({ ...current, busy: true, error: undefined });
+    try {
+      await sendText(current.peer.deviceId, current.text);
+      release(current.token);
+    } catch (cause) {
+      if (active.current?.token === current.token)
+        update({ ...active.current, busy: false, error: uiError(cause) });
+    }
+  }
+
+  function cancel() {
+    const current = active.current;
+    if (current && !current.busy) release(current.token);
+  }
+
+  return { draft, open, suspend, edit, submit, cancel };
+}
+
 function App() {
   const { t } = useTranslation();
   const [theme, setTheme] = useState<Theme>("light");
@@ -67,20 +155,45 @@ function App() {
   const settingsButton = useRef<HTMLButtonElement>(null);
   const [progress] = useState(createPeerProgress);
   const [panel] = useState(createPanelProgress);
-  const transfers = useTransfers(progress, panel);
+  const records = useTransfers(progress, panel)?.records ?? noRecords;
+  const inbox = useReceives(records);
+  const editor = useTextEditor();
+  const receiving = !!(inbox.receipt || inbox.head);
+  const blocked = receiving || !!editor.draft;
+  const lastFocus = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    // 收件时工具栏可能先被禁用，showModal 因而无法记住原焦点。
+    if (blocked || !lastFocus.current || document.activeElement !== document.body) return;
+    lastFocus.current.focus();
+    if (document.activeElement === document.body) {
+      document
+        .querySelector<HTMLElement>(
+          ".settings-page header button, .workbench:not([hidden]) .sidebar-toggle",
+        )
+        ?.focus();
+    }
+  }, [blocked]);
+
   const closeSettings = useCallback(() => {
     setSettingsOpen(false);
     settingsButton.current?.focus();
   }, []);
 
   return (
-    <main className="app" data-theme={theme} style={insets as CSSProperties}>
+    <main
+      className="app"
+      data-theme={theme}
+      style={insets as CSSProperties}
+      onFocusCapture={(event) => {
+        if (!blocked && !event.target.closest("dialog")) lastFocus.current = event.target;
+      }}
+    >
       <header className="titlebar" data-tauri-drag-region="deep" data-controls={titlebar.mode}>
         <div className="brand">
           <img src={logo} alt="" width="24" height="24" draggable={false} />
           <span>Local First</span>
         </div>
-        <TransferPanel records={transfers?.records ?? []} progress={panel} />
+        <TransferPanel records={records} progress={panel} blocked={blocked} />
         <button
           ref={settingsButton}
           className="settings-button icon-button"
@@ -88,6 +201,7 @@ function App() {
           aria-label={t("settings.title")}
           title={t("settings.title")}
           aria-pressed={settingsOpen}
+          disabled={blocked}
           data-tauri-drag-region="false"
           onClick={() => setSettingsOpen(!settingsOpen)}
         >
@@ -95,11 +209,33 @@ function App() {
         </button>
         {titlebar.mode === "custom" && <WindowControls />}
       </header>
-      <DeviceList hidden={settingsOpen} records={transfers?.records ?? []} progress={progress} />
+      <DeviceList
+        hidden={settingsOpen}
+        blocked={blocked}
+        onEdit={editor.open}
+        records={records}
+        progress={progress}
+      />
       {settingsOpen && (
         <SettingsPage theme={theme} onThemeChange={setTheme} onBack={closeSettings} />
       )}
-      <ReceiveDialog records={transfers?.records ?? []} />
+      {receiving ? (
+        <ReceiveDialog {...inbox} />
+      ) : editor.draft ? (
+        <TextEditor
+          key={editor.draft.token}
+          draft={editor.draft}
+          error={editor.draft.error}
+          busy={!!editor.draft.busy}
+          onEdit={editor.edit}
+          onSuspend={editor.suspend}
+          onSubmit={editor.submit}
+          onCancel={editor.cancel}
+          notice={inbox.toast}
+        />
+      ) : (
+        inbox.toast
+      )}
     </main>
   );
 }

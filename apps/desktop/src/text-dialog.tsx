@@ -2,14 +2,15 @@ import { CheckIcon } from "@phosphor-icons/react/Check";
 import { ClockIcon } from "@phosphor-icons/react/Clock";
 import { CopyIcon } from "@phosphor-icons/react/Copy";
 import { EyeIcon } from "@phosphor-icons/react/Eye";
+import { PaperPlaneTiltIcon } from "@phosphor-icons/react/PaperPlaneTilt";
 import { TextTIcon } from "@phosphor-icons/react/TextT";
 import { WarningCircleIcon } from "@phosphor-icons/react/WarningCircle";
-import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ActionIcon } from "@/action-icon";
 import { PinMarker } from "@/device-list";
 import { errorMessage, uiError, type UiError } from "@/i18n/errors";
-import type { Receipt } from "@/text-flow";
+import { type Draft, maxTextBytes, type Receipt, textBytes } from "@/text-flow";
 import { canCancel, cancelTransfer, copyText, type TextAction, type TextRecord } from "@/transfer";
 import "./text-dialog.css";
 
@@ -55,6 +56,115 @@ function TextDialog({
     >
       {children}
     </dialog>
+  );
+}
+
+function draftSize(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < maxTextBytes) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / maxTextBytes).toFixed(2)} MiB`;
+}
+
+export function TextEditor({
+  draft,
+  error,
+  busy,
+  onEdit,
+  onSuspend,
+  onSubmit,
+  onCancel,
+  notice,
+}: {
+  draft: Draft;
+  error?: UiError;
+  busy: boolean;
+  onEdit: (text: string) => void;
+  onSuspend: (id: number, selection: Draft["selection"]) => void;
+  onSubmit: () => void;
+  onCancel: () => void;
+  notice?: ReactNode;
+}) {
+  const { t } = useTranslation();
+  const { token, peer, text } = draft;
+  const area = useRef<HTMLTextAreaElement>(null);
+  const initialSelection = useRef(draft.selection);
+  const bytes = useMemo(() => textBytes(text), [text]);
+  const over = bytes > maxTextBytes;
+  const disabled = busy || !bytes || over;
+  const size = `${draftSize(bytes)} / 1 MiB`;
+
+  useLayoutEffect(() => {
+    const input = area.current;
+    if (!input) return;
+    input.setSelectionRange(...initialSelection.current);
+    return () => {
+      onSuspend(token, [input.selectionStart, input.selectionEnd]);
+      // React 仍可能跟踪上一个输入框的值。只清理真正卸载的节点，跳过 StrictMode 的重挂载。
+      queueMicrotask(() => {
+        if (input.isConnected) return;
+        input.value = "";
+        input.defaultValue = "";
+      });
+    };
+  }, [token, onSuspend]);
+
+  const actions = [
+    <button
+      key="send"
+      type="button"
+      className="send-button"
+      disabled={disabled}
+      aria-keyshortcuts={mac ? "Meta+Enter" : "Control+Enter"}
+      onClick={onSubmit}
+    >
+      <PaperPlaneTiltIcon />
+      {t("editor.send")}
+    </button>,
+    <button key="cancel" type="button" className="ghost-button" disabled={busy} onClick={onCancel}>
+      {t("editor.cancel")}
+    </button>,
+  ];
+  return (
+    <TextDialog className="text-editor" onClose={onCancel}>
+      <div className="dialog-head">
+        <PinMarker platform={peer.platform} />
+        <div className="receive-source">
+          <h2 id="dialog-title">{t("actions.text")}</h2>
+          <p id="editor-target">{t("actions.sendTo", { name: peer.displayName })}</p>
+        </div>
+      </div>
+      <textarea
+        ref={area}
+        data-autofocus
+        aria-label={t("editor.label")}
+        aria-describedby="editor-target editor-size"
+        aria-invalid={over}
+        placeholder={t("editor.placeholder")}
+        spellCheck={false}
+        autoComplete="off"
+        readOnly={busy}
+        value={text}
+        onChange={(event) => onEdit(event.currentTarget.value)}
+        onCompositionStart={(event) => onEdit(event.currentTarget.value)}
+        onKeyDown={(event) => {
+          if (event.key !== "Enter" || !(mac ? event.metaKey : event.ctrlKey)) return;
+          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+          event.preventDefault();
+          if (!event.repeat && !disabled) onSubmit();
+        }}
+      />
+      <p className="editor-size" id="editor-size" data-over={over}>
+        {over ? t("editor.overLimit", { size }) : size}
+      </p>
+      {error && (
+        <p className="text-error" role="alert">
+          <WarningCircleIcon />
+          {errorMessage(t, error)}
+        </p>
+      )}
+      <div className="text-foot">{mac ? actions.reverse() : actions}</div>
+      {notice}
+    </TextDialog>
   );
 }
 

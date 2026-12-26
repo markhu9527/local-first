@@ -173,13 +173,13 @@
   flex: none;
 }
 .text-viewer .receive-queue,
-.text-viewer .text-error {
+.text-viewer .text-error,
+.text-editor .text-error {
   margin: 0 var(--inset) 10px;
 }
+.text-editor textarea,
 .text-viewer .read-content {
   flex: 0 1 auto;
-  min-height: 115px;
-  max-height: 42vh;
   margin: 0 var(--inset);
   padding: 11px 13px;
   overflow: auto;
@@ -189,8 +189,51 @@
   line-height: 1.65;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
-  tab-size: 4;
   user-select: text;
+}
+.text-editor textarea {
+  min-height: 0;
+  height: clamp(112px, 32vh, 180px);
+  resize: none;
+  background: var(--surface);
+  color: var(--ink);
+  caret-color: var(--accent-ink);
+}
+.text-editor textarea:focus {
+  border-color: var(--accent);
+  outline: none;
+  box-shadow: inset 0 -1px var(--accent);
+}
+.editor-size {
+  flex: none;
+  padding: 7px var(--inset) 1px;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: right;
+}
+.editor-size[data-over="true"] {
+  color: var(--danger);
+}
+.text-editor .text-foot button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.text-editor[data-os="win"] .text-foot {
+  margin-top: 15px;
+}
+.text-editor[data-os="win"] .text-foot button {
+  min-width: 75px;
+}
+.text-editor[data-os="mac"] .text-foot button {
+  min-width: 0;
+  height: 30px;
+}
+.text-viewer .read-content {
+  min-height: 115px;
+  max-height: 42vh;
+  tab-size: 4;
   scrollbar-gutter: stable;
 }
 .text-viewer .read-content:focus-visible {
@@ -226,6 +269,13 @@
   .text-dialog .text-foot {
     gap: 6px;
     padding: 12px;
+  }
+  .editor-size {
+    padding-top: 8px;
+  }
+  .text-dialog.text-editor .text-foot button {
+    min-width: 0;
+    padding-inline: 9px;
   }
   .text-viewer .read-content {
     min-height: 100px;

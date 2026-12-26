@@ -6,6 +6,7 @@ import { BroadcastIcon } from "@phosphor-icons/react/Broadcast";
 import { CaretLeftIcon } from "@phosphor-icons/react/CaretLeft";
 import { CaretRightIcon } from "@phosphor-icons/react/CaretRight";
 import { CheckIcon } from "@phosphor-icons/react/Check";
+import { ClipboardTextIcon } from "@phosphor-icons/react/ClipboardText";
 import { DeviceMobileIcon } from "@phosphor-icons/react/DeviceMobile";
 import { ExclamationMarkIcon } from "@phosphor-icons/react/ExclamationMark";
 import { FolderOpenIcon } from "@phosphor-icons/react/FolderOpen";
@@ -14,13 +15,23 @@ import { LinuxLogoIcon } from "@phosphor-icons/react/LinuxLogo";
 import { PaperPlaneTiltIcon } from "@phosphor-icons/react/PaperPlaneTilt";
 import { QuestionIcon } from "@phosphor-icons/react/Question";
 import { SidebarSimpleIcon } from "@phosphor-icons/react/SidebarSimple";
+import { TextTIcon } from "@phosphor-icons/react/TextT";
 import { WarningCircleIcon } from "@phosphor-icons/react/WarningCircle";
 import { WindowsLogoIcon } from "@phosphor-icons/react/WindowsLogo";
 import { XIcon } from "@phosphor-icons/react/X";
 import { isTauri } from "@tauri-apps/api/core";
 import type { TFunction } from "i18next";
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useTranslation } from "react-i18next";
+import { ActionIcon } from "@/action-icon";
 import { errorMessage, uiError, type UiError } from "@/i18n/errors";
 import {
   type DeviceInfo,
@@ -38,11 +49,11 @@ import {
   cancelActionsByPeer,
   cancelTransfers,
   canReveal,
-  pendingReceives,
   pickAndSend,
   retryIdsByPeer,
   retryTransfers,
   revealTransfer,
+  sendClipboard,
   transferStatus,
   type TransferRecord,
 } from "@/transfer";
@@ -382,18 +393,22 @@ function revealRow(row: HTMLLIElement | null) {
   row?.scrollIntoView({ block: "nearest" });
 }
 
-export function DeviceList({
+export const DeviceList = memo(function DeviceList({
   hidden,
+  blocked,
+  onEdit,
   records,
   progress,
 }: {
   hidden: boolean;
+  blocked: boolean;
+  onEdit: (peer: DeviceInfo) => void;
   records: readonly TransferRecord[];
   progress: PeerProgress;
 }) {
   const { t } = useTranslation();
   const { view, togglePeer, selectPeer, showPage, handleRetry, retrying, retryError } =
-    useDeviceView(hidden);
+    useDeviceView(hidden || blocked);
   const retryIds = retryIdsByPeer(records);
   const cancelActions = cancelActionsByPeer(records);
   const { snapshot, selectedId, page, readError } = view;
@@ -402,6 +417,8 @@ export function DeviceList({
   const [sendError, setSendError] = useState<UiError>();
   const [resending, setResending] = useState<ReadonlySet<string>>(new Set());
   const sendPending = useRef(false);
+  const textButton = useRef<HTMLButtonElement>(null);
+  const opener = useRef<{ deviceId: string; trigger: HTMLButtonElement | null }>(undefined);
   const resendPending = useRef(new Set<string>());
   const [cancelling, setCancelling] = useState<ReadonlySet<string>>(new Set());
   const cancelPending = useRef(new Set<string>());
@@ -416,7 +433,7 @@ export function DeviceList({
   );
   const StatusIcon = failed ? WarningCircleIcon : running ? BroadcastIcon : HourglassMediumIcon;
   const peers = onlinePeers(snapshot);
-  const drag = useFileDrag(peers, selectPeer, (cause) =>
+  const drag = useFileDrag(peers, hidden || blocked, selectPeer, (cause) =>
     setSendError(cause === undefined ? undefined : uiError(cause)),
   );
   const pageCount = Math.ceil(peers.length / pinsPerPage);
@@ -438,17 +455,43 @@ export function DeviceList({
         : statusLabel;
   const selected = peers.find((peer) => peer.deviceId === selectedId);
   const menuPeer = peers.find((peer) => peer.deviceId === menuTarget?.deviceId);
-  const menuBlocked = !!drag || pendingReceives(records).length > 0;
+  const menuBlocked = !!drag || blocked || hidden;
   const menuDomBlocked = () => menuBlocked || !!document.querySelector("dialog[open]");
 
-  async function handleSend(deviceId: string) {
-    if (sendPending.current) return;
-    if (!peers.some((peer) => peer.deviceId === deviceId)) return;
+  useLayoutEffect(() => {
+    if (blocked || !opener.current) return;
+    const { deviceId, trigger } = opener.current;
+    opener.current = undefined;
+    if (
+      trigger &&
+      !trigger.disabled &&
+      trigger.getClientRects().length &&
+      peers.some((peer) => peer.deviceId === deviceId)
+    ) {
+      trigger.focus();
+    } else {
+      const fallback = document.querySelector<HTMLButtonElement>(
+        ".sidebar-devices:not([hidden]) .device-row, .peers button",
+      );
+      (fallback ?? document.querySelector<HTMLButtonElement>(".sidebar-toggle"))?.focus();
+    }
+  }, [blocked, peers]);
+
+  async function handleSend(deviceId: string, action: "send" | "text" | "clipboard") {
+    if (sendPending.current || opener.current || menuDomBlocked()) return;
+    const peer = peers.find((peer) => peer.deviceId === deviceId);
+    if (!peer) return;
+    setSendError(undefined);
+    if (action === "text") {
+      opener.current = { deviceId, trigger: menuTarget?.trigger ?? textButton.current };
+      onEdit(peer);
+      return;
+    }
     sendPending.current = true;
     setSending(true);
-    setSendError(undefined);
     try {
-      await pickAndSend(deviceId);
+      if (action === "clipboard") await sendClipboard(deviceId);
+      else await pickAndSend(deviceId);
     } catch (error) {
       setSendError(uiError(error));
     } finally {
@@ -478,7 +521,7 @@ export function DeviceList({
     if (item.disabled || !menuTarget || menuDomBlocked()) return;
     const deviceId = menuTarget.deviceId;
     closeMenu(false);
-    if (item.key === "send") void handleSend(deviceId);
+    if (item.key === "send") void handleSend(deviceId, item.key);
     else if (item.key === "cancel") void handleCancel(deviceId, item.ids);
     else void handleResend(deviceId, item.ids);
   }
@@ -624,18 +667,33 @@ export function DeviceList({
             <StatusIcon />
             <span className="sr-only">{statusLabel}</span>
           </span>
-          <span className="send-wrap" title={selected ? undefined : t("device.sendHint")}>
-            <button
-              className="send-button icon-button"
-              type="button"
-              aria-label={t("actions.send")}
-              disabled={!selected || sending}
-              title={selected ? t("actions.sendTo", { name: selected.displayName }) : undefined}
-              onClick={() => selected && handleSend(selected.deviceId)}
-            >
-              <PaperPlaneTiltIcon />
-            </button>
-          </span>
+          <fieldset
+            className="send-wrap"
+            title={selected ? undefined : t("device.sendHint")}
+            aria-label={
+              selected ? t("actions.sendTo", { name: selected.displayName }) : t("device.sendHint")
+            }
+          >
+            {sendActions.map(({ action, tip, Icon }) => (
+              <ActionIcon
+                key={action}
+                ref={action === "text" ? textButton : undefined}
+                className={action === "send" ? "send-button" : "ghost-button"}
+                label={t(`actions.${action}`)}
+                disabled={!selected || sending || blocked}
+                tip={
+                  selected
+                    ? t(`actions.${tip}`, { name: selected.displayName })
+                    : t("device.sendHint")
+                }
+                onClick={(event) => {
+                  if (selected && event.detail < 2) void handleSend(selected.deviceId, action);
+                }}
+              >
+                <Icon data-icon={Icon.displayName} />
+              </ActionIcon>
+            ))}
+          </fieldset>
           {sendError && (
             <p className="send-error" role="alert">
               {errorMessage(t, sendError)}
@@ -751,4 +809,10 @@ export function DeviceList({
       )}
     </div>
   );
-}
+});
+
+const sendActions = [
+  { action: "text", tip: "textTip", Icon: TextTIcon },
+  { action: "clipboard", tip: "clipboardTip", Icon: ClipboardTextIcon },
+  { action: "send", tip: "fileTip", Icon: PaperPlaneTiltIcon },
+] as const;

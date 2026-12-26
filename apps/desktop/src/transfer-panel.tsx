@@ -6,7 +6,15 @@ import { BroomIcon } from "@phosphor-icons/react/Broom";
 import { FolderOpenIcon } from "@phosphor-icons/react/FolderOpen";
 import { MinusIcon } from "@phosphor-icons/react/Minus";
 import { XIcon } from "@phosphor-icons/react/X";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useTranslation } from "react-i18next";
 import { errorMessage, uiError, type UiError } from "@/i18n/errors";
 import type { PanelProgress } from "@/panel-progress";
@@ -17,7 +25,6 @@ import {
   canReveal,
   cancelTransfer,
   dismissTransfer,
-  pendingReceives,
   retryTransfer,
   revealTransfer,
   splitTransfers,
@@ -233,17 +240,18 @@ export async function removeEnded(id?: string): Promise<void> {
   await dismissTransfer(id);
 }
 
-export function TransferPanel({
+export const TransferPanel = memo(function TransferPanel({
   records,
   progress,
+  blocked,
 }: {
   records: readonly TransferRecord[];
   progress: PanelProgress;
+  blocked: boolean;
 }): React.JSX.Element {
   const { t } = useTranslation();
   const groups = useMemo(() => splitTransfers(records), [records]);
   const showGroupTitles = groups.active.length > 0 && groups.ended.length > 0;
-  const pending = pendingReceives(records).length > 0;
   const [open, setOpen] = useState(false);
   const [error, setError] = useState<UiError>();
   const [busy, setBusy] = useState(false);
@@ -251,8 +259,8 @@ export function TransferPanel({
   const buttonRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
-    if (pending) setOpen(false);
-  }, [pending]);
+    if (blocked) setOpen(false);
+  }, [blocked]);
 
   useEffect(() => {
     const workbench = document.querySelector(".workbench");
@@ -349,14 +357,14 @@ export function TransferPanel({
           panel={progress}
           count={groups.active.length}
           open={open}
-          disabled={pending}
+          disabled={blocked}
           onToggle={() => {
-            if (pending) return;
+            if (blocked) return;
             setOpen((value) => !value);
           }}
         />
       </span>
-      {open ? (
+      {open && !blocked ? (
         <section
           className="transfer-panel"
           id="transfer-panel"
@@ -427,7 +435,7 @@ export function TransferPanel({
       ) : null}
     </div>
   );
-}
+});
 
 export { canReveal, runAction };
 async function runAction(action: "cancel" | "retry" | "reveal", id: string): Promise<void> {

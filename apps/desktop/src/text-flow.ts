@@ -1,4 +1,29 @@
+import type { DeviceInfo } from "@/discovery";
 import type { PendingReceive, TextRecord, TextResult } from "@/transfer";
+
+export type Draft = {
+  token: number;
+  peer: DeviceInfo;
+  text: string;
+  dirty: boolean;
+  selection: [number, number];
+};
+
+const encoder = new TextEncoder();
+export const maxTextBytes = 1_048_576;
+
+export function textBytes(text: string): number {
+  return encoder.encode(text).length;
+}
+
+export function applyPrefill(
+  draft: Draft | undefined,
+  token: number,
+  text: string,
+): Draft | undefined {
+  if (!draft || draft.token !== token || draft.dirty) return draft;
+  return { ...draft, text, selection: [text.length, text.length] };
+}
 
 export type Receipt = { token: number; record: TextRecord } & (
   | { phase: "receiving" }

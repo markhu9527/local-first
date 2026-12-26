@@ -59,6 +59,11 @@ export const zhCN = {
   actions: {
     send: "发送文件",
     pick: "发送文件…",
+    text: "发送文本",
+    clipboard: "发送剪贴板文本",
+    textTip: "发送文本… · {{name}}",
+    clipboardTip: "直接发送剪贴板文本 · {{name}}",
+    fileTip: "发送文件… · {{name}}",
     sendTo: "发送给 {{name}}",
     cancelSend: "取消发送",
     cancelReceive: "取消接收",
@@ -66,6 +71,13 @@ export const zhCN = {
     retry: "重新发送",
     reveal: "在文件夹中显示",
     dismiss: "移除记录",
+  },
+  editor: {
+    label: "要发送的文本",
+    placeholder: "输入或粘贴纯文本",
+    overLimit: "超出限制 · {{size}}",
+    send: "发送",
+    cancel: "取消",
   },
   drag: {
     releaseTo: "松开发送给 {{name}}",

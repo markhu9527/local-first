@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { receiveQueue, settleReceipt } from "../src/text-flow.ts";
+import { applyPrefill, receiveQueue, settleReceipt, textBytes } from "../src/text-flow.ts";
 import { pendingReceives, secondsLeft } from "../src/transfer.ts";
 
 function offer(transferId, startedAt = 1000) {
@@ -16,6 +16,29 @@ function offer(transferId, startedAt = 1000) {
     pending: { expiresAt: startedAt + 60_000 },
   };
 }
+
+test("latePrefill ignores edits, cancellation and a previous session on the same device", () => {
+  const draft = { token: 2, peer: offer("a").peer, text: "", dirty: false, selection: [0, 0] };
+  const dirty = { ...draft, dirty: true, text: "" };
+  assert.equal(applyPrefill(dirty, dirty.token, "迟到"), dirty);
+  assert.equal(applyPrefill(draft, draft.token - 1, "上一笔"), draft);
+  assert.equal(applyPrefill(undefined, draft.token, "已关闭"), undefined);
+  assert.deepEqual(applyPrefill(draft, draft.token, "  甲🙂\n"), {
+    ...draft,
+    text: "  甲🙂\n",
+    selection: [6, 6],
+  });
+});
+
+test("byteLimit counts UTF-8 bytes including whitespace, emoji and trailing newlines", () => {
+  assert.equal(textBytes(""), 0);
+  assert.equal(textBytes(" "), 1);
+  assert.equal(textBytes("甲🙂\n"), 8);
+  assert.equal(textBytes("\t\r\n"), 3);
+  const limit = "🙂".repeat(262_144);
+  assert.equal(textBytes(limit), 1_048_576);
+  assert.equal(textBytes(`${limit}!`), 1_048_577);
+});
 
 test("receiptOnce only delivers a result to its own receiving operation", () => {
   const a = { token: 1, phase: "receiving", record: offer("a") };

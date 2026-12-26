@@ -24,8 +24,14 @@ function hitDevice(x: number, y: number, peers: readonly DeviceInfo[]): DeviceIn
   return peers.find((peer) => peer.deviceId === id);
 }
 
-function blocked() {
-  return !!document.querySelector("dialog[open], .workbench[hidden]");
+export function subscribeFileDrag(blocked: () => boolean, handle: (detail?: FileDrag) => void) {
+  function listener(event: Event) {
+    const detail = (event as CustomEvent<FileDrag>).detail;
+    // 悬停与松开之间可能已开始收件，不能沿用上次命中的设备。
+    if (detail) handle(blocked() ? undefined : detail);
+  }
+  window.addEventListener("file-drag", listener);
+  return () => window.removeEventListener("file-drag", listener);
 }
 
 function sameView(current: DragView | undefined, next: DragView | undefined) {
@@ -38,6 +44,7 @@ function sameView(current: DragView | undefined, next: DragView | undefined) {
 
 export function useFileDrag(
   peers: readonly DeviceInfo[],
+  blocked: boolean,
   select: (id: string) => void,
   report: (error: unknown) => void,
 ): DragView | undefined {
@@ -49,11 +56,6 @@ export function useFileDrag(
 
   const applyHover = useEffectEvent((detail: FileDrag) => {
     last.current = { x: detail.x, y: detail.y };
-    if (blocked() || detail.fileCount <= 0) {
-      hoverTarget.current = undefined;
-      setView(undefined);
-      return;
-    }
     const hit = detail.hasFolder ? undefined : hitDevice(detail.x, detail.y, peers);
     hoverTarget.current = hit?.deviceId;
     const next = {
@@ -64,10 +66,8 @@ export function useFileDrag(
     setView((current) => (sameView(current, next) ? current : next));
   });
 
-  const onDrag = useEffectEvent((event: Event) => {
-    const detail = (event as CustomEvent<FileDrag>).detail;
-    if (!detail) return;
-    if (detail.phase === "leave" || blocked() || detail.fileCount <= 0) {
+  const onDrag = useEffectEvent((detail?: FileDrag) => {
+    if (!detail || detail.phase === "leave" || detail.fileCount <= 0) {
       last.current = undefined;
       hoverTarget.current = undefined;
       setView(undefined);
@@ -109,13 +109,16 @@ export function useFileDrag(
     });
   });
 
-  useEffect(() => {
-    const listener = (event: Event) => onDrag(event);
-    window.addEventListener("file-drag", listener);
-    return () => window.removeEventListener("file-drag", listener);
-  }, []);
+  const isBlocked = useEffectEvent(() => blocked || !!document.querySelector("dialog[open]"));
+  useEffect(() => subscribeFileDrag(isBlocked, onDrag), []);
 
   useLayoutEffect(() => {
+    if (blocked) {
+      last.current = undefined;
+      hoverTarget.current = undefined;
+      setView(undefined);
+      return;
+    }
     const current = viewRef.current;
     const point = last.current;
     if (!current || !point || current.hasFolder) return;
@@ -127,7 +130,7 @@ export function useFileDrag(
     const hit = hitDevice(point.x, point.y, peers);
     const next = { ...current, targetId: hit?.deviceId };
     if (!sameView(current, next)) setView(next);
-  }, [peers, view]);
+  }, [blocked, peers, view]);
 
-  return view;
+  return blocked ? undefined : view;
 }

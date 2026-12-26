@@ -250,11 +250,7 @@ function ReceiveNotice({ notice, record }: { notice: Notice; record?: TransferRe
   );
 }
 
-export function ReceiveDialog({
-  records,
-}: {
-  records: readonly TransferRecord[];
-}): React.JSX.Element | null {
+export function useReceives(records: readonly TransferRecord[]) {
   const pending = useMemo(() => pendingReceives(records), [records]);
   const previousWaiting = useRef(new Set<string>());
   const [answered, setAnswered] = useState(() => new Set<string>());
@@ -327,6 +323,33 @@ export function ReceiveDialog({
     }
   }
 
+  function closeReceipt() {
+    if (receipt?.phase !== "view") return;
+    // React 可保留上一轮状态。关闭时也断开这份一次性结果对正文的引用。
+    receipt.text = "";
+    setReceipt(undefined);
+  }
+
+  const toast = notice ? (
+    <ReceiveNotice
+      notice={notice}
+      record={records.find((item) => item.transferId === notice.transferId)}
+    />
+  ) : null;
+  return { records, receipt, head, count, expiresAt, now, decide, closeReceipt, toast };
+}
+
+export function ReceiveDialog({
+  records,
+  receipt,
+  head,
+  count,
+  expiresAt,
+  now,
+  decide,
+  closeReceipt,
+  toast,
+}: ReturnType<typeof useReceives>) {
   if (receipt?.phase === "view") {
     return (
       <TextViewer
@@ -335,11 +358,7 @@ export function ReceiveDialog({
         size={formatSize(receipt.record.totalBytes)}
         queued={count}
         nextExpiry={secondsLeft(expiresAt, now)}
-        onClose={() => {
-          // React 可保留上一轮状态。关闭时也断开这份一次性结果对正文的引用。
-          receipt.text = "";
-          setReceipt(undefined);
-        }}
+        onClose={closeReceipt}
       />
     );
   }
@@ -355,12 +374,6 @@ export function ReceiveDialog({
       />
     );
   }
-  const toast = notice ? (
-    <ReceiveNotice
-      notice={notice}
-      record={records.find((item) => item.transferId === notice.transferId)}
-    />
-  ) : null;
   if (!head) return toast;
   const left = secondsLeft(head.pending.expiresAt, now);
   return head.kind === "files" ? (

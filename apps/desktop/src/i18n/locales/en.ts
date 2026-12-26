@@ -59,6 +59,11 @@ export const en = {
   actions: {
     send: "Send files",
     pick: "Send files…",
+    text: "Send text",
+    clipboard: "Send clipboard text",
+    textTip: "Send text… · {{name}}",
+    clipboardTip: "Send clipboard text directly · {{name}}",
+    fileTip: "Send files… · {{name}}",
     sendTo: "Send to {{name}}",
     cancelSend: "Cancel sending",
     cancelReceive: "Cancel receiving",
@@ -66,6 +71,13 @@ export const en = {
     retry: "Resend",
     reveal: "Show in folder",
     dismiss: "Remove from list",
+  },
+  editor: {
+    label: "Text to send",
+    placeholder: "Type or paste plain text",
+    overLimit: "Over limit · {{size}}",
+    send: "Send",
+    cancel: "Cancel",
   },
   drag: {
     releaseTo: "Send to {{name}}",

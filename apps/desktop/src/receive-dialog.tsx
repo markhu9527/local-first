@@ -41,7 +41,13 @@ function FileName({ name }: { name: string }) {
   );
 }
 
-function ReceivePrompt({ head, queued }: { head: PendingReceive; queued: number }) {
+function ReceivePrompt({
+  head,
+  queued,
+}: {
+  head: Extract<PendingReceive, { kind: "files" }>;
+  queued: number;
+}) {
   const { t } = useTranslation();
   const { files, expiresAt } = head.pending;
   const multiple = files.length > 1;
@@ -242,7 +248,9 @@ export function ReceiveDialog({
           {t("receive.expired")}
         </p>
       )}
-      {head && <ReceivePrompt key={head.transferId} head={head} queued={queue.length - 1} />}
+      {head?.kind === "files" && (
+        <ReceivePrompt key={head.transferId} head={head} queued={queue.length - 1} />
+      )}
     </>
   );
 }

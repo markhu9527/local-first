@@ -22,6 +22,7 @@ function transferId(n) {
 function record(id, peer, extra) {
   return {
     transferId: id,
+    kind: "files",
     direction: extra.direction ?? "send",
     peer,
     fileCount: extra.fileCount ?? 1,

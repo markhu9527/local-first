@@ -38,28 +38,40 @@ export type OfferedFile = {
   size: string;
 };
 
-export type PendingOffer = {
-  files: OfferedFile[];
+type PendingInfo = {
   expiresAt: number;
 };
 
-export type TransferRecord = {
+export type PendingOffer = PendingInfo & { files: OfferedFile[] };
+
+type RecordBase = {
   transferId: string;
   direction: TransferDirection;
   peer: DeviceInfo;
-  fileCount: number;
-  firstFileName: string;
-  acceptedCount: number | null;
   transferredBytes: string;
   totalBytes: string;
   state: RecordState;
   startedAt: number;
   endedAt?: number;
-  pending?: PendingOffer;
   hadLaterSend?: boolean;
 };
 
-export type PendingReceive = TransferRecord & { pending: PendingOffer };
+export type FileRecord = RecordBase & {
+  kind: "files";
+  fileCount: number;
+  firstFileName: string;
+  acceptedCount: number | null;
+  pending?: PendingOffer;
+};
+
+export type TextRecord = RecordBase & {
+  kind: "text";
+  pending?: PendingInfo;
+};
+
+export type TransferRecord = FileRecord | TextRecord;
+
+export type PendingReceive = TransferRecord & { pending: PendingInfo };
 
 export type TransferSnapshot = {
   sequence: number;
@@ -105,7 +117,7 @@ export function pickAndSend(deviceId: string): Promise<string | null> {
 }
 
 export function canRetry(record: TransferRecord): boolean {
-  if (record.direction !== "send") return false;
+  if (record.kind !== "files" || record.direction !== "send") return false;
   switch (record.state.kind) {
     case "rejected":
       return record.state.reason !== "invalid";
@@ -254,7 +266,9 @@ export function transferPercent(record: TransferRecord) {
 }
 
 export function canReveal(record: TransferRecord): boolean {
-  return record.direction === "receive" && record.state.kind === "completed";
+  return (
+    record.kind === "files" && record.direction === "receive" && record.state.kind === "completed"
+  );
 }
 
 export function splitTransfers(records: readonly TransferRecord[]): {
@@ -277,6 +291,15 @@ export function splitTransfers(records: readonly TransferRecord[]): {
     })
     .map(({ record }) => record);
   return { active, ended };
+}
+
+export function transferTitle(t: TFunction, record: TransferRecord): string {
+  if (record.kind === "text") return t("panel.plainText");
+  const count =
+    record.direction === "receive" ? (record.acceptedCount ?? record.fileCount) : record.fileCount;
+  return count > 1
+    ? t("panel.multiple", { name: record.firstFileName, count })
+    : record.firstFileName;
 }
 
 function cancelledLabel(t: TFunction, record: TransferRecord) {
@@ -316,8 +339,10 @@ export function transferStatus(t: TFunction, record: TransferRecord): string | u
         return record.state.reason === "timeout" ? t("status.timeout") : t("status.rejected");
       case "failed":
         if (record.state.reason === "decisionTimeout") return t("status.timeout");
-        if (record.state.reason === "storage") return t("errors.saveFailed");
-        if (record.state.reason === "peerStorage") return t("status.peerRead");
+        if (record.state.reason === "storage")
+          return t(record.kind === "text" ? "status.textReceive" : "errors.saveFailed");
+        if (record.state.reason === "peerStorage")
+          return t(record.kind === "text" ? "status.peerTextRead" : "status.peerRead");
         return t("status.disconnected");
       case "cancelled":
         return cancelledLabel(t, record);
@@ -334,14 +359,21 @@ export function transferStatus(t: TFunction, record: TransferRecord): string | u
     case "sending":
       return `↑ ${transferPercent(record)}%`;
     case "completed":
-      return record.acceptedCount !== null &&
+      return record.kind === "files" &&
+        record.acceptedCount !== null &&
         record.acceptedCount > 0 &&
         record.acceptedCount < record.fileCount
         ? t("status.partial", { accepted: record.acceptedCount, count: record.fileCount })
         : t("status.delivered");
     case "rejected":
+      if (record.kind === "text" && record.state.reason === "invalid")
+        return t("status.invalidText");
       return t(sendRejections[record.state.reason]);
     case "failed":
+      if (record.kind === "text") {
+        if (record.state.reason === "storage") return t("status.textRead");
+        if (record.state.reason === "peerStorage") return t("status.peerTextReceive");
+      }
       return t(sendFailures[record.state.reason]);
     case "cancelled":
       return cancelledLabel(t, record);

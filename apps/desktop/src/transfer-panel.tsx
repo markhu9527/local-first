@@ -23,6 +23,7 @@ import {
   splitTransfers,
   transferPercent,
   transferStatus,
+  transferTitle,
   type TransferRecord,
 } from "@/transfer";
 import "./transfer-panel.css";
@@ -31,12 +32,6 @@ function formatRate(rate: bigint | null) {
   if (rate === null) return null;
   if (rate === 0n) return "0 B/s";
   return `${formatSize(rate.toString())}/s`;
-}
-
-function fileCount(record: TransferRecord) {
-  return record.direction === "receive"
-    ? (record.acceptedCount ?? record.fileCount)
-    : record.fileCount;
 }
 
 function isMoving(record: TransferRecord) {
@@ -143,9 +138,7 @@ function TransferRow({
   }, [open, record]);
   const percent = isMoving(record) ? transferPercent(record) : null;
   const rate = percent === null ? null : formatRate(panel.rate(id));
-  const count = fileCount(record);
-  const title =
-    count > 1 ? t("panel.multiple", { name: record.firstFileName, count }) : record.firstFileName;
+  const title = transferTitle(t, record);
   const receiving = record.direction === "receive";
   const peer = t(receiving ? "receive.from" : "panel.to", { name: record.peer.displayName });
   return (

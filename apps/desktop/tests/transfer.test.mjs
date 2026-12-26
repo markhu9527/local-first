@@ -39,6 +39,7 @@ function snapshot(sequence, bytes) {
     records: [
       {
         transferId: id,
+        kind: "files",
         direction: "send",
         peer: {
           deviceId: "A".repeat(52),
@@ -253,6 +254,38 @@ test("partialDelivery", () => {
   for (const acceptedCount of [3, null])
     assert.equal(transferStatus({ ...done, acceptedCount }), "已送达");
   assert.equal(transferStatus({ ...done, direction: "receive" }), "已接收");
+});
+
+test("textActions", () => {
+  const state = { kind: "failed", reason: "io" };
+  const f = { ...snapshot(1, "0").records[0], state };
+  const t = {
+    transferId: "t",
+    kind: "text",
+    direction: "send",
+    peer: f.peer,
+    transferredBytes: "0",
+    totalBytes: "12",
+    state,
+    startedAt: 2,
+  };
+  const r = {
+    ...t,
+    transferId: "r",
+    direction: "receive",
+    state: { kind: "completed" },
+    transferredBytes: "12",
+  };
+  assert.deepEqual(retryIdsByPeer([f, t]).get(f.peer.deviceId), [f.transferId]);
+  assert.equal(canReveal(r), false);
+  assert.equal(transferStatus(r), "已接收");
+  assert.equal(canCancel({ ...r, state: { kind: "receiving" } }), true);
+  assert.equal(transferStatus({ ...r, direction: "send" }), "已送达");
+  assert.equal(canRetry({ ...t, state: { kind: "rejected", reason: "declined" } }), false);
+  assert.equal(
+    canRetry({ ...t, state: { kind: "cancelled", by: "local", reason: "user" } }),
+    false,
+  );
 });
 
 test("sendLabels", () => {

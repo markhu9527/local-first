@@ -195,7 +195,7 @@ mod tests {
     use crate::transfer::download::Cleanups;
     use crate::transfer::queue::{Job, drive};
     use crate::transfer::records::{
-        CancelBy, Direction, OfferedFile, RecordState, TransferSnapshot,
+        CancelBy, Direction, OfferedFile, RecordState, TransferContent, TransferSnapshot,
     };
     use local_first_core::identity::{DeviceIdentity, Platform};
     use local_first_core::transfer::{
@@ -393,7 +393,13 @@ mod tests {
         assert_eq!(late_result.unwrap_err(), TransferError::RequestExpired);
         assert!(snapshot.records[0].pending.is_none());
         assert_eq!(snapshot.records[0].state, expected);
-        assert_eq!(snapshot.records[0].accepted_count, None);
+        assert!(matches!(
+            snapshot.records[0].content,
+            TransferContent::Files {
+                accepted_count: None,
+                ..
+            }
+        ));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         pair.shutdown().await;
     }
@@ -500,10 +506,14 @@ mod tests {
         pair.shutdown().await;
         assert_eq!(result, Ok(()));
         let r = &current.records[0];
-        assert_eq!(
-            (r.accepted_count, r.total_bytes, r.pending.is_none()),
-            (Some(1), 0, true)
-        );
+        assert!(matches!(
+            r.content,
+            TransferContent::Files {
+                accepted_count: Some(1),
+                ..
+            }
+        ));
+        assert_eq!((r.total_bytes, r.pending.is_none()), (0, true));
         assert_eq!(path, Some(dir.path().join("空.txt")));
     }
 
@@ -572,7 +582,13 @@ mod tests {
         let current = snapshot.lock().unwrap().clone();
         assert_eq!(result.unwrap_err(), TransferError::SaveFailed);
         assert!(current.records[0].pending.is_some());
-        assert_eq!(current.records[0].accepted_count, None);
+        assert!(matches!(
+            current.records[0].content,
+            TransferContent::Files {
+                accepted_count: None,
+                ..
+            }
+        ));
         let (reject_reply, rejected) = oneshot::channel();
         tx.send(Job::Begin(id, vec![], reject_reply)).unwrap();
         rejected.await.unwrap().unwrap();

@@ -12,6 +12,7 @@ const named = (deviceId) => ({
 function record(transferId, peer, extra) {
   return {
     transferId,
+    kind: "files",
     direction: extra.direction ?? "send",
     peer,
     fileCount: 1,

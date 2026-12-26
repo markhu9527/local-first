@@ -13,7 +13,7 @@ use super::TransferError;
 use super::download::FirstPath;
 use super::receive::{Inbox, Prepared};
 use super::records::{
-    Direction, OfferedFile, RecordState, TransferRecord, TransferSnapshot, Update,
+    Direction, OfferedFile, RecordState, TransferContent, TransferRecord, TransferSnapshot, Update,
 };
 use super::send::Batch;
 
@@ -92,10 +92,15 @@ pub(super) async fn drive<Fut, C>(
                     }
                 }
                 let peer = batch.peer.clone();
-                let file_count = u32::try_from(batch.items.len()).unwrap_or(u32::MAX);
-                let first_file_name = match batch.items.first().map(|item| &item.kind) {
-                    Some(ItemKind::File { name }) => name.clone(),
-                    _ => String::new(),
+                let content = match batch.items.first().map(|item| &item.kind) {
+                    Some(ItemKind::File { name }) => {
+                        TransferContent::files(batch.items.len(), name)
+                    }
+                    Some(ItemKind::Text) => TransferContent::Text,
+                    None => {
+                        let _ = reply.send(Err(TransferError::StartFailed));
+                        continue;
+                    }
                 };
                 let total_bytes = batch.items.iter().map(|item| u128::from(item.size)).sum();
                 match submit(batch).await {
@@ -103,7 +108,9 @@ pub(super) async fn drive<Fut, C>(
                         if let Some(old) = replaces {
                             sources.remove(&old);
                         }
-                        sources.insert(id, paths);
+                        if matches!(content, TransferContent::Files { .. }) {
+                            sources.insert(id, paths);
+                        }
                         let started_at = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .map(|elapsed| elapsed.as_millis() as u64)
@@ -117,9 +124,7 @@ pub(super) async fn drive<Fut, C>(
                                 transfer_id: id,
                                 direction: Direction::Send,
                                 peer,
-                                file_count,
-                                first_file_name,
-                                accepted_count: None,
+                                content,
                                 transferred_bytes: 0,
                                 total_bytes,
                                 state: RecordState::Connecting,
@@ -185,19 +190,24 @@ pub(super) async fn drive<Fut, C>(
             Job::Finish(id, items, reply) => {
                 let result = inbox.finish(id, items, std::time::Instant::now());
                 match result {
-                    Ok((accepted_count, total_bytes, first)) => {
-                        saved.insert(id, first.path);
+                    Ok((count, total_bytes, first)) => {
                         let update = {
                             let mut records = snapshot.lock().expect("传输记录锁已损坏");
                             if let Some(record) = records
                                 .records
                                 .iter_mut()
                                 .find(|record| record.transfer_id == id)
+                                && let TransferContent::Files {
+                                    accepted_count,
+                                    first_file_name,
+                                    ..
+                                } = &mut record.content
                             {
+                                saved.insert(id, first.path);
                                 record.pending = None;
-                                record.accepted_count = Some(accepted_count);
+                                *accepted_count = Some(count);
                                 record.total_bytes = total_bytes;
-                                record.first_file_name = first.name;
+                                *first_file_name = first.name;
                             }
                             records.changed()
                         };
@@ -414,7 +424,10 @@ pub(super) fn reveal_path(
         .records
         .iter()
         .find(|record| record.transfer_id == id)?;
-    if record.direction != Direction::Receive || record.state != RecordState::Completed {
+    if record.direction != Direction::Receive
+        || record.state != RecordState::Completed
+        || !matches!(record.content, TransferContent::Files { .. })
+    {
         return None;
     }
     saved.get(&id)?.get().cloned()
@@ -427,7 +440,8 @@ mod tests {
     use crate::transfer::download::FirstPath;
     use crate::transfer::receive::Inbox;
     use crate::transfer::records::{
-        Direction, FailReason, RecordState, TransferRecord, TransferSnapshot,
+        CancelBy, Direction, FailReason, PendingOffer, RecordState, TransferContent,
+        TransferRecord, TransferSnapshot,
     };
     use crate::transfer::send::Batch;
     use crate::transfer::{retry_source, start_paths};
@@ -557,6 +571,7 @@ mod tests {
         assert_eq!(result.await.unwrap(), Ok(id));
         assert_eq!(updates.len(), 5);
         assert_eq!(updates[0]["records"].as_array().unwrap().len(), 1);
+        assert_eq!(updates[0]["records"][0]["kind"], "files");
         assert_eq!(updates[0]["records"][0]["state"]["kind"], "connecting");
         assert_eq!(updates[1]["records"][0]["state"]["kind"], "waiting");
         assert_eq!(updates[1]["records"][0]["acceptedCount"], json!(null));
@@ -774,9 +789,7 @@ mod tests {
                 transfer_id: Uuid::from_u128(9),
                 direction: Direction::Receive,
                 peer: peer(),
-                file_count: 1,
-                first_file_name: "其他.bin".into(),
-                accepted_count: None,
+                content: TransferContent::files(1, "其他.bin"),
                 transferred_bytes: 0,
                 total_bytes: 1,
                 state: crate::transfer::records::RecordState::Rejected {
@@ -1070,9 +1083,11 @@ mod tests {
             transfer_id: id,
             direction,
             peer: peer(),
-            file_count: 1,
-            first_file_name: "空.txt".into(),
-            accepted_count: Some(1),
+            content: TransferContent::Files {
+                file_count: 1,
+                first_file_name: "空.txt".into(),
+                accepted_count: Some(1),
+            },
             transferred_bytes: 0,
             total_bytes: 0,
             state,
@@ -1080,6 +1095,59 @@ mod tests {
             ended_at: Some(2),
             pending: None,
             had_later_send: false,
+        }
+    }
+
+    fn sample_text_record(id: Uuid, direction: Direction, state: RecordState) -> TransferRecord {
+        TransferRecord {
+            content: TransferContent::Text,
+            total_bytes: 12,
+            ..sample_record(id, direction, state)
+        }
+    }
+
+    #[test]
+    fn text_record_shape() {
+        let record = TransferRecord {
+            started_at: 1_000,
+            ended_at: None,
+            pending: Some(PendingOffer {
+                files: None,
+                expires_at: 61_000,
+            }),
+            ..sample_text_record(Uuid::from_u128(1), Direction::Receive, RecordState::Waiting)
+        };
+        let j = json!(record);
+        assert_eq!(j["kind"], "text");
+        assert_eq!(j["state"]["kind"], "waiting");
+        assert_eq!(j["totalBytes"], "12");
+        assert_eq!(j["pending"], json!({"expiresAt": 61000}));
+        assert!(
+            ["fileCount", "firstFileName", "acceptedCount", "text"]
+                .iter()
+                .all(|k| j.get(*k).is_none())
+        );
+    }
+
+    #[test]
+    fn text_send_cannot_retry() {
+        let mut record =
+            sample_text_record(Uuid::from_u128(1), Direction::Send, RecordState::Waiting);
+        assert!(record.can_cancel());
+        for state in [
+            RecordState::Failed {
+                reason: FailReason::Io,
+            },
+            RecordState::Rejected {
+                reason: RejectReason::Declined,
+            },
+            RecordState::Cancelled {
+                by: CancelBy::Local,
+                reason: CancelReason::User,
+            },
+        ] {
+            record.state = state;
+            assert!(!record.can_retry());
         }
     }
 
@@ -1097,6 +1165,7 @@ mod tests {
         let receiving = Uuid::from_u128(3);
         let failed = Uuid::from_u128(4);
         let completed = Uuid::from_u128(5);
+        let text = Uuid::from_u128(6);
         let unknown = Uuid::from_u128(9);
         let snapshot = TransferSnapshot {
             sequence: 0,
@@ -1111,12 +1180,14 @@ mod tests {
                     },
                 ),
                 sample_record(completed, Direction::Receive, RecordState::Completed),
+                sample_text_record(text, Direction::Receive, RecordState::Completed),
             ],
         };
         let mut saved = std::collections::HashMap::new();
         saved.insert(sent, slot.clone());
         saved.insert(receiving, slot.clone());
         saved.insert(failed, slot.clone());
+        saved.insert(text, slot.clone());
         saved.insert(completed, slot);
 
         let unknown = reveal_path(&snapshot, &saved, unknown);
@@ -1126,6 +1197,7 @@ mod tests {
         let completed = reveal_path(&snapshot, &saved, completed);
         assert_eq!([unknown, sent, receiving, failed], [None, None, None, None]);
         assert_eq!(completed, Some(dst.clone()));
+        assert_eq!(reveal_path(&snapshot, &saved, text), None);
         assert!(
             !serde_json::to_string(&snapshot)
                 .unwrap()

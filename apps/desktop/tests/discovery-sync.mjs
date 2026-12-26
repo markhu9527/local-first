@@ -22,6 +22,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { assertDeviceMenu } from "./device-menu.mjs";
 import { assertFileDrag } from "./file-drag.mjs";
+import { verifyTextPair } from "./text-transfer.mjs";
 import { offer, runFlows } from "./transfer-acceptance.mjs";
 import { runLoad } from "./transfer-load.mjs";
 import { preparePairFiles, verifyFilePair } from "./transfer-pair.mjs";
@@ -189,9 +190,11 @@ async function attach(app, debugPort, { timeout, inspect, origin } = {}) {
     throw error;
   }
   const pending = new Map();
+  const listenersByMethod = new Map();
   let nextId = 0;
   socket.addEventListener("message", ({ data }) => {
-    const { id, result, error } = JSON.parse(data);
+    const { id, result, error, method, params } = JSON.parse(data);
+    listenersByMethod.get(method)?.(params);
     const request = pending.get(id);
     if (!request) return;
     clearTimeout(request.timer);
@@ -214,6 +217,10 @@ async function attach(app, debugPort, { timeout, inspect, origin } = {}) {
   const cdp = {
     command,
     attachedUrl: target.url,
+    listen(method, callback) {
+      listenersByMethod.set(method, callback);
+      return () => listenersByMethod.delete(method);
+    },
     async evaluate(expression) {
       const result = await command("Runtime.evaluate", {
         expression,
@@ -4961,6 +4968,10 @@ async function withTransferPair(variant, prepareFiles, verify, { monitorA = fals
     const files = await prepareFiles(label, sourceDir);
     const debugPort = await freeDebugPort();
     const extra = {};
+    if (verify === verifyTextPair) {
+      extra.TEMP = extra.TMP = join(profile, "temp");
+      await mkdir(extra.TEMP);
+    }
     if (monitorA && label === "A") {
       side.statePath = join(profile, "network-state");
       extra[networkStateFile] = side.statePath;
@@ -5649,7 +5660,8 @@ async function main() {
         ? ["dev", "release", "debug-exe"].includes(variant)
         : mode === "--pair-load"
           ? variant === "release"
-          : mode === "--pair" ||
+          : mode === "--text" ||
+              mode === "--pair" ||
               mode === "--progress" ||
               mode === "--menu" ||
               mode === "--panel" ||
@@ -5668,12 +5680,22 @@ async function main() {
                 "--resend",
                 "--pair-flow",
               ].includes(mode)),
-    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--drop|--resend|--retry|--recovery|--cancel [debug-exe|release]|--progress <debug-exe|release>|--pair <debug-exe|release>|--pair-flow|--pair-load release|--panel <debug-exe|release>|--menu <debug-exe|release>|--acceptance <dev|release|debug-exe>]",
+    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--drop|--resend|--retry|--recovery|--cancel [debug-exe|release]|--progress <debug-exe|release>|--text <debug-exe|release>|--pair <debug-exe|release>|--pair-flow|--pair-load release|--panel <debug-exe|release>|--menu <debug-exe|release>|--acceptance <dev|release|debug-exe>]",
   );
   await access(peerExe);
   if (variant !== "dev") await access(variant === "release" ? releaseExecutable : executable);
 
-  if (mode === "--pair") {
+  if (mode === "--text") {
+    // One file interrupts an open draft before the next text arrives.
+    const prepare = async (label, dir) => {
+      if (label !== "A") return [];
+      const file = join(dir, "queue.txt");
+      await writeFile(file, "queue");
+      return [file];
+    };
+    await withTransferPair(variant, prepare, verifyTextPair);
+    console.log(`text transfer passed (${variant})`);
+  } else if (mode === "--pair") {
     await withTransferPair(variant, preparePairFiles, verifyFilePair);
     console.log(`T04 desktop pair passed (${variant})`);
   } else if (mode === "--pair-flow") {

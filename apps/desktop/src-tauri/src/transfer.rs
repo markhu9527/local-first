@@ -25,6 +25,8 @@ mod receive;
 mod records;
 mod send;
 mod source;
+#[cfg_attr(not(test), expect(dead_code, reason = "待接入文本收件命令"))]
+mod text;
 
 use download::Cleanups;
 use queue::{Job, cancel_one, dismiss_records, drive};
@@ -52,6 +54,8 @@ pub(crate) enum TransferError {
     TooManyFiles,
     EmptyText,
     TextTooLarge,
+    InvalidText,
+    TextInterrupted,
     NoClipboardText,
     ClipboardReadFailed,
     ClipboardWriteFailed,

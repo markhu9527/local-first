@@ -37,7 +37,7 @@
 
 开发版和 Release 版都可以用 `LOCAL_FIRST_IDENTITY_DIR` 指定密钥所在的目录。应用直接使用该目录，不再追加 `identity`，显式传入空值会报错。同一台电脑上的多个实例使用同一目录时，共用设备 ID 和展示名，会将彼此的公告当作本机公告过滤掉。
 
-要模拟两台设备，先用默认目录启动第一个实例，再在仓库根目录打开第二个 PowerShell 窗口，指定独立目录并运行[已构建的 Release 应用](../../README.md#release-构建)。
+要模拟两台设备，先用默认目录启动第一个实例，再在仓库根目录打开第二个 PowerShell 窗口，指定独立目录并运行[已构建的 Release 应用](../../README.zh.md#release-构建)。
 
 ```powershell
 $env:LOCAL_FIRST_IDENTITY_DIR = Join-Path $env:LOCALAPPDATA 'LocalFirst-Test\B'

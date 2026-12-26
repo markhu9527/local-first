@@ -4,49 +4,53 @@
 </h1>
 
 <p align="center">
-  <strong>局域网内，文件直传。</strong><br>
-  无需互联网，无需账号，无需配对。
+  <strong>Direct file sharing over your local network.</strong><br>
+  No internet. No accounts. No pairing.
 </p>
 
 <p align="center">
-  简体中文 · <a href="./README.en.md">English</a><br>
-  <a href="#快速上手">快速上手</a> · <a href="./docs/README.md">技术文档</a> · <a href="#windows-开发">Windows 开发</a> · <a href="./docs/init_design.md#后续版本规划">路线图</a>
+  <a href="./README.zh.md">简体中文</a> · English<br>
+  <a href="#quick-start">Quick start</a> · <a href="./docs/README.md">Documentation</a> · <a href="#windows-development">Windows development</a> · <a href="./docs/init_design.md#后续版本规划">Roadmap</a>
 </p>
 
-Local First 是一款开源的局域网文件传输工具。在两台电脑上打开应用，把文件拖到对方的设备图标上。对方确认后，选中的文件就会在两台电脑之间直接加密传输，无需云端中转。
+Local First is an open-source app for sharing files on a local network. Drag files onto a nearby device and let the recipient choose which ones to accept. The files travel directly between devices over an encrypted connection, with no cloud relay.
 
-![Local First 桌面端的扫描图和设备列表，显示一笔发送和一笔接收的进度](./docs/data-transfer/images/desktop-zh.png)
+![The Local First desktop radar and device list showing one outgoing and one incoming transfer](./docs/data-transfer/images/desktop-en.png)
 
-*图中的设备和传输进度为示例数据。平台测试情况见[验证范围](./docs/data-transfer/README.md#验证范围)。*
+*The devices and transfer progress shown here are sample data. See [tested configurations](./docs/data-transfer/README.md#验证范围) for platform coverage.*
 
-## 核心特性
+## Features
 
-- **自动发现**　打开应用就能看到同一网段内的在线设备，无需输入 IP 地址。
-- **加密直传**　两台设备通过 TLS 1.3 建立加密连接，断开外网也能传输。
-- **按需接收**　一次可发送多个文件。接收方逐笔确认，只有勾选的文件才会传输。
-- **传输管理**　扫描图按设备显示收发进度。在「传输」面板中可以取消传输、重发文件或打开接收文件所在的文件夹。
+- **Automatic discovery** — Find devices on the same subnet without entering IP addresses.
+- **Encrypted transfers** — Devices connect directly over TLS 1.3, even without internet access.
+- **Selective receiving** — Send multiple files at once. The recipient reviews each request and only the selected files are transferred.
+- **Transfer controls** — Track progress by device on the radar. Open the Transfers panel to cancel a transfer, resend files, or locate received files.
 
-## 快速上手
+## Quick start
 
-1. 在同一局域网的两台电脑上打开 Local First。首次使用可参考 [Windows 安装与启动](#安装与启动)或 [macOS 打包与安装](#macos-打包与安装)。
-2. 在发送端，将一个或多个文件拖到扫描图或侧栏中的目标设备上。
-3. 在接收端，核对发送设备，选择要接收的文件并确认。文件会保存到「下载」文件夹。
+1. Open Local First on two computers on the same local network. For setup, see [Install and start on Windows](#install-and-start) or [Build and install on macOS](#build-and-install-on-macos).
+2. Drag one or more files onto the receiving device on the radar or in the sidebar.
+3. On the receiving computer, check the sender, choose the files you want, and confirm. The files are saved to Downloads.
 
-如果看不到对方，请确认两台电脑在同一 IPv4 网段，且网络允许 UDP 组播。详见[设备发现](./docs/device-discovery/README.md)。
+To switch from Simplified Chinese to English, click the gear icon and select **English** under **语言** (Language).
 
-## 技术架构
+If the other computer doesn’t appear, check that both computers are on the same IPv4 subnet and that the network allows UDP multicast. See [device discovery](./docs/device-discovery/README.md).
 
-桌面端使用 React 和 Tauri。独立的 Rust 核心库负责设备发现、双向 TLS 认证和文件传输，文件内容无需经过前端。
+## Architecture
 
-[设备发现](./docs/device-discovery/README.md) · [文件收发与传输面板](./docs/data-transfer/README.md) · [传输协议](./docs/data-transfer/protocol.md) · [桌面窗口与标题栏](./docs/desktop-window/README.md)
+The desktop app uses React and Tauri. A standalone Rust library handles device discovery, mutual TLS authentication, and file transfers. File contents stay in Rust and never pass through the frontend.
 
-## Windows 开发
+The following guides are in Chinese.
 
-本机验证环境为 Windows 11 x64、Node.js 22.22.2、pnpm 10.33.0、Rust 和 Cargo 1.100.1（`stable-x86_64-pc-windows-msvc`）、Visual Studio Community 2022 17.8.7（含 C++ 桌面开发工具）、Windows SDK 10.0.22621.0 和 WebView2 159.0.4402.78。
+[Device discovery](./docs/device-discovery/README.md) · [File transfers and the Transfers panel](./docs/data-transfer/README.md) · [Transfer protocol](./docs/data-transfer/protocol.md) · [Desktop window and title bar](./docs/desktop-window/README.md)
 
-首次配置请参考 [Tauri 的 Windows 前置条件](https://v2.tauri.app/start/prerequisites/#windows)。通过 [rustup](https://rust-lang.org/tools/install/) 安装 Rust 后，重新打开终端。以下命令均在仓库根目录执行。
+## Windows development
 
-### 安装与启动
+The local verification environment is Windows 11 x64, Node.js 22.22.2, pnpm 10.33.0, Rust and Cargo 1.100.1 (`stable-x86_64-pc-windows-msvc`), Visual Studio Community 2022 17.8.7 with the Desktop development with C++ workload, Windows SDK 10.0.22621.0, and WebView2 159.0.4402.78.
+
+For first-time setup, see [Tauri Windows prerequisites](https://v2.tauri.app/start/prerequisites/#windows). After installing Rust with [rustup](https://rust-lang.org/tools/install/), reopen the terminal. Run the commands below from the repository root.
+
+### Install and start
 
 ```powershell
 pnpm install --frozen-lockfile
@@ -54,13 +58,13 @@ cargo fetch --locked --target x86_64-pc-windows-msvc
 pnpm tauri dev
 ```
 
-`pnpm tauri dev` 会自动启动 Vite 并打开桌面窗口。单独调试前端时可以运行 `pnpm dev`，访问 `http://127.0.0.1:1420`。两种方式共用同一端口。
+`pnpm tauri dev` starts Vite and opens the desktop window. To debug the frontend alone, run `pnpm dev` and open `http://127.0.0.1:1420`. Both modes share the same port.
 
-Windows 默认使用系统原生窗口按钮。在 Windows 11 上，悬停最大化或还原按钮可打开贴靠布局。原生标题栏适配失败时，应用自动切回自绘按钮。需要手动切换时，在 PowerShell 中执行 `$env:LOCAL_FIRST_WINDOWS_TITLEBAR = "custom"` 后启动桌面端。执行 `Remove-Item Env:LOCAL_FIRST_WINDOWS_TITLEBAR` 后重启应用可恢复默认模式。
+Windows uses native caption buttons by default. On Windows 11, hover over Maximize or Restore to open Snap Layouts. The app falls back to its own controls if native setup fails. To use the app’s controls manually, run `$env:LOCAL_FIRST_WINDOWS_TITLEBAR = "custom"` in PowerShell before starting the desktop app. Run `Remove-Item Env:LOCAL_FIRST_WINDOWS_TITLEBAR` and restart the app to restore the default.
 
-体验[局域网设备发现](./docs/device-discovery/README.md)时，请在同一局域网的两台设备上打开桌面应用。单独运行前端无法启动发现服务。
+To try [LAN device discovery](./docs/device-discovery/README.md), open the desktop app on two devices on the same LAN. Running the frontend alone does not start the discovery service.
 
-### 构建与检查
+### Build and check
 
 ```powershell
 pnpm build
@@ -73,20 +77,20 @@ cargo check --locked --manifest-path crates/core/Cargo.toml
 cargo tree --locked --manifest-path crates/core/Cargo.toml --target all
 ```
 
-`pnpm build` 先执行 TypeScript 类型检查，再将前端产物写入 `apps/desktop/dist/`。使用 `pnpm format` 和 `cargo fmt --all` 分别格式化前端与 Rust 代码。
+`pnpm build` runs the TypeScript type check first, then writes the frontend output to `apps/desktop/dist/`. Use `pnpm format` and `cargo fmt --all` to format frontend and Rust code.
 
-### Release 构建
+### Release build
 
-关闭开发进程后，构建并直接运行 Windows 可执行文件。
+Close the development process, then build and run the Windows executable directly.
 
 ```powershell
 pnpm tauri build --no-bundle
 .\target\release\local-first.exe
 ```
 
-## macOS 打包与安装
+## Build and install on macOS
 
-当前仅为 Apple 芯片的 Mac 构建 DMG。安装 Xcode 命令行工具、Node.js、pnpm 和 Rust 后，在仓库根目录运行以下命令。
+The DMG targets Macs with Apple silicon only. Install the Xcode Command Line Tools, Node.js, pnpm, and Rust on macOS, then run these commands from the repository root.
 
 ```sh
 rustup target add aarch64-apple-darwin
@@ -94,10 +98,10 @@ pnpm install --frozen-lockfile
 pnpm build:dmg
 ```
 
-打开 `target/aarch64-apple-darwin/release/bundle/dmg/` 下的 DMG，将 **Local First** 拖入「应用程序」。首次启动时请允许访问本地网络，以便发现附近的设备。
+Open the DMG in `target/aarch64-apple-darwin/release/bundle/dmg/` and drag **Local First** into Applications. On first launch, allow local network access so the app can discover nearby devices.
 
-此命令跳过证书签名和 Apple 公证。通过网络下载的应用可能会被 macOS 拦截。仅在确认来源可信后，才在「系统设置 → 隐私与安全性」中选择「仍要打开」。
+This command skips certificate signing and Apple notarization. macOS may block the app if you download it from the internet. Only if you trust the source, choose **Open Anyway** in **System Settings → Privacy & Security**.
 
-## 许可证
+## License
 
 [MIT](./LICENSE)

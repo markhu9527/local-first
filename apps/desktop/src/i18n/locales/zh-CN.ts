@@ -60,6 +60,7 @@ export const zhCN = {
     send: "发送文件",
     pick: "发送文件…",
     text: "发送文本",
+    editText: "发送文本…",
     clipboard: "发送剪贴板文本",
     textTip: "发送文本… · {{name}}",
     clipboardTip: "直接发送剪贴板文本 · {{name}}",

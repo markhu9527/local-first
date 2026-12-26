@@ -60,6 +60,7 @@ export const en = {
     send: "Send files",
     pick: "Send files…",
     text: "Send text",
+    editText: "Send text…",
     clipboard: "Send clipboard text",
     textTip: "Send text… · {{name}}",
     clipboardTip: "Send clipboard text directly · {{name}}",

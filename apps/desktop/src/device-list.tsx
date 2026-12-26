@@ -520,10 +520,10 @@ export const DeviceList = memo(function DeviceList({
   function runMenuAction(item: ReturnType<typeof deviceMenuItems>[number]) {
     if (item.disabled || !menuTarget || menuDomBlocked()) return;
     const deviceId = menuTarget.deviceId;
-    closeMenu(false);
-    if (item.key === "send") void handleSend(deviceId, item.key);
-    else if (item.key === "cancel") void handleCancel(deviceId, item.ids);
-    else void handleResend(deviceId, item.ids);
+    closeMenu(true);
+    if (item.key === "cancel") void handleCancel(deviceId, item.ids);
+    else if (item.key === "retry") void handleResend(deviceId, item.ids);
+    else void handleSend(deviceId, item.key);
   }
 
   async function handleResend(deviceId: string, ids: readonly string[]): Promise<void> {

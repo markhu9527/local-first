@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use local_first_core::transfer::{Incoming, ItemKind, TransferEvent};
+use local_first_core::transfer::{Incoming, ItemKind, RejectReason, TransferEvent, TransferState};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -16,6 +16,9 @@ use super::records::{
     Direction, OfferedFile, RecordState, TransferContent, TransferRecord, TransferSnapshot, Update,
 };
 use super::send::Batch;
+use super::text::TextBody;
+
+type TextReply = oneshot::Sender<Result<String, TransferError>>;
 
 pub(super) enum Job {
     Start {
@@ -26,6 +29,7 @@ pub(super) enum Job {
     },
     RetrySource(Uuid, oneshot::Sender<Option<(String, Vec<PathBuf>)>>),
     Incoming(Incoming, u64, std::time::Instant),
+    AcceptText(Uuid, TextReply),
     Begin(
         Uuid,
         Vec<u32>,
@@ -41,6 +45,28 @@ pub(super) enum Job {
     Event(TransferEvent),
     Cancel(Uuid, oneshot::Sender<bool>),
     Stop,
+}
+
+pub(super) async fn accept_text(
+    jobs: &UnboundedSender<Job>,
+    id: Uuid,
+) -> Result<String, TransferError> {
+    let (reply, result) = oneshot::channel();
+    jobs.send(Job::AcceptText(id, reply))
+        .map_err(|_| TransferError::TextInterrupted)?;
+    result.await.map_err(|_| TransferError::TextInterrupted)?
+}
+
+fn clear_pending(snapshot: &Mutex<TransferSnapshot>, id: Uuid) -> Update {
+    let mut records = snapshot.lock().expect("传输记录锁已损坏");
+    if let Some(record) = records
+        .records
+        .iter_mut()
+        .find(|record| record.transfer_id == id)
+    {
+        record.pending = None;
+    }
+    records.changed()
 }
 
 pub(super) async fn cancel_one(jobs: &UnboundedSender<Job>, id: Uuid) -> Result<(), TransferError> {
@@ -87,6 +113,7 @@ pub(super) async fn drive<Fut, C>(
 {
     let mut sources = HashMap::<Uuid, Vec<PathBuf>>::new();
     let mut saved = HashMap::<Uuid, FirstPath>::new();
+    let mut texts = HashMap::<Uuid, (TextBody, TextReply)>::new();
     let mut cancels = tokio::task::JoinSet::new();
     while let Some(job) = rx.recv().await {
         match job {
@@ -184,21 +211,19 @@ pub(super) async fn drive<Fut, C>(
                     attention();
                 }
             }
+            Job::AcceptText(id, reply) => match inbox.accept_text(id, std::time::Instant::now()) {
+                Ok(body) => {
+                    texts.insert(id, (body, reply));
+                    publish(clear_pending(snapshot, id));
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                }
+            },
             Job::Begin(id, indices, reply) => {
                 let result = inbox.begin(id, &indices, std::time::Instant::now());
                 if result.as_ref().is_ok_and(|files| files.is_empty()) {
-                    let update = {
-                        let mut records = snapshot.lock().expect("传输记录锁已损坏");
-                        if let Some(record) = records
-                            .records
-                            .iter_mut()
-                            .find(|record| record.transfer_id == id)
-                        {
-                            record.pending = None;
-                        }
-                        records.changed()
-                    };
-                    publish(update);
+                    publish(clear_pending(snapshot, id));
                 }
                 let _ = reply.send(result);
             }
@@ -260,60 +285,54 @@ pub(super) async fn drive<Fut, C>(
                 }
             }
             Job::Event(event) => {
-                let transfer_id = match &event {
-                    TransferEvent::State { transfer_id, .. }
-                    | TransferEvent::Progress { transfer_id, .. } => Some(*transfer_id),
+                let id = match &event {
+                    TransferEvent::State { transfer_id, state }
+                        if !matches!(state, TransferState::Waiting) =>
+                    {
+                        inbox.release(*transfer_id);
+                        Some(*transfer_id)
+                    }
                     _ => None,
                 };
-                if let TransferEvent::State { transfer_id, state } = &event
-                    && !matches!(state, local_first_core::transfer::TransferState::Waiting)
-                {
-                    inbox.release(*transfer_id);
-                }
                 let update = snapshot.lock().expect("传输记录锁已损坏").apply(event);
-                if let Some(update) = update {
-                    if let Some(id) = transfer_id {
-                        let drop_paths = snapshot
-                            .lock()
-                            .expect("传输记录锁已损坏")
-                            .records
-                            .iter()
-                            .find(|record| record.transfer_id == id)
-                            .is_some_and(|record| {
-                                matches!(
-                                    record.state,
-                                    RecordState::Completed
-                                        | RecordState::Rejected {
-                                            reason:
-                                                local_first_core::transfer::RejectReason::Invalid
-                                        }
-                                )
-                            });
-                        if drop_paths {
-                            sources.remove(&id);
-                        }
+                let Some(update) = update else { continue };
+                let mut delivery = None;
+                if let (Some(id), Update::Changed(records)) = (id, &update)
+                    && let Some(record) = records
+                        .records
+                        .iter()
+                        .find(|record| record.transfer_id == id)
+                    && record.state.is_terminal()
+                {
+                    if matches!(
+                        record.state,
+                        RecordState::Completed
+                            | RecordState::Rejected {
+                                reason: RejectReason::Invalid
+                            }
+                    ) {
+                        sources.remove(&id);
                     }
-                    if let Some(id) = transfer_id {
-                        let release_saved = snapshot
-                            .lock()
-                            .expect("传输记录锁已损坏")
-                            .records
-                            .iter()
-                            .find(|record| record.transfer_id == id)
-                            .is_some_and(|record| {
-                                record.direction == Direction::Receive
-                                    && matches!(
-                                        record.state,
-                                        RecordState::Rejected { .. }
-                                            | RecordState::Cancelled { .. }
-                                            | RecordState::Failed { .. }
-                                    )
-                            });
-                        if release_saved {
-                            saved.remove(&id);
-                        }
+                    if record.direction == Direction::Receive
+                        && record.state != RecordState::Completed
+                    {
+                        saved.remove(&id);
                     }
-                    publish(update);
+                    if let Some((mut body, reply)) = texts.remove(&id) {
+                        // 写入端关闭仅代表正文就绪，首个终态决定能否交付。
+                        let result = match (&record.state, body.try_recv()) {
+                            (RecordState::Completed, Ok(Ok(text))) => Ok(text),
+                            (_, Ok(Err(TransferError::InvalidText))) => {
+                                Err(TransferError::InvalidText)
+                            }
+                            _ => Err(TransferError::TextInterrupted),
+                        };
+                        delivery = Some((reply, result));
+                    }
+                }
+                publish(update);
+                if let Some((reply, result)) = delivery {
+                    let _ = reply.send(result);
                 }
             }
             Job::Cancel(id, reply) => {
@@ -338,6 +357,8 @@ pub(super) async fn drive<Fut, C>(
             Job::Stop => break,
         }
     }
+    drop(rx);
+    drop(texts);
     while cancels.join_next().await.is_some() {}
 }
 
@@ -766,6 +787,12 @@ mod tests {
             tx.send(Job::Event(TransferEvent::State {
                 transfer_id: old,
                 state: TransferState::Rejected(RejectReason::Declined),
+            }))
+            .unwrap();
+            // 迟到的完成事件不能清除仍可重发的文件路径。
+            tx.send(Job::Event(TransferEvent::State {
+                transfer_id: old,
+                state: TransferState::Completed,
             }))
             .unwrap();
             assert_eq!(

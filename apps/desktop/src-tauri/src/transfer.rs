@@ -25,9 +25,9 @@ mod receive;
 mod records;
 mod send;
 mod source;
-#[cfg_attr(not(test), expect(dead_code, reason = "待接入文本收件命令"))]
 mod text;
 
+use clipboard::{TextAction, TextResult};
 use download::Cleanups;
 use queue::{Job, cancel_one, dismiss_records, drive};
 use receive::Inbox;
@@ -358,6 +358,17 @@ pub(crate) async fn transfer_reveal(
 }
 
 #[tauri::command]
+pub(crate) async fn transfer_accept_text(
+    app: tauri::AppHandle,
+    state: State<'_, TransferRuntime>,
+    transfer_id: Uuid,
+    action: TextAction,
+) -> Result<TextResult, TransferError> {
+    let text = queue::accept_text(&state.jobs, transfer_id).await?;
+    Ok(clipboard::deliver_text(app, action, text).await)
+}
+
+#[tauri::command]
 pub(crate) async fn transfer_respond(
     app: tauri::AppHandle,
     state: State<'_, TransferRuntime>,
@@ -427,7 +438,7 @@ pub(crate) async fn transfer_copy_text(
     app: tauri::AppHandle,
     text: String,
 ) -> Result<(), TransferError> {
-    clipboard::deliver_text(app, clipboard::TextAction::Copy, text)
+    clipboard::deliver_text(app, TextAction::Copy, text)
         .await
         .into_copy_result()
 }

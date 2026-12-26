@@ -8,6 +8,8 @@ use serde::{Serialize, Serializer};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+use super::send::MAX_TEXT_BYTES;
+
 fn unix_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -175,22 +177,35 @@ pub(crate) struct TransferRecord {
 
 impl TransferRecord {
     pub(crate) fn incoming(peer_id: &str, offer: &Offer, started_at: u64) -> Option<Self> {
-        if offer.items.is_empty() {
-            return None;
-        }
-        let mut files = Vec::with_capacity(offer.items.len());
-        let mut total_bytes = 0u128;
-        for item in &offer.items {
-            let ItemKind::File { name } = &item.kind else {
-                return None;
-            };
-            files.push(OfferedFile {
-                index: item.index,
-                name: name.clone(),
-                size: item.size,
-            });
-            total_bytes += u128::from(item.size);
-        }
+        let (first, rest) = offer.items.split_first()?;
+        let (content, total_bytes, files) = match &first.kind {
+            ItemKind::Text => {
+                if !rest.is_empty() || !(1..=MAX_TEXT_BYTES as u64).contains(&first.size) {
+                    return None;
+                }
+                (TransferContent::Text, u128::from(first.size), None)
+            }
+            ItemKind::File { name } => {
+                let mut files = Vec::with_capacity(offer.items.len());
+                let mut total = 0u128;
+                for item in &offer.items {
+                    let ItemKind::File { name } = &item.kind else {
+                        return None;
+                    };
+                    files.push(OfferedFile {
+                        index: item.index,
+                        name: name.clone(),
+                        size: item.size,
+                    });
+                    total += u128::from(item.size);
+                }
+                (
+                    TransferContent::files(files.len(), name),
+                    total,
+                    Some(files),
+                )
+            }
+        };
         Some(Self {
             transfer_id: offer.transfer_id,
             direction: Direction::Receive,
@@ -199,14 +214,14 @@ impl TransferRecord {
                 display_name: format_name(offer.sender_platform, peer_id),
                 platform: offer.sender_platform,
             },
-            content: TransferContent::files(files.len(), &files[0].name),
+            content,
             transferred_bytes: 0,
             total_bytes,
             state: RecordState::Waiting,
             started_at,
             ended_at: None,
             pending: Some(PendingOffer {
-                files: Some(files),
+                files,
                 expires_at: started_at.saturating_add(60_000),
             }),
             had_later_send: false,
@@ -696,6 +711,32 @@ mod tests {
     }
 
     #[test]
+    fn text_offer() {
+        let (peer_id, mut offer) = verified_offer();
+        offer.items.truncate(1);
+        let item = &mut offer.items[0];
+        item.kind = local_first_core::transfer::ItemKind::Text;
+        item.size = 3;
+        let r = super::TransferRecord::incoming(&peer_id, &offer, 1_000).unwrap();
+        let j = json!(r);
+        assert_eq!(j["kind"], "text");
+        assert_eq!(j["peer"]["deviceId"], peer_id);
+        assert_eq!(j["peer"]["displayName"], "Windows · K7QD");
+        assert_eq!(j["totalBytes"], "3");
+        assert_eq!(j["pending"], json!({"expiresAt": 61000}));
+        for key in ["firstFileName", "fileCount", "acceptedCount"] {
+            assert!(j.get(key).is_none());
+        }
+        for (size, valid) in [(0, false), (1, true), (1_048_576, true), (1_048_577, false)] {
+            offer.items[0].size = size;
+            assert_eq!(
+                super::TransferRecord::incoming(&peer_id, &offer, 0).is_some(),
+                valid
+            );
+        }
+    }
+
+    #[test]
     fn cancel_scope() {
         let states = [
             RecordState::Connecting,
@@ -761,6 +802,9 @@ mod tests {
     fn rejects_mixed_or_empty_offer() {
         let (peer_id, mut offer) = verified_offer();
         offer.items[1].kind = local_first_core::transfer::ItemKind::Text;
+        assert!(super::TransferRecord::incoming(&peer_id, &offer, 0).is_none());
+        offer.items[0].kind = local_first_core::transfer::ItemKind::Text;
+        offer.items[0].size = 3;
         assert!(super::TransferRecord::incoming(&peer_id, &offer, 0).is_none());
         offer.items.clear();
         assert!(super::TransferRecord::incoming(&peer_id, &offer, 0).is_none());

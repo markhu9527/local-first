@@ -67,6 +67,7 @@ fn main() {
             transfer::transfer_read_clipboard,
             transfer::transfer_send_clipboard,
             transfer::transfer_copy_text,
+            transfer::transfer_accept_text,
             transfer::transfer_respond,
             transfer::transfer_retry,
             transfer::drag::transfer_send_drop,

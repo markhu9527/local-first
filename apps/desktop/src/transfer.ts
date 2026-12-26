@@ -176,6 +176,13 @@ export function respondToTransfer(transferId: string, indices: number[]): Promis
   return invoke("transfer_respond", { transferId, indices });
 }
 
+export type TextAction = "copy" | "view";
+export type TextResult = { kind: "copied" } | { kind: "view"; text: string; copyFailed: boolean };
+
+export function acceptText(transferId: string, action: TextAction): Promise<TextResult> {
+  return invoke("transfer_accept_text", { transferId, action });
+}
+
 export function receiveChoice(files: readonly OfferedFile[], selected: ReadonlySet<number>) {
   const indices: number[] = [];
   let selectedBytes = BigInt(0);

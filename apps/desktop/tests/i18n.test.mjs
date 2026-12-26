@@ -72,6 +72,29 @@ test("text failures describe text on the correct device in both languages", asyn
   }
 });
 
+test("text receipt explains the next deadline, the copy actions and text-only errors", async () => {
+  const i18n = createInstance();
+  await i18n.init({
+    lng: "zh-CN",
+    resources: { "zh-CN": { translation: zhCN }, en: { translation: en } },
+  });
+  assert.equal(i18n.t("receive.nextExpiry", { count: 1 }), "最近一笔将在 1 秒后过期");
+  assert.equal(i18n.t("receive.acceptCopy"), "接收并复制");
+  assert.equal(i18n.t("receive.acceptView"), "接收并查看");
+  await i18n.changeLanguage("en");
+  assert.deepEqual(
+    [1, 2].map((count) => i18n.t("receive.nextExpiry", { count })),
+    ["Next request expires in 1 second", "Next request expires in 2 seconds"],
+  );
+  for (const { errors, receive } of [zhCN, en]) {
+    assert.ok(errors.invalidText && errors.textInterrupted);
+    assert.notEqual(errors.invalidText, errors.textInterrupted);
+    assert.doesNotMatch(errors.invalidText + errors.textInterrupted, /文件|下载|files?|downloads/i);
+    assert.notEqual(receive.copyAll, receive.retryCopy);
+    assert.notEqual(receive.copied, receive.receivedAndCopied);
+  }
+});
+
 test("panel titles show plain text or the relevant file count", async () => {
   const i18n = createInstance();
   await i18n.init({

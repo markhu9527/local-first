@@ -6,6 +6,7 @@ import { zhCN } from "../src/i18n/locales/zh-CN.ts";
 import { createPanelProgress } from "../src/panel-progress.ts";
 import { createPeerProgress, summarizePeer } from "../src/peer-progress.ts";
 import {
+  acceptText,
   canCancel,
   cancelActionsByPeer,
   cancelTransfer,
@@ -461,6 +462,33 @@ test("choiceUsesOriginalIndices", () => {
     all: false,
     mixed: false,
   });
+});
+
+test("acceptText sends exactly one decision without the body or a second clipboard call", async () => {
+  const originalWindow = globalThis.window;
+  const calls = [];
+  const view = { kind: "view", text: "\t甲\n", copyFailed: false };
+  const replies = [{ kind: "copied" }, view, { ...view, copyFailed: true }];
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke(command, args) {
+        calls.push([command, args]);
+        return Promise.resolve(replies.shift());
+      },
+    },
+  };
+  try {
+    assert.deepEqual(await acceptText(id, "copy"), { kind: "copied" });
+    assert.deepEqual(await acceptText("b", "view"), view);
+    assert.deepEqual(await acceptText("c", "copy"), { ...view, copyFailed: true });
+    assert.deepEqual(calls, [
+      ["transfer_accept_text", { transferId: id, action: "copy" }],
+      ["transfer_accept_text", { transferId: "b", action: "view" }],
+      ["transfer_accept_text", { transferId: "c", action: "copy" }],
+    ]);
+  } finally {
+    globalThis.window = originalWindow;
+  }
 });
 
 test("respondUsesIndices", async () => {

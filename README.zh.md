@@ -69,14 +69,21 @@ Windows 默认使用系统原生窗口按钮。在 Windows 11 上，悬停最大
 pnpm build
 pnpm format:check
 pnpm lint
+node --test "apps/desktop/tests/*.test.mjs"
 cargo test --workspace --locked
 cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo check --locked --manifest-path crates/core/Cargo.toml
 cargo tree --locked --manifest-path crates/core/Cargo.toml --target all
 ```
 
 `pnpm build` 先执行 TypeScript 类型检查，再将前端产物写入 `apps/desktop/dist/`。使用 `pnpm format` 和 `cargo fmt --all` 分别格式化前端与 Rust 代码。
+
+### 持续集成
+
+创建或更新目标为 `main` 的 PR，或向 `main` 推送代码时，[CI](.github/workflows/ci.yml) 会并行检查前端、Linux 上的 Core，以及 Windows x64 和搭载 Apple 芯片的 Mac 上的桌面端。Linux 任务还检查 Core 在所有目标上的依赖树，防止引入 Tauri。可在 PR 的 **Checks** 页查看各项日志。
+
+推送到 `main` 后，[集成测试](.github/workflows/integration.yml) 单独运行两个 Windows Release 实例，验证文件和文本互传，并检查连续传输 100 次 1 MiB 文本后的正文残留。测试使用隔离的剪贴板模拟。两个工作流都可在 **Actions** 页选择 **Run workflow** 手动触发。
 
 ### Release 构建
 

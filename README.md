@@ -73,14 +73,21 @@ To try [LAN device discovery](./docs/device-discovery/README.md), open the deskt
 pnpm build
 pnpm format:check
 pnpm lint
+node --test "apps/desktop/tests/*.test.mjs"
 cargo test --workspace --locked
 cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo check --locked --manifest-path crates/core/Cargo.toml
 cargo tree --locked --manifest-path crates/core/Cargo.toml --target all
 ```
 
 `pnpm build` runs the TypeScript type check first, then writes the frontend output to `apps/desktop/dist/`. Use `pnpm format` and `cargo fmt --all` to format frontend and Rust code.
+
+### Continuous integration
+
+[CI](.github/workflows/ci.yml) runs on pull requests targeting `main` and on pushes to `main`. It checks the frontend, Core on Linux, and the desktop app on Windows x64 and Apple silicon in parallel. The Linux job also checks that Core has no Tauri dependencies on any target. Open **Checks** on the pull request to see the logs.
+
+On pushes to `main`, a separate [integration workflow](.github/workflows/integration.yml) tests file and text transfers between two instances of the Windows release build and checks for retained text after 100 transfers of 1 MiB each. It uses a simulated clipboard. To start either workflow manually, select it under **Actions** and choose **Run workflow**.
 
 ### Release build
 

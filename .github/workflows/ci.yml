@@ -70,7 +70,7 @@ jobs:
           - platform: Windows x64
             runner: windows-2022
           - platform: macOS arm64
-            runner: macos-15
+            runner: xcode-27
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     steps:

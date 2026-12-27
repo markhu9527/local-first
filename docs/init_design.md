@@ -52,7 +52,7 @@ pnpm Workspace 管理 `apps/desktop`。根目录的 `package.json` 将前端和 
 
 - [ ] **安装与构建**　在新克隆的仓库中执行 `pnpm install --frozen-lockfile`，再执行 `pnpm build`，前端通过 TypeScript 类型检查并产出构建结果。
 - [ ] **核心库独立性**　执行 `cargo check --locked --manifest-path crates/core/Cargo.toml` 通过。用 `cargo tree --locked --manifest-path crates/core/Cargo.toml --target all` 检查直接和间接依赖，确认其中没有 Tauri 及其插件。[Cargo 依赖树](https://doc.rust-lang.org/cargo/commands/cargo-tree.html)
-- [ ] **质量检查与测试**　按[构建与检查](../README.zh.md#构建与检查)执行格式、静态检查和前后端测试。Clippy 警告会使检查失败。各平台的自动检查范围见[持续集成](../README.zh.md#持续集成)。
+- [ ] **质量检查与测试**　按[构建与检查](../README.zh.md#构建与检查)执行格式、静态检查和前后端测试。Clippy 警告会使检查失败。各平台的自动检查范围见[分支与持续集成](../README.zh.md#分支与持续集成)。
 - [ ] **开发启动与 IPC 成功**　执行 `pnpm tauri dev` 后窗口正常打开，shadcn/ui 组件样式正常，页面经 IPC 读取的版本号与 Rust Core 的包版本一致。[Tauri 开发启动命令](https://v2.tauri.app/start/create-project/#start-the-development-server)
 - [ ] **IPC 失败处理**　在开发环境模拟命令调用失败，页面显示可读的错误提示。恢复正常调用后重新加载，页面能再次显示版本号。
 - [ ] **Release 独立启动**　关闭开发进程，执行 `pnpm tauri build --no-bundle`，直接启动生成的 Windows `.exe`。在 Vite 开发服务器已关闭的情况下，窗口和样式正常，版本号读取成功。[Tauri CLI 构建选项](https://v2.tauri.app/reference/cli/#build)

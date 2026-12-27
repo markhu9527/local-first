@@ -70,6 +70,7 @@ pnpm build
 pnpm format:check
 pnpm lint
 node --test "apps/desktop/tests/*.test.mjs"
+node --test .github/scripts/ci.test.mjs
 cargo test --workspace --locked
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -79,11 +80,17 @@ cargo tree --locked --manifest-path crates/core/Cargo.toml --target all
 
 `pnpm build` 先执行 TypeScript 类型检查，再将前端产物写入 `apps/desktop/dist/`。使用 `pnpm format` 和 `cargo fmt --all` 分别格式化前端与 Rust 代码。
 
-### 持续集成
+### 分支与持续集成
 
-创建或更新目标为 `main` 的 PR，或向 `main` 推送代码时，[CI](.github/workflows/ci.yml) 会并行检查前端、Linux 上的 Core，以及 Windows x64 和搭载 Apple 芯片的 Mac 上的桌面端。Linux 任务还检查 Core 在所有目标上的依赖树，防止引入 Tauri。可在 PR 的 **Checks** 页查看各项日志。
+- 默认分支 `dev` 用于日常集成。从这里创建 `feature/*` 或 `fix/*`，通过 PR 合回 `dev`。
+- `main` 保留正式版本。发版时从 `dev` 向 `main` 提交 PR，紧急修复从 `main` 创建 `hotfix/*`。使用合并提交保留分支历史，发版或热修后将 `main` 的变更通过 PR 同步回 `dev`。
+- 短期分支合入后可删除。两个长期分支都需要通过 **CI Result**，合并前还需完成人工验收。
 
-推送到 `main` 后，[集成测试](.github/workflows/integration.yml) 单独运行两个 Windows Release 实例，验证文件和文本互传，并检查连续传输 100 次 1 MiB 文本后的正文残留。测试使用隔离的剪贴板模拟。两个工作流都可在 **Actions** 页选择 **Run workflow** 手动触发。
+[CI](.github/workflows/ci.yml) 按[文件范围](.github/scripts/ci.mjs)选择任务。草稿先检查格式、静态分析和单元测试。转为正式 PR 后，纯文档改动只校验分流规则，前端改动检查前端，共享 Rust 改动检查 Windows x64 和原生 macOS ARM64。Core 改动还会运行 Linux 测试。CI 配置和未识别的路径触发全平台检查。
+
+向 `dev` 推送影响 Windows 的改动时运行[双实例集成测试](.github/workflows/integration.yml)。每天北京时间 02:17 检查 `dev`，同一提交只运行一次夜间全平台检查。正式发版和热修 PR 必须通过全部平台检查和集成测试。可在 **Actions** 手动运行 CI 或集成测试。
+
+在 `main` 的发行提交上创建与项目版本一致的 `vX.Y.Z` 标签并推送，[Release](.github/workflows/release.yml) 会构建 Windows x64 安装包和 Apple 芯片 DMG，生成 SHA-256 校验文件并发布到 GitHub Releases。手动运行只构建制品。安装包未签名，DMG 未公证。
 
 ### Release 构建
 

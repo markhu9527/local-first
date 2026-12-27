@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 
-const all = ["frontend", "core", "windows", "macos"];
+const all = ["frontend", "core", "windows"];
 
 function affected(path) {
   if (/^(docs\/|README(?:\.[\w-]+)?\.md$|AGENTS\.md$|LICENSE$)/.test(path)) return [];
@@ -17,22 +17,14 @@ function affected(path) {
   const native = "apps/desktop/src-tauri/";
   if (path.startsWith(native) && !path.endsWith("Cargo.toml")) {
     const file = path.slice(native.length);
-    if (["Info.plist", "icons/icon.icns", "src/discovery/network_monitor/macos.rs"].includes(file))
-      return ["macos"];
-    if (
-      [
-        "icons/icon.ico",
-        "src/windows_titlebar.rs",
-        "src/discovery/network_monitor/windows.rs",
-      ].includes(file) ||
-      file.startsWith("src/windows_titlebar/")
-    )
-      return ["windows"];
-    return ["windows", "macos"];
+    if (["Info.plist", "icons/icon.icns"].includes(file)) return [];
+    // The Linux check runs rustfmt across the workspace, including macOS-only Rust.
+    if (file === "src/discovery/network_monitor/macos.rs") return ["core"];
+    return ["windows"];
   }
   if (path === "crates/core/src/transfer/load_tests/windows.rs") return ["windows"];
   if (path.startsWith("crates/core/") || /^Cargo\.(toml|lock)$/.test(path)) {
-    return ["core", "windows", "macos"];
+    return ["core", "windows"];
   }
   // New build inputs and changes to CI itself must not silently skip a platform.
   return all;
@@ -53,10 +45,9 @@ export function plan({ event, pr, files, alreadyChecked = false }) {
     }
     if (!pr.draft) return [...all, "integration"];
   }
-  if (pr.draft && (selected.has("windows") || selected.has("macos"))) {
+  if (pr.draft && selected.has("windows")) {
     selected.add("core");
     selected.delete("windows");
-    selected.delete("macos");
   }
   return all.filter((job) => selected.has(job));
 }

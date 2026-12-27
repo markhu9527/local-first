@@ -83,9 +83,9 @@ cargo tree --locked --manifest-path crates/core/Cargo.toml --target all
 - `main` 保留正式版本。发版时从 `dev` 向 `main` 提交 PR，紧急修复从 `main` 创建 `hotfix/*`。使用合并提交保留分支历史，发版或热修后将 `main` 的变更通过 PR 同步回 `dev`。
 - 短期分支合入后可删除。两个长期分支都需要通过 **CI Result**，合并前还需完成人工验收。
 
-[CI](.github/workflows/ci.yml) 按[文件范围](.github/scripts/ci.mjs)选择任务。草稿先检查格式、静态分析和单元测试。转为正式 PR 后，纯文档改动只校验分流规则，前端改动检查前端，共享 Rust 改动检查 Windows x64 和原生 macOS ARM64。Core 改动还会运行 Linux 测试。CI 配置和未识别的路径触发全平台检查。
+[CI](.github/workflows/ci.yml) 按[文件范围](.github/scripts/ci.mjs)选择任务。草稿先运行轻量检查。正式提交到 `dev` 的 PR 中，纯文档改动只校验分流规则，前端改动检查前端，共享 Rust 改动检查 Windows x64，Core 改动还会运行 Linux 测试。CI 配置和未识别的路径触发这三项检查。macOS ARM64 [在本地验证](#macos-打包与安装)，不参与 **CI Result**。
 
-向 `dev` 推送影响 Windows 的改动时运行[双实例集成测试](.github/workflows/integration.yml)。每天北京时间 02:17 检查 `dev`，同一提交只运行一次夜间全平台检查。正式发版和热修 PR 必须通过全部平台检查和集成测试。可在 **Actions** 手动运行 CI 或集成测试。
+向 `dev` 推送影响 Windows 的改动时运行[双实例集成测试](.github/workflows/integration.yml)。每天北京时间 02:17 对 `dev` 运行上述三项检查，同一提交只检查一次。正式发版和热修 PR 必须通过这三项检查和集成测试。可在 **Actions** 手动运行 CI 或集成测试。
 
 在 `main` 的发行提交上创建与项目版本一致的 `vX.Y.Z` 标签并推送，[Release](.github/workflows/release.yml) 会构建 Windows x64 安装包和 Apple 芯片 DMG，生成 SHA-256 校验文件并发布到 GitHub Releases。手动运行只构建制品。安装包未签名，DMG 未公证。
 
@@ -100,17 +100,17 @@ pnpm tauri build --no-bundle
 
 ## macOS 打包与安装
 
-当前仅为 Apple 芯片的 Mac 构建 DMG。安装 Xcode 命令行工具、Node.js、pnpm 和 Rust 后，在仓库根目录运行以下命令。
+在 Apple 芯片的 Mac 上安装 Xcode 命令行工具、Node.js、pnpm 和原生 ARM64 Rust 工具链。在仓库根目录运行以下命令，检查 Rust 格式、Clippy、工作区测试和桌面端构建。
 
 ```sh
-rustup target add aarch64-apple-darwin
+rustup component add clippy rustfmt
 pnpm install --frozen-lockfile
-pnpm build:dmg
+pnpm check:macos
 ```
 
-打开 `target/aarch64-apple-darwin/release/bundle/dmg/` 下的 DMG，将 **Local First** 拖入「应用程序」。首次启动时请允许访问本地网络，以便发现附近的设备。
+需要安装包时，运行 `pnpm build:dmg`。当前仅为 Apple 芯片的 Mac 构建 DMG。打开 `target/aarch64-apple-darwin/release/bundle/dmg/` 下的 DMG，将 **Local First** 拖入「应用程序」。首次启动时请允许访问本地网络，以便发现附近的设备。
 
-此命令跳过证书签名和 Apple 公证。通过网络下载的应用可能会被 macOS 拦截。仅在确认来源可信后，才在「系统设置 → 隐私与安全性」中选择「仍要打开」。
+打包命令跳过证书签名和 Apple 公证。通过网络下载的应用可能会被 macOS 拦截。仅在确认来源可信后，才在「系统设置 → 隐私与安全性」中选择「仍要打开」。
 
 ## 许可证
 

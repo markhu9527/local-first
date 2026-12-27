@@ -30,6 +30,8 @@ jobs:
         with:
           cache: true
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
       - name: Ensure WebView2 is installed
         shell: pwsh
         run: |
@@ -46,18 +48,11 @@ jobs:
           }
       - run: pnpm install --frozen-lockfile
       - run: pnpm tauri build --no-bundle '--' --locked
-      - name: Locate Core test executable
-        shell: pwsh
-        run: |
-          $binary = cargo test --release --locked -p local-first-core --lib --no-run --message-format=json |
-            ForEach-Object { ConvertFrom-Json -InputObject $_ } |
-            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'local_first_core' -and $_.profile.test } |
-            Select-Object -ExpandProperty executable
-          if ($LASTEXITCODE -ne 0 -or !$binary -or !(Test-Path -LiteralPath $binary)) {
-            throw 'Core test executable not found'
-          }
-          "CORE_TEST=$binary" >> $env:GITHUB_ENV
+        id: build
       - name: Transfer files between two desktop instances
-        run: node apps/desktop/tests/discovery-sync.mjs "$env:CORE_TEST" --pair release
+        run: node apps/desktop/tests/discovery-sync.mjs --pair release
       - name: Transfer text and check retention after 100 × 1 MiB
-        run: node apps/desktop/tests/discovery-sync.mjs "$env:CORE_TEST" --text release
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          LOCAL_FIRST_WINDOWS_TITLEBAR: custom
+        run: node apps/desktop/tests/discovery-sync.mjs --text release

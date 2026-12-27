@@ -1,0 +1,49 @@
+name: Integration
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: integration-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  transfer:
+    name: Windows transfer (Release)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          cache: true
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm tauri build --no-bundle -- --locked
+      - name: Locate Core test executable
+        shell: pwsh
+        run: |
+          $binary = cargo test --release --locked -p local-first-core --lib --no-run --message-format=json |
+            ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'local_first_core' -and $_.profile.test } |
+            Select-Object -ExpandProperty executable
+          if ($LASTEXITCODE -ne 0 -or !$binary -or !(Test-Path -LiteralPath $binary)) {
+            throw 'Core test executable not found'
+          }
+          "CORE_TEST=$binary" >> $env:GITHUB_ENV
+      - name: Transfer files between two desktop instances
+        run: node apps/desktop/tests/discovery-sync.mjs "$env:CORE_TEST" --pair release
+      - name: Transfer text and check retention after 100 × 1 MiB
+        run: node apps/desktop/tests/discovery-sync.mjs "$env:CORE_TEST" --text release

@@ -244,10 +244,11 @@ cargo test --locked -p local-first-core
 cargo test --locked --release -p local-first-core transfer::load_tests::windows::compare -- --exact --ignored --nocapture
 ```
 
-运行 `cargo test --locked -p local-first-core --lib --no-run` 获取测试程序路径，作为[桌面验收脚本](../../apps/desktop/tests/discovery-sync.mjs)的首个参数。Debug 可执行文件需要本机 Vite，Release 运行前需关闭 Vite。
+[桌面验收脚本](../../apps/desktop/tests/discovery-sync.mjs)的 `--pair` 直接启动两个桌面实例，可省略 Core 测试程序路径。其余场景先运行 `cargo test --locked -p local-first-core --lib --no-run` 获取该路径，作为脚本的首个参数。Debug 可执行文件需要本机 Vite，Release 运行前需关闭 Vite。
 
 ```text
 node apps/desktop/tests/discovery-sync.mjs <Core 测试程序路径> <验收参数>
+node apps/desktop/tests/discovery-sync.mjs --pair release
 ```
 
 | 场景 | 验收参数 |

@@ -29,7 +29,7 @@ import { progressFrames, readDeviceProgress } from "./transfer-progress.mjs";
 import { assertPanel } from "./transfer-panel.mjs";
 import { setTheme, toggleSettings, twoFrames } from "./ui.mjs";
 
-// Run from the repository root with the Core --lib test binary.
+// Run from the repository root. Two-desktop --pair needs no Core peer.
 const executable = resolve("target/debug/local-first.exe");
 const releaseExecutable = resolve("target/release/local-first.exe");
 const loopback = "127.0.0.1";
@@ -136,6 +136,7 @@ async function attach(app, debugPort, { timeout, inspect, origin } = {}) {
     app.desktopPath?.toLowerCase() === releaseExecutable.toLowerCase() ? releaseOrigin : devUrl;
   if (origin !== undefined) assert.equal(origin, expectedOrigin);
   const deadline = performance.now() + (timeout ?? 12_000);
+  let lastProbe;
   const target = await until(
     async () => {
       requireRunning(app, "A");
@@ -143,16 +144,21 @@ async function attach(app, debugPort, { timeout, inspect, origin } = {}) {
       try {
         const owned = await ownedProcesses(app);
         const desktops = owned.filter((entry) => isDesktopProcess(app, entry));
+        lastProbe = `found ${desktops.length} desktop processes`;
         if (desktops.length !== 1) return;
         [app.desktop] = desktops;
         const listeners = await tcpListeners(debugPort);
+        lastProbe = `found ${listeners.length} TCP listeners on port ${debugPort}`;
         if (listeners.length !== 1) return;
         const listener = await assertDesktopAndLoopback(app.desktop.pid, debugPort);
         await assertCdpListener(app, listener);
         const response = await fetch(`http://${loopback}:${debugPort}/json/list`, {
           signal: AbortSignal.timeout(800),
-        }).catch(() => undefined);
-        if (!response?.ok) return;
+        });
+        if (!response.ok) {
+          lastProbe = `DevTools returned HTTP ${response.status}`;
+          return;
+        }
         const pages = (await response.json()).filter((tab) => {
           if (tab.type !== "page" || !tab.webSocketDebuggerUrl || !tab.id) return false;
           try {
@@ -162,15 +168,20 @@ async function attach(app, debugPort, { timeout, inspect, origin } = {}) {
           }
         });
         if (pages.length > 1) throw new Error(`expected one ${expectedOrigin} page`);
+        lastProbe = `waiting for a WebView2 page at ${expectedOrigin}`;
         return pages[0];
       } catch (error) {
         if (String(error).includes("expected one")) throw error;
+        lastProbe = String(error).slice(0, 400);
         return;
       }
     },
     "WebView2 DevTools endpoint",
     Math.max(0, deadline - performance.now()),
-  );
+  ).catch((error) => {
+    if (lastProbe) console.error("Last WebView2 probe:", lastProbe);
+    throw error;
+  });
   const listeners = await tcpListeners(debugPort);
   assert.equal(listeners.length, 1);
   assert.equal(listeners[0].address, `${loopback}:${debugPort}`);
@@ -230,11 +241,19 @@ async function attach(app, debugPort, { timeout, inspect, origin } = {}) {
     close: () => socket.close(),
   };
   try {
-    const href = await until(async () => {
-      const value = await cdp.evaluate("location.href").catch(() => undefined);
-      return value || undefined;
-    }, "page origin");
-    assert.equal(new URL(href).origin, expectedOrigin, "page origin");
+    // DevTools can list the destination while the execution context is still about:blank.
+    await until(async () => {
+      const page = await cdp
+        .evaluate(`({
+          href: location.href,
+          ready: document.readyState !== "loading" && typeof window.__TAURI_INTERNALS__?.invoke === "function"
+        })`)
+        .catch(() => undefined);
+      if (!page?.href || page.href === "about:blank") return false;
+      const url = new URL(page.href);
+      assert.equal(url.origin, expectedOrigin, `page origin (${url.protocol})`);
+      return page.ready;
+    }, `Tauri page at ${expectedOrigin}`);
   } catch (error) {
     cdp.close();
     throw error;
@@ -5343,9 +5362,12 @@ async function assertProgressDuplex(fixture) {
 
 async function main() {
   assert.equal(process.platform, "win32", "this acceptance test uses Windows and WebView2");
-  const [, , peerExe, mode, variant, ...extra] = process.argv;
+  const args = process.argv.slice(2);
+  const desktopOnly = args[0] === "--pair";
+  const peerExe = desktopOnly ? undefined : args.shift();
+  const [mode, variant, ...extra] = args;
   assert.ok(
-    peerExe &&
+    (desktopOnly || peerExe) &&
       !extra.length &&
       (mode === "--acceptance"
         ? ["dev", "release", "debug-exe"].includes(variant)
@@ -5370,9 +5392,9 @@ async function main() {
                 "--resend",
                 "--pair-flow",
               ].includes(mode)),
-    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--drop|--resend|--retry|--recovery|--cancel [debug-exe|release]|--progress <debug-exe|release>|--pair <debug-exe|release>|--pair-flow|--pair-load release|--panel <debug-exe|release>|--menu <debug-exe|release>|--acceptance <dev|release|debug-exe>]",
+    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--drop|--resend|--retry|--recovery|--cancel [debug-exe|release]|--progress <debug-exe|release>|--pair <debug-exe|release>|--pair-flow|--pair-load release|--panel <debug-exe|release>|--menu <debug-exe|release>|--acceptance <dev|release|debug-exe>] (Core executable optional for --pair)",
   );
-  await access(peerExe);
+  if (peerExe) await access(peerExe);
   if (variant !== "dev") await access(variant === "release" ? releaseExecutable : executable);
 
   if (mode === "--pair") {

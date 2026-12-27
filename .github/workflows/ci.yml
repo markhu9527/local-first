@@ -1,0 +1,145 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [dev, main]
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft, edited]
+  push:
+    branches: [dev]
+  schedule:
+    - cron: '17 18 * * *' # 02:17 Asia/Shanghai
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  plan:
+    name: Select checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      jobs: ${{ steps.select.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: node --test .github/scripts/ci.test.mjs
+      - name: Look for a completed nightly run of this dev commit
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          count=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=schedule&head_sha=$GITHUB_SHA&status=completed&per_page=1" --jq .total_count)
+          echo "PREVIOUS_RUNS=$count" >> "$GITHUB_ENV"
+      - id: select
+        run: node .github/scripts/ci.mjs plan
+
+  frontend:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'frontend')
+    name: Frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          cache: true
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm format:check
+      - run: pnpm lint
+      - run: node --test "apps/desktop/tests/*.test.mjs"
+      - if: ${{ !github.event.pull_request.draft }}
+        run: pnpm build
+
+  core:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'core')
+    name: Core (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup component add rustfmt
+      - run: cargo fmt --all --check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check that Core stays independent of Tauri on all targets
+        shell: bash
+        run: |
+          tree=$(cargo tree --locked -p local-first-core --target all --prefix none --format '{p}')
+          if grep -E '^tauri[ -]' <<< "$tree"; then
+            echo "::error::Core must not depend on Tauri or its plugins"
+            exit 1
+          fi
+      - run: cargo check --locked -p local-first-core
+      - run: cargo test --locked -p local-first-core
+
+  windows:
+    name: Desktop (Windows x64)
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'windows')
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps: &desktop
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify native Apple Silicon
+        if: runner.os == 'macOS'
+        run: |
+          test "$(uname -m)" = arm64
+          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --all --check
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo build --locked -p local-first
+
+  macos:
+    name: Desktop (macOS arm64)
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'macos')
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps: *desktop
+
+  integration:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'integration')
+    uses: ./.github/workflows/integration.yml
+
+  result:
+    name: ${{ github.event_name == 'pull_request' && 'CI Result' || 'Run summary' }}
+    if: always()
+    needs: [plan, frontend, core, windows, macos, integration]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check every selected job
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: node .github/scripts/ci.mjs verify

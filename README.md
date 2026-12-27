@@ -70,14 +70,28 @@ To try [LAN device discovery](./docs/device-discovery/README.md), open the deskt
 pnpm build
 pnpm format:check
 pnpm lint
+node --test "apps/desktop/tests/*.test.mjs"
+node --test .github/scripts/ci.test.mjs
 cargo test --workspace --locked
 cargo fmt --all --check
-cargo clippy --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo check --locked --manifest-path crates/core/Cargo.toml
 cargo tree --locked --manifest-path crates/core/Cargo.toml --target all
 ```
 
 `pnpm build` runs the TypeScript type check first, then writes the frontend output to `apps/desktop/dist/`. Use `pnpm format` and `cargo fmt --all` to format frontend and Rust code.
+
+### Branches and continuous integration
+
+- Start `feature/*` and `fix/*` branches from `dev`, the default branch. Open pull requests back to `dev`.
+- Release from `dev` into `main`. Start urgent `hotfix/*` branches from `main` and target `main`. Use merge commits to preserve history and sync `main` back to `dev` through a pull request after releases and hotfixes.
+- Short-lived branches can be deleted after merge. Both long-lived branches require **CI Result**. Complete manual acceptance before merging.
+
+[CI](.github/workflows/ci.yml) selects jobs by [changed path](.github/scripts/ci.mjs). Drafts run lightweight checks. On ready PRs to `dev`, documentation-only changes check the selection rules, frontend changes run frontend checks, and shared Rust changes run on Windows x64 and native macOS ARM64. Core changes also run on Linux. Workflow changes and unrecognized paths trigger all platforms.
+
+Windows-related pushes to `dev` run [two-instance integration tests](.github/workflows/integration.yml). The nightly check runs at 18:17 UTC and skips commits already checked by the schedule. Release and hotfix PRs require all platforms and integration tests. Both workflows can also run manually from **Actions**.
+
+Push a `vX.Y.Z` tag matching the workspace version on a release commit in `main` to [build and publish](.github/workflows/release.yml) the Windows x64 installer, Apple silicon DMG and SHA-256 checksums on GitHub Releases. Manual runs only build artifacts. Both installers are unsigned and the DMG is unnotarized.
 
 ### Release build
 

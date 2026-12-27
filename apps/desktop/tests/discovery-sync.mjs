@@ -248,11 +248,19 @@ async function attach(app, debugPort, { timeout, inspect, origin } = {}) {
     close: () => socket.close(),
   };
   try {
-    const href = await until(async () => {
-      const value = await cdp.evaluate("location.href").catch(() => undefined);
-      return value || undefined;
-    }, "page origin");
-    assert.equal(new URL(href).origin, expectedOrigin, "page origin");
+    // DevTools can list the destination while the execution context is still about:blank.
+    await until(async () => {
+      const page = await cdp
+        .evaluate(`({
+          href: location.href,
+          ready: document.readyState !== "loading" && typeof window.__TAURI_INTERNALS__?.invoke === "function"
+        })`)
+        .catch(() => undefined);
+      if (!page?.href || page.href === "about:blank") return false;
+      const url = new URL(page.href);
+      assert.equal(url.origin, expectedOrigin, `page origin (${url.protocol})`);
+      return page.ready;
+    }, `Tauri page at ${expectedOrigin}`);
   } catch (error) {
     cdp.close();
     throw error;

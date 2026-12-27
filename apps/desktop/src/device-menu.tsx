@@ -1,7 +1,9 @@
-import { ArrowClockwiseIcon } from "@phosphor-icons/react/ArrowClockwise";
-import { UploadSimpleIcon } from "@phosphor-icons/react/UploadSimple";
+import { ArrowCounterClockwiseIcon } from "@phosphor-icons/react/ArrowCounterClockwise";
+import { ClipboardTextIcon } from "@phosphor-icons/react/ClipboardText";
+import { FolderOpenIcon } from "@phosphor-icons/react/FolderOpen";
+import { TextTIcon } from "@phosphor-icons/react/TextT";
 import { XIcon } from "@phosphor-icons/react/X";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
   type DeviceMenuItem,
@@ -12,9 +14,11 @@ import {
 import "./device-menu.css";
 
 const icons = {
-  send: <UploadSimpleIcon />,
+  send: <FolderOpenIcon />,
+  text: <TextTIcon />,
+  clipboard: <ClipboardTextIcon />,
   cancel: <XIcon />,
-  retry: <ArrowClockwiseIcon />,
+  retry: <ArrowCounterClockwiseIcon />,
 };
 
 export type DeviceMenuTarget = {
@@ -52,6 +56,7 @@ export function DeviceMenu({
   onClose,
 }: DeviceMenuProps): React.JSX.Element {
   const { t } = useTranslation();
+  const title = t("actions.sendTo", { name });
   const menuRef = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [point, setPoint] = useState<MenuPoint>();
@@ -156,32 +161,38 @@ export function DeviceMenu({
       ref={menuRef}
       className="device-menu"
       role="menu"
-      aria-label={name}
+      aria-label={title}
       tabIndex={-1}
-      style={point ? { left: point.x, top: point.y } : { visibility: "hidden" }}
+      style={
+        point
+          ? { left: point.x, top: `max(var(--menu-top), ${point.y}px)` }
+          : { visibility: "hidden" }
+      }
     >
-      <div className="device-menu-title">{name}</div>
+      <div className="device-menu-title">{title}</div>
       {items.map((item, index) => (
-        <button
-          key={item.key}
-          ref={(node) => {
-            itemRefs.current[index] = node;
-          }}
-          type="button"
-          role="menuitem"
-          data-action={item.key}
-          disabled={item.disabled}
-          tabIndex={-1}
-          onFocus={() => {
-            focused.current = index;
-          }}
-          onClick={() => {
-            if (!item.disabled) onAction(item);
-          }}
-        >
-          {icons[item.key]}
-          {t(`actions.${item.labelKey}`)}
-        </button>
+        <Fragment key={item.key}>
+          {item.key === "cancel" && <hr />}
+          <button
+            ref={(node) => {
+              itemRefs.current[index] = node;
+            }}
+            type="button"
+            role="menuitem"
+            data-action={item.key}
+            disabled={item.disabled}
+            tabIndex={-1}
+            onFocus={() => {
+              focused.current = index;
+            }}
+            onClick={() => {
+              if (!item.disabled) onAction(item);
+            }}
+          >
+            {icons[item.key]}
+            {t(`actions.${item.labelKey}`)}
+          </button>
+        </Fragment>
       ))}
     </div>
   );

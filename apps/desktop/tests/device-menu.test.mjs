@@ -14,9 +14,9 @@ function record(transferId, peer, extra) {
     transferId,
     direction: extra.direction ?? "send",
     peer,
-    fileCount: 1,
-    firstFileName: "样本.bin",
-    acceptedCount: null,
+    ...(extra.kind === "text"
+      ? { kind: "text" }
+      : { kind: "files", fileCount: 1, firstFileName: "样本.bin", acceptedCount: null }),
     transferredBytes: extra.transferredBytes ?? "0",
     totalBytes: "100",
     state: extra.state,
@@ -32,8 +32,9 @@ test("menuUsesAllEligibleRecords", () => {
   const peerB = named(b);
   const records = [
     record("w", peerB, { state: { kind: "waiting" } }),
-    record("r", peerB, { direction: "receive", state: { kind: "receiving" } }),
+    record("r", peerB, { kind: "text", direction: "receive", state: { kind: "receiving" } }),
     record("d", peerB, { state: { kind: "rejected", reason: "declined" } }),
+    record("t", peerB, { kind: "text", state: { kind: "failed", reason: "io" } }),
     record("f", peerB, { state: { kind: "failed", reason: "io" } }),
     record("pending", peerB, {
       direction: "receive",
@@ -53,24 +54,35 @@ test("menuUsesAllEligibleRecords", () => {
     resending: new Set(),
   };
   const items = deviceMenuItems(b, state);
-  assert.deepEqual(items, [
-    { key: "send", labelKey: "pick", disabled: false },
+  assert.deepEqual(
+    items.map((i) => i.key),
+    ["send", "text", "clipboard", "cancel", "retry"],
+  );
+  assert.ok(items.slice(0, 3).every((i) => !("ids" in i) && !i.disabled));
+  assert.deepEqual(items.slice(3), [
     { key: "cancel", labelKey: "cancelBoth", disabled: false, ids: ["w", "r"] },
     { key: "retry", labelKey: "retry", disabled: false, ids: ["d", "f"] },
   ]);
   const busy = { ...state, sending: true, cancelling: new Set([b]), resending: new Set([b]) };
   assert.deepEqual(
     deviceMenuItems(b, busy).map((i) => i.disabled),
-    [true, true, true],
+    [true, true, true, true, true],
   );
+  const other = deviceMenuItems(a, busy);
   assert.deepEqual(
-    deviceMenuItems(a, busy).map((i) => i.disabled),
-    [true, false, false],
+    other.map((i) => i.disabled),
+    [true, true, true, false, false],
   );
+  assert.deepEqual(other[3].ids, ["a-send"]);
+  assert.deepEqual(other[4].ids, ["a-fail"]);
+  assert.equal(nextMenuIndex(other, 4, 1), 3);
+  assert.equal(nextMenuIndex(deviceMenuItems(b, busy), 0, 1), -1);
   assert.deepEqual(
     deviceMenuItems("empty", state).map((i) => [i.labelKey, i.disabled]),
     [
       ["pick", false],
+      ["editText", false],
+      ["clipboard", false],
       ["cancelSend", true],
       ["retry", true],
     ],
@@ -78,31 +90,33 @@ test("menuUsesAllEligibleRecords", () => {
 });
 
 test("skipDisabledAndWrap", () => {
-  const items = [
-    { key: "send", labelKey: "pick", disabled: false },
-    { key: "cancel", labelKey: "cancelBoth", disabled: false, ids: ["w", "r"] },
-    { key: "retry", labelKey: "retry", disabled: false, ids: ["d", "f"] },
-  ];
-  const two = items.map((item) => (item.key === "cancel" ? { ...item, disabled: true } : item));
-  const none = items.map((item) => ({ ...item, disabled: true }));
+  const items = deviceMenuItems("b", {
+    cancelActions: new Map(),
+    retryIds: new Map([["b", ["d"]]]),
+    sending: false,
+    cancelling: new Set(),
+    resending: new Set(),
+  });
   assert.deepEqual(
     [
-      nextMenuIndex(two, -1, 1),
-      nextMenuIndex(two, 0, 1),
-      nextMenuIndex(two, 2, 1),
-      nextMenuIndex(two, 0, -1),
-      nextMenuIndex(none, 0, 1),
+      nextMenuIndex(items, -1, 1),
+      nextMenuIndex(items, 0, 1),
+      nextMenuIndex(items, 1, 1),
+      nextMenuIndex(items, 2, 1),
+      nextMenuIndex(items, 4, 1),
+      nextMenuIndex(items, 0, -1),
+      nextMenuIndex(items, 4, -1),
     ],
-    [0, 2, 0, 2, -1],
+    [0, 1, 2, 4, 0, 4, 2],
   );
 });
 
 test("clampToViewport", () => {
   const place = (anchor) =>
-    placeDeviceMenu(anchor, { width: 176, height: 136 }, { width: 320, height: 400 });
+    placeDeviceMenu(anchor, { width: 200, height: 228 }, { width: 320, height: 400 });
   assert.deepEqual(place({ x: 34, y: 44 }), { x: 34, y: 44 });
   assert.deepEqual(place({ x: 0, y: 0 }), { x: 8, y: 8 });
-  assert.deepEqual(place({ x: 319, y: 399 }), { x: 136, y: 256 });
-  assert.deepEqual(place({ left: 12, right: 120, top: 50 }), { x: 132, y: 50 });
-  assert.deepEqual(place({ left: 260, right: 305, top: 32 }), { x: 72, y: 32 });
+  assert.deepEqual(place({ x: 319, y: 399 }), { x: 112, y: 164 });
+  assert.deepEqual(place({ left: 12, right: 80, top: 50 }), { x: 92, y: 50 });
+  assert.deepEqual(place({ left: 260, right: 305, top: 260 }), { x: 48, y: 164 });
 });

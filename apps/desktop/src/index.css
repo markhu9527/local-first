@@ -352,7 +352,13 @@ button:focus-visible {
 }
 .send-wrap {
   display: inline-flex;
+  gap: 8px;
   margin-left: auto;
+}
+@media (max-width: 389px) {
+  .send-wrap {
+    gap: 6px;
+  }
 }
 .send-button {
   border-radius: 8px;
@@ -992,6 +998,11 @@ button:focus-visible {
   border-radius: 8px;
   background: var(--surface);
   color: var(--ink);
+}
+.send-wrap .ghost-button:enabled:hover {
+  border-color: var(--selected-line);
+  background: var(--selected);
+  color: var(--accent-ink);
 }
 .receive-error,
 .receive-toast {

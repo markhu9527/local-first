@@ -4,7 +4,7 @@
 </h1>
 
 <p align="center">
-  <strong>Direct file sharing over your local network.</strong><br>
+  <strong>Share files and text over your local network.</strong><br>
   No internet. No accounts. No pairing.
 </p>
 
@@ -13,7 +13,7 @@
   <a href="#quick-start">Quick start</a> · <a href="./docs/README.md">Documentation</a> · <a href="#windows-development">Windows development</a> · <a href="./docs/init_design.md#后续版本规划">Roadmap</a>
 </p>
 
-Local First is an open-source app for sharing files on a local network. Drag files onto a nearby device and let the recipient choose which ones to accept. The files travel directly between devices over an encrypted connection, with no cloud relay.
+Local First is an open-source desktop app for sending files and plain text between nearby computers. The recipient confirms each request before any content travels over the encrypted connection. No cloud relay is involved.
 
 ![The Local First desktop radar and device list showing one outgoing and one incoming transfer](./docs/data-transfer/images/desktop-en.png)
 
@@ -24,13 +24,16 @@ Local First is an open-source app for sharing files on a local network. Drag fil
 - **Automatic discovery** — Find devices on the same subnet without entering IP addresses.
 - **Encrypted transfers** — Devices connect directly over TLS 1.3, even without internet access.
 - **Selective receiving** — Send multiple files at once. The recipient reviews each request and only the selected files are transferred.
+- **Plain text** — Edit a message or send your clipboard text directly. The recipient can view it or copy it to their clipboard. Local First never monitors or syncs the clipboard.
 - **Transfer controls** — Track progress by device on the radar. Open the Transfers panel to cancel a transfer, resend files, or locate received files.
 
 ## Quick start
 
 1. Open Local First on two computers on the same local network. For setup, see [Install and start on Windows](#install-and-start) or [Build and install on macOS](#build-and-install-on-macos).
-2. Drag one or more files onto the receiving device on the radar or in the sidebar.
-3. On the receiving computer, check the sender, choose the files you want, and confirm. The files are saved to Downloads.
+2. To send files, drag them onto a device on the radar or in the sidebar. The recipient chooses which files to save to Downloads.
+3. To send text, select a device. Click **T** to review and edit the clipboard text, or click the clipboard icon to send it immediately. The recipient chooses **Accept and view**, **Accept and copy**, or **Decline**.
+
+Each message can contain up to 1 MiB of UTF-8 text. Check the text before sending if it might include a file path. Closing the viewer discards the text. Transfer records cannot reopen or resend it. Your system clipboard and its history are separate.
 
 To switch from Simplified Chinese to English, click the gear icon and select **English** under **语言** (Language).
 
@@ -38,11 +41,11 @@ If the other computer doesn’t appear, check that both computers are on the sam
 
 ## Architecture
 
-The desktop app uses React and Tauri. A standalone Rust library handles device discovery, mutual TLS authentication, and file transfers. File contents stay in Rust and never pass through the frontend.
+The desktop app uses React and Tauri. A standalone Rust library handles device discovery, mutual TLS authentication, and file and text transfers. File contents stay in Rust and never pass through the frontend.
 
 The following guides are in Chinese.
 
-[Device discovery](./docs/device-discovery/README.md) · [File transfers and the Transfers panel](./docs/data-transfer/README.md) · [Transfer protocol](./docs/data-transfer/protocol.md) · [Desktop window and title bar](./docs/desktop-window/README.md)
+[Device discovery](./docs/device-discovery/README.md) · [File and text transfers](./docs/data-transfer/README.md) · [Transfer protocol](./docs/data-transfer/protocol.md) · [Desktop window and title bar](./docs/desktop-window/README.md)
 
 ## Windows development
 

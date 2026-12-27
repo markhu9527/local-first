@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { toggleSettings } from "./ui.mjs";
 
 const sameName = "Windows · K7QD";
+const sendActions = ["send", "text", "clipboard"];
 
 function peerId(index) {
   return `${"A".repeat(50)}${"ABCDEFGHI"[index]}A`;
@@ -24,9 +25,14 @@ function record(id, peer, extra) {
     transferId: id,
     direction: extra.direction ?? "send",
     peer,
-    fileCount: extra.fileCount ?? 1,
-    firstFileName: extra.firstFileName ?? "样本.bin",
-    acceptedCount: extra.acceptedCount ?? null,
+    ...(extra.kind === "text"
+      ? { kind: "text" }
+      : {
+          kind: "files",
+          fileCount: extra.fileCount ?? 1,
+          firstFileName: extra.firstFileName ?? "样本.bin",
+          acceptedCount: extra.acceptedCount ?? null,
+        }),
     transferredBytes: extra.transferredBytes ?? "0",
     totalBytes: extra.totalBytes ?? "100",
     state: extra.state,
@@ -45,15 +51,41 @@ async function readMenu(cdp) {
     return {
       count: menus.length,
       name: menu?.querySelector(".device-menu-title")?.textContent.trim() ?? null,
-      labels: items.map((item) => item.textContent.trim()),
-      disabled: items.map((item) => item.disabled),
+      labels: Object.fromEntries(items.map((item) => [item.dataset.action, item.textContent.trim()])),
+      enabled: items.filter((item) => !item.disabled).map((item) => item.dataset.action),
+      fits: menu && items.length === 5 && menu.scrollWidth <= menu.clientWidth &&
+        menu.scrollHeight <= menu.clientHeight &&
+        items.every(item => item.querySelector("svg")?.getClientRects().length),
       focus: focus?.getAttribute?.("data-action") ?? null,
       box: menu?.getBoundingClientRect().toJSON() ?? null,
       row: document.querySelector('.device-row[aria-pressed="true"]')?.getAttribute("data-device-id") ?? null,
       pin: document.querySelector('.peers .pin[aria-pressed="true"]')?.getAttribute("data-device-id") ?? null,
-      title: document.querySelector(".radar-header .send-button")?.getAttribute("title") ?? null,
+      target: document.querySelector(".send-wrap")?.ariaLabel ?? null,
     };
   })()`);
+}
+
+// Keep the host clipboard untouched. Hold direct sends to exercise the shared busy state.
+function installMenuProbe() {
+  const fetch = window.fetch.bind(window);
+  const probe = { calls: [] };
+  window.menuProbe = probe;
+  window.fetch = async (input, init) => {
+    const command = typeof input === "string" && input.split("/").at(-1);
+    if (!/^transfer_(read_clipboard|send_clipboard|send_text)$/u.test(command))
+      return fetch(input, init);
+    const args = JSON.parse(init.body);
+    probe.calls.push([command, Object.keys(args).sort(), args.deviceId ?? null]);
+    if (command === "transfer_send_clipboard")
+      await new Promise((resolve) => {
+        probe.release = resolve;
+      });
+    const result =
+      command === "transfer_read_clipboard" ? "预填" : "00000000-0000-4000-8000-000000000001";
+    return new Response(JSON.stringify(result), {
+      headers: { "Content-Type": "application/json", "Tauri-Response": "ok" },
+    });
+  };
 }
 
 export async function assertDeviceMenu(fixture, tools, scenario) {
@@ -62,7 +94,7 @@ export async function assertDeviceMenu(fixture, tools, scenario) {
 
   await cdp.command("Page.enable");
   await cdp.command("Page.addScriptToEvaluateOnNewDocument", {
-    source: `(${installProbe.toString()})(false)`,
+    source: `(${installProbe.toString()})(false); (${installMenuProbe.toString()})()`,
   });
   let timeOrigin = await cdp.evaluate("performance.timeOrigin");
   timeOrigin = await reload(cdp, timeOrigin);
@@ -266,6 +298,9 @@ async function assertUi(fixture, tools, snapshot) {
     keyOnActive,
     selectRow,
   });
+  await publishTransfers([]);
+  await publish([a, b]);
+  await textActions({ cdp, tools, a, b, contextMenu, keyOnActive, pointOf, selectRow });
 }
 
 async function openAndDismiss(ctx) {
@@ -290,17 +325,23 @@ async function openAndDismiss(ctx) {
   const first = await contextMenu(`.device-row[data-device-id="${b.deviceId}"] svg.device-icon`);
   let m = await readMenu(cdp);
   assert.deepEqual(
-    [first.prevented, m.count, m.name, m.row, m.pin, m.title],
-    [true, 1, "Windows · K7QD", b.deviceId, b.deviceId, "发送给 Windows · K7QD"],
+    [first.prevented, m.count, m.row, m.pin, m.target],
+    [true, 1, b.deviceId, b.deviceId, "发送给 Windows · K7QD"],
   );
-  assert.deepEqual(m.labels, ["发送文件…", "取消发送", "重新发送"]);
-  assert.deepEqual([m.disabled, m.focus], [[false, true, true], "send"]);
+  assert.deepEqual(m.labels, {
+    send: "发送文件…",
+    text: "发送文本…",
+    clipboard: "发送剪贴板文本",
+    cancel: "取消发送",
+    retry: "重新发送",
+  });
+  assert.deepEqual([m.name, m.enabled, m.focus], ["发送给 Windows · K7QD", sendActions, "send"]);
 
   const second = await contextMenu(`.peers .pin[data-device-id="${b.deviceId}"]`);
   m = await readMenu(cdp);
   assert.deepEqual(
-    [second.prevented, m.count, m.name, m.row, m.pin, m.title],
-    [true, 1, "Windows · K7QD", b.deviceId, b.deviceId, "发送给 Windows · K7QD"],
+    [second.prevented, m.count, m.name, m.row, m.pin, m.target],
+    [true, 1, "发送给 Windows · K7QD", b.deviceId, b.deviceId, "发送给 Windows · K7QD"],
   );
 
   await keyOnActive("Escape");
@@ -316,6 +357,12 @@ async function openAndDismiss(ctx) {
   );
 
   await selectRow(b.deviceId);
+  await cdp.evaluate('document.querySelector(".send-wrap .send-button").focus()');
+  await twoFrames(cdp);
+  assert.equal(
+    await cdp.evaluate('document.querySelector(".send-wrap [role=tooltip]")?.textContent'),
+    "发送文件… · Windows · K7QD",
+  );
   await contextMenu(`.device-row[data-device-id="${b.deviceId}"]`);
   await cdp.evaluate(
     `document.querySelector(".radar-header")?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }))`,
@@ -410,12 +457,22 @@ async function boundsAndInterlocks(ctx) {
     height: window.innerHeight,
     theme: document.querySelector(".app")?.getAttribute("data-theme"),
   })`);
-  const assertBox = (box, width, height, expected) => {
-    assert.ok(box.width > 0 && box.height > 0 && box.left >= 7 && box.top >= 7);
+  const assertBox = ({ box, fits }, width, height, expected) => {
+    assert.equal(fits, true, "all five menu items and icons fit without scrolling");
+    assert.ok(box.width >= 200 && box.height > 0 && box.left >= 7 && box.top >= 43);
     assert.ok(box.right <= width - 7 && box.bottom <= height - 7);
     if (expected) {
       assert.ok(Math.abs(box.left - expected.x) <= 1 && Math.abs(box.top - expected.y) <= 1);
     }
+  };
+  const setLanguage = async (language) => {
+    await toggleSettings(cdp, true);
+    await cdp.evaluate(`(() => {
+      const select = document.querySelector("#language");
+      select.value = ${JSON.stringify(language)};
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await toggleSettings(cdp, false);
   };
   try {
     for (const [width, height] of [
@@ -437,7 +494,7 @@ async function boundsAndInterlocks(ctx) {
         const inner = { x: 40, y: 80 };
         await contextMenu(`.peers .pin[data-device-id="${b.deviceId}"]`, inner);
         let menu = await readMenu(cdp);
-        assertBox(menu.box, width, height, inner);
+        assertBox(menu, width, height, inner);
         await keyOnActive("Escape");
 
         for (const corner of [
@@ -448,7 +505,7 @@ async function boundsAndInterlocks(ctx) {
         ]) {
           await contextMenu(`.peers .pin[data-device-id="${b.deviceId}"]`, corner);
           menu = await readMenu(cdp);
-          assertBox(menu.box, width, height);
+          assertBox(menu, width, height);
           await keyOnActive("Escape");
         }
 
@@ -460,10 +517,12 @@ async function boundsAndInterlocks(ctx) {
         const marker = await pointOf(`.peers .pin[data-device-id="${b.deviceId}"] .pin-marker`);
         const roomRight = marker.right + 12 + menu.box.width <= width - 8;
         assertBox(
-          menu.box,
+          menu,
           width,
           height,
-          roomRight ? { x: marker.right + 12, y: marker.top } : undefined,
+          roomRight
+            ? { x: marker.right + 12, y: Math.min(marker.top, height - menu.box.height - 8) }
+            : undefined,
         );
         await keyOnActive("Escape");
 
@@ -479,7 +538,7 @@ async function boundsAndInterlocks(ctx) {
         const shrunk = await cdp.evaluate(
           `({ width: window.innerWidth, height: window.innerHeight })`,
         );
-        assertBox(menu.box, shrunk.width, shrunk.height);
+        assertBox(menu, shrunk.width, shrunk.height);
         await keyOnActive("Escape");
         await cdp.command("Emulation.setDeviceMetricsOverride", {
           width,
@@ -488,6 +547,22 @@ async function boundsAndInterlocks(ctx) {
           mobile: false,
         });
         await twoFrames(cdp);
+      }
+      if (width === 320) {
+        await setLanguage("en");
+        await contextMenu(`.device-row[data-device-id="${b.deviceId}"]`, { x: 319, y: 399 });
+        const menu = await readMenu(cdp);
+        assertBox(menu, width, height);
+        assert.equal(menu.name, "Send to Windows · K7QD");
+        assert.deepEqual(menu.labels, {
+          send: "Send files…",
+          text: "Send text…",
+          clipboard: "Send clipboard text",
+          cancel: "Cancel sending",
+          retry: "Resend",
+        });
+        await keyOnActive("Escape");
+        await setLanguage("zh-CN");
       }
     }
   } finally {
@@ -649,10 +724,10 @@ async function liveActions(ctx) {
     return readMenu(cdp);
   })();
   for (const m of [connecting, waiting, sending, receiving, both]) {
-    assert.deepEqual(m.disabled, [false, false, true]);
+    assert.deepEqual(m.enabled, [...sendActions, "cancel"]);
   }
   assert.deepEqual(
-    [connecting, waiting, sending, receiving, both].map((m) => m.labels[1]),
+    [connecting, waiting, sending, receiving, both].map((m) => m.labels.cancel),
     ["取消发送", "取消发送", "取消发送", "取消接收", "取消收发"],
   );
 
@@ -687,7 +762,7 @@ async function liveActions(ctx) {
     }),
   ]);
   const done = await readMenu(cdp);
-  const lostCancel = await readMenu(cdp);
+  assert.equal(done.focus, "send");
 
   await publishTransfers([
     record(transferId(11), peerB, {
@@ -698,12 +773,12 @@ async function liveActions(ctx) {
   const retryOnly = await readMenu(cdp);
   await cdp.evaluate(`document.querySelector('.device-menu [data-action="send"]')?.focus()`);
   await twoFrames(cdp);
-  await keyOnActive("ArrowDown");
-  const down1 = await readMenu(cdp);
-  await keyOnActive("ArrowDown");
-  const down2 = await readMenu(cdp);
+  for (const action of ["text", "clipboard", "retry", "send"]) {
+    await keyOnActive("ArrowDown");
+    assert.equal((await readMenu(cdp)).focus, action);
+  }
   await keyOnActive("ArrowUp");
-  const up1 = await readMenu(cdp);
+  assert.equal((await readMenu(cdp)).focus, "retry");
 
   await cdp.evaluate(`document.querySelector('.device-menu [data-action="cancel"]')?.click()`);
   await twoFrames(cdp);
@@ -717,16 +792,8 @@ async function liveActions(ctx) {
   await twoFrames(cdp);
 
   assert.deepEqual(
-    [mixed.disabled, retryOnly.disabled, done.disabled],
-    [
-      [false, false, false],
-      [false, true, false],
-      [false, true, true],
-    ],
-  );
-  assert.deepEqual(
-    [lostCancel.focus, down1.focus, down2.focus, up1.focus],
-    ["send", "retry", "send", "retry"],
+    [mixed.enabled, retryOnly.enabled, done.enabled],
+    [[...sendActions, "cancel", "retry"], [...sendActions, "retry"], sendActions],
   );
   assert.equal((await readMenu(cdp)).count, 0);
   const probe = await readProbe(cdp);
@@ -780,16 +847,17 @@ async function pendingActions(ctx) {
   await publishTransfers([
     record(d, peerB, { state: { kind: "rejected", reason: "declined" }, endedAt: Date.now() }),
     record(f, peerB, { state: { kind: "failed", reason: "io" }, endedAt: Date.now() }),
+    record(transferId(25), peerB, {
+      kind: "text",
+      state: { kind: "failed", reason: "io" },
+      endedAt: Date.now(),
+    }),
     record(aFail, peerA, { state: { kind: "failed", reason: "connect" }, endedAt: Date.now() }),
   ]);
   await cdp.evaluate("window.__discoverySyncProbe.holdNextResend()");
   await contextMenu(`.device-row[data-device-id="${b.deviceId}"]`);
-  await until(async () => {
-    const menu = await readMenu(cdp);
-    if (menu.focus === "retry") return menu;
-    await keyOnActive("ArrowDown");
-    return undefined;
-  }, "retry item focused");
+  await keyOnActive("ArrowUp");
+  assert.equal((await readMenu(cdp)).focus, "retry");
   await keyOnActive("Enter");
   await until(async () => {
     const probe = await readProbe(cdp);
@@ -823,8 +891,8 @@ async function pendingActions(ctx) {
     `document.querySelector(".send-error[role=alert]")?.textContent.trim() ?? null`,
   );
   assert.deepEqual(
-    [sendHeld.disabled[0], headerDisabled, retryHeld.disabled[2], rowRetryDisabled],
-    [true, true, true, true],
+    [sendHeld.enabled, headerDisabled, retryHeld.enabled, rowRetryDisabled],
+    [[], true, sendActions, true],
   );
   assert.deepEqual(
     probe.sends.map((s) => [s.args, s.result]),
@@ -836,6 +904,67 @@ async function pendingActions(ctx) {
   );
   assert.equal(alert, "该记录无法重新发送（2 笔失败）");
   assert.deepEqual((await readTransferSnapshot(cdp)).records, []);
+}
+
+async function textActions({ cdp, tools, a, b, contextMenu, keyOnActive, pointOf, selectRow }) {
+  const { twoFrames, until } = tools;
+  const calls = () => cdp.evaluate("window.menuProbe.calls");
+  const expected = [];
+  const focused = (selector) =>
+    cdp.evaluate(`document.activeElement.matches(${JSON.stringify(selector)})`);
+
+  for (const [source, target, other] of [
+    [".device-row", b, a],
+    [".peers .pin", a, b],
+  ]) {
+    const selector = `${source}[data-device-id="${target.deviceId}"]`;
+    await selectRow(other.deviceId);
+    await contextMenu(selector);
+    const { x, y } = await pointOf('.device-menu [data-action="clipboard"]');
+    await cdp.command("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    await keyOnActive("ArrowDown");
+    assert.equal((await readMenu(cdp)).focus, "text");
+    assert.deepEqual(await calls(), expected, "opening, hovering and focusing do not read text");
+    await keyOnActive("Enter");
+    await until(
+      () =>
+        cdp.evaluate(
+          'document.activeElement.matches(".text-editor textarea") && document.activeElement.value === "预填"',
+        ),
+      "menu editor prefill",
+    );
+    expected.push(["transfer_read_clipboard", [], null]);
+    assert.deepEqual(await calls(), expected);
+    await cdp.evaluate('document.querySelector(".text-editor .send-button").click()');
+    await until(() => focused(selector), "editor returned focus to menu trigger");
+    expected.push(["transfer_send_text", ["deviceId", "text"], target.deviceId]);
+    assert.deepEqual(await calls(), expected);
+
+    await selectRow(other.deviceId);
+    await contextMenu(selector);
+    await cdp.evaluate(`document.querySelector('.device-menu [data-action="clipboard"]').click()`);
+    await twoFrames(cdp);
+    expected.push(["transfer_send_clipboard", ["deviceId"], target.deviceId]);
+    assert.deepEqual(await calls(), expected);
+    assert.equal(await focused(selector), true);
+    assert.equal((await readMenu(cdp)).count, 0);
+    await keyOnActive("ContextMenu");
+    const held = await readMenu(cdp);
+    assert.deepEqual([held.count, held.enabled], [1, []]);
+    await cdp.evaluate(
+      'document.querySelectorAll(".device-menu button, .send-wrap button").forEach(b => b.click())',
+    );
+    await keyOnActive("Enter");
+    assert.deepEqual(await calls(), expected, "busy actions do not repeat or start another send");
+    await keyOnActive("Escape");
+    assert.equal(await focused(selector), true);
+    await cdp.evaluate("window.menuProbe.release()");
+    await until(
+      () => cdp.evaluate('!!document.querySelector(".send-wrap .send-button:enabled")'),
+      "direct send restored",
+    );
+  }
+  console.log("Menu text and clipboard actions passed on both same-name devices");
 }
 
 async function assertDelivery(fixture, tools) {
@@ -900,7 +1029,8 @@ async function assertDelivery(fixture, tools) {
   peer.send("NEXT");
   await cdp.evaluate(`document.querySelector('.device-row[data-device-id="${b}"]')?.focus()`);
   await keyOnActive("F10", true);
-  await keyOnActive("ArrowDown");
+  await keyOnActive("ArrowUp");
+  assert.equal((await readMenu(cdp)).focus, "retry");
   await keyOnActive("Enter");
   const next = await peer.waitFor("PENDING", 22_000);
   peer.send("ACCEPT");
@@ -923,7 +1053,7 @@ async function assertDelivery(fixture, tools) {
     [[{ transferId: old }, next]],
   );
   assert.notEqual(old, next);
-  assert.deepEqual([rejected, received, completed.disabled], [old, next, [false, true, true]]);
+  assert.deepEqual([rejected, received, completed.enabled], [old, next, sendActions]);
   assert.deepEqual(
     after.records.map((r) => [r.transferId, r.peer.deviceId, r.state.kind, r.transferredBytes]),
     [[next, b, "completed", "65539"]],
@@ -960,13 +1090,15 @@ async function assertDuplex(fixture, tools) {
   await twoFrames(cdp);
   const before = await readMenu(cdp);
   assert.equal(before.count, 1);
-  assert.deepEqual([before.labels[1], before.disabled[1]], ["取消收发", false]);
+  assert.equal(before.labels.cancel, "取消收发");
+  assert.deepEqual(before.enabled, [...sendActions, "cancel"]);
   await cdp.evaluate(`document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", {
-    key: "ArrowDown",
+    key: "ArrowUp",
     bubbles: true,
     cancelable: true,
   }))`);
   await twoFrames(cdp);
+  assert.equal((await readMenu(cdp)).focus, "cancel");
   await cdp.evaluate(`document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", {
     key: "Enter",
     bubbles: true,
@@ -988,7 +1120,7 @@ async function assertDuplex(fixture, tools) {
   }, "both cancelled");
   await waitDownloads(downloads, true);
   const probe = await readProbe(cdp);
-  assert.deepEqual([before.labels[1], before.disabled[1], closed.count], ["取消收发", false, 0]);
+  assert.equal(closed.count, 0);
   assert.deepEqual(probe.cancels.map((c) => c.transferId).sort(), [out, inc].sort());
   for (const [id, by] of [
     [out, "sender"],

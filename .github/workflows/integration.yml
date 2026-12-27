@@ -45,5 +45,11 @@ jobs:
           }
       - run: pnpm install --frozen-lockfile
       - run: pnpm tauri build --no-bundle '--' --locked
+        id: build
       - name: Transfer files between two desktop instances
         run: node apps/desktop/tests/discovery-sync.mjs --pair release
+      - name: Transfer text and check retention after 100 × 1 MiB
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          LOCAL_FIRST_WINDOWS_TITLEBAR: custom
+        run: node apps/desktop/tests/discovery-sync.mjs --text release

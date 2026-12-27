@@ -8,10 +8,12 @@ publish.workspace = true
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+arboard = { version = "3.6", default-features = false }
 local-first-core = { path = "../../../crates/core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
+tauri-plugin-clipboard-manager = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tempfile = "3"

@@ -1,30 +1,36 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createInstance } from "i18next";
+import { en } from "../src/i18n/locales/en.ts";
 import { zhCN } from "../src/i18n/locales/zh-CN.ts";
 import { createPanelProgress } from "../src/panel-progress.ts";
 import { createPeerProgress, summarizePeer } from "../src/peer-progress.ts";
 import {
+  acceptText,
   canCancel,
   cancelActionsByPeer,
   cancelTransfer,
   cancelTransfers,
   canRetry,
   canReveal,
+  copyText,
   dismissTransfer,
   latestByPeer,
-  revealTransfer,
+  transferStatus as localizedStatus,
   mergeTransfer,
   pendingReceives,
   pickAndSend,
+  readClipboard,
   receiveChoice,
   respondToTransfer,
   retryIdsByPeer,
   retryTransfers,
+  revealTransfer,
   secondsLeft,
+  sendClipboard,
+  sendText,
   splitTransfers,
   subscribeTransfers,
-  transferStatus as localizedStatus,
 } from "../src/transfer.ts";
 
 const i18n = createInstance();
@@ -39,6 +45,7 @@ function snapshot(sequence, bytes) {
     records: [
       {
         transferId: id,
+        kind: "files",
         direction: "send",
         peer: {
           deviceId: "A".repeat(52),
@@ -241,6 +248,75 @@ test("pickOnlyUsesDeviceId", async () => {
   }
 });
 
+test("lockedTarget sends the full device ID and original text in a single call", async () => {
+  const originalWindow = globalThis.window;
+  const calls = [];
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke(command, args) {
+        calls.push([command, args]);
+        return Promise.resolve(id);
+      },
+    },
+  };
+  try {
+    const deviceId = `AAAA${"B".repeat(47)}A`;
+    const text = "\t甲🙂\n";
+    assert.equal(await sendText(deviceId, text), id);
+    assert.deepEqual(calls, [["transfer_send_text", { deviceId, text }]]);
+  } finally {
+    globalThis.window = originalWindow;
+  }
+});
+
+test("clipboardCalls keep the direct send body out of IPC", async () => {
+  const originalWindow = globalThis.window;
+  const calls = [];
+  const text = "\t甲🙂\r\n";
+  const deviceId = "A".repeat(52);
+  const replies = [id, text, undefined];
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke(command, args) {
+        calls.push([command, args]);
+        return Promise.resolve(replies.shift());
+      },
+    },
+  };
+  try {
+    assert.equal(await sendClipboard(deviceId), id);
+    assert.deepEqual(calls, [["transfer_send_clipboard", { deviceId }]]);
+    assert.equal(await readClipboard(), text);
+    await copyText(text);
+    assert.deepEqual(calls.slice(1), [
+      ["transfer_read_clipboard", {}],
+      ["transfer_copy_text", { text }],
+    ]);
+  } finally {
+    globalThis.window = originalWindow;
+  }
+});
+
+test("clipboardCalls distinguish missing text, read failure and copy failure in both languages", () => {
+  for (const { errors } of [zhCN, en]) {
+    const messages = [
+      errors.noClipboardText,
+      errors.clipboardReadFailed,
+      errors.clipboardWriteFailed,
+    ];
+    assert.ok(messages.every(Boolean));
+    assert.equal(new Set(messages).size, 3);
+  }
+});
+
+test("textValidationErrors explain the size limit and avoid file-only wording", () => {
+  for (const { errors } of [zhCN, en]) {
+    assert.ok(errors.emptyText);
+    assert.match(errors.textTooLarge, /1 MiB/);
+    assert.doesNotMatch(errors.peerOffline, /文件|files/i);
+  }
+});
+
 test("partialDelivery", () => {
   const r = { ...snapshot(1, "42").records[0], fileCount: 3, acceptedCount: 2 };
   const done = { ...r, state: { kind: "completed" } };
@@ -253,6 +329,38 @@ test("partialDelivery", () => {
   for (const acceptedCount of [3, null])
     assert.equal(transferStatus({ ...done, acceptedCount }), "已送达");
   assert.equal(transferStatus({ ...done, direction: "receive" }), "已接收");
+});
+
+test("textActions", () => {
+  const state = { kind: "failed", reason: "io" };
+  const f = { ...snapshot(1, "0").records[0], state };
+  const t = {
+    transferId: "t",
+    kind: "text",
+    direction: "send",
+    peer: f.peer,
+    transferredBytes: "0",
+    totalBytes: "12",
+    state,
+    startedAt: 2,
+  };
+  const r = {
+    ...t,
+    transferId: "r",
+    direction: "receive",
+    state: { kind: "completed" },
+    transferredBytes: "12",
+  };
+  assert.deepEqual(retryIdsByPeer([f, t]).get(f.peer.deviceId), [f.transferId]);
+  assert.equal(canReveal(r), false);
+  assert.equal(transferStatus(r), "已接收");
+  assert.equal(canCancel({ ...r, state: { kind: "receiving" } }), true);
+  assert.equal(transferStatus({ ...r, direction: "send" }), "已送达");
+  assert.equal(canRetry({ ...t, state: { kind: "rejected", reason: "declined" } }), false);
+  assert.equal(
+    canRetry({ ...t, state: { kind: "cancelled", by: "local", reason: "user" } }),
+    false,
+  );
 });
 
 test("sendLabels", () => {
@@ -354,6 +462,33 @@ test("choiceUsesOriginalIndices", () => {
     all: false,
     mixed: false,
   });
+});
+
+test("acceptText sends exactly one decision without the body or a second clipboard call", async () => {
+  const originalWindow = globalThis.window;
+  const calls = [];
+  const view = { kind: "view", text: "\t甲\n", copyFailed: false };
+  const replies = [{ kind: "copied" }, view, { ...view, copyFailed: true }];
+  globalThis.window = {
+    __TAURI_INTERNALS__: {
+      invoke(command, args) {
+        calls.push([command, args]);
+        return Promise.resolve(replies.shift());
+      },
+    },
+  };
+  try {
+    assert.deepEqual(await acceptText(id, "copy"), { kind: "copied" });
+    assert.deepEqual(await acceptText("b", "view"), view);
+    assert.deepEqual(await acceptText("c", "copy"), { ...view, copyFailed: true });
+    assert.deepEqual(calls, [
+      ["transfer_accept_text", { transferId: id, action: "copy" }],
+      ["transfer_accept_text", { transferId: "b", action: "view" }],
+      ["transfer_accept_text", { transferId: "c", action: "copy" }],
+    ]);
+  } finally {
+    globalThis.window = originalWindow;
+  }
 });
 
 test("respondUsesIndices", async () => {

@@ -10,6 +10,7 @@ use uuid::Uuid;
 use super::TransferError;
 use super::download::{Cleanups, DownloadSink, FirstPath};
 use super::records::{OfferedFile, TransferRecord, TransferSnapshot};
+use super::text::{self, TextBody};
 
 pub(super) struct FirstDownload {
     pub(super) name: String,
@@ -70,18 +71,37 @@ impl Inbox {
         self.slots.remove(&id);
     }
 
-    pub(super) fn begin(
-        &mut self,
-        id: Uuid,
-        indices: &[u32],
-        now: Instant,
-    ) -> Result<Vec<OfferedFile>, TransferError> {
+    fn undecided(&mut self, id: Uuid, now: Instant) -> Result<&mut Slot, TransferError> {
         let Some(slot) = self.slots.get_mut(&id) else {
             return Err(TransferError::RequestExpired);
         };
         if now >= slot.deadline || slot.preparing.is_some() {
             return Err(TransferError::RequestExpired);
         }
+        Ok(slot)
+    }
+
+    pub(super) fn accept_text(
+        &mut self,
+        id: Uuid,
+        now: Instant,
+    ) -> Result<TextBody, TransferError> {
+        let slot = self.undecided(id, now)?;
+        let (item, body) = text::target(&slot.incoming.offer.items)?;
+        let slot = self.slots.remove(&id).expect("答复句柄应仍在");
+        if !slot.incoming.accept(vec![item]) {
+            return Err(TransferError::RequestExpired);
+        }
+        Ok(body)
+    }
+
+    pub(super) fn begin(
+        &mut self,
+        id: Uuid,
+        indices: &[u32],
+        now: Instant,
+    ) -> Result<Vec<OfferedFile>, TransferError> {
+        let slot = self.undecided(id, now)?;
         let files = select(&slot.incoming.offer.items, indices)?;
         if files.is_empty() {
             let slot = self.slots.remove(&id).expect("答复句柄应仍在");
@@ -193,14 +213,14 @@ mod tests {
     use super::TransferError;
     use super::{Inbox, prepare, select};
     use crate::transfer::download::Cleanups;
-    use crate::transfer::queue::{Job, drive};
+    use crate::transfer::queue::{Job, accept_text, cancel_one, drive};
     use crate::transfer::records::{
-        CancelBy, Direction, OfferedFile, RecordState, TransferSnapshot,
+        CancelBy, Direction, OfferedFile, RecordState, TransferContent, TransferSnapshot, Update,
     };
     use local_first_core::identity::{DeviceIdentity, Platform};
     use local_first_core::transfer::{
-        CancelReason, Failure, Item, ItemKind, ListenConfig, Offer, OutgoingItem, RejectReason,
-        TransferEvent, TransferService, TransferSide, TransferState,
+        CancelReason, Failure, Incoming, Item, ItemKind, ListenConfig, Offer, OutgoingItem,
+        RejectReason, TransferEvent, TransferService, TransferSide, TransferState,
     };
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::sync::{Arc, Mutex};
@@ -208,6 +228,12 @@ mod tests {
     use tokio::io::AsyncWriteExt;
     use tokio::sync::{mpsc, oneshot};
     use uuid::Uuid;
+
+    async fn bounded<T>(future: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(2), future)
+            .await
+            .expect("等待传输事件或答复超时")
+    }
 
     fn verified_offer() -> Offer {
         Offer {
@@ -244,8 +270,9 @@ mod tests {
         _sender_dir: tempfile::TempDir,
         _receiver_dir: tempfile::TempDir,
         sender: TransferService,
-        receiver: TransferService,
+        receiver: Arc<TransferService>,
         events: mpsc::UnboundedReceiver<TransferEvent>,
+        sender_events: mpsc::UnboundedReceiver<TransferEvent>,
         target: String,
         addr: SocketAddrV4,
     }
@@ -270,11 +297,14 @@ mod tests {
                 },
             )
             .unwrap();
+            let (sender_tx, sender_events) = mpsc::unbounded_channel();
             let sender = TransferService::start(
                 &tokio::runtime::Handle::current(),
                 &sender_id,
                 listen,
-                |_| {},
+                move |event| {
+                    let _ = sender_tx.send(event);
+                },
             )
             .unwrap();
             let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, receiver.port().get());
@@ -282,37 +312,48 @@ mod tests {
                 _sender_dir: sender_dir,
                 _receiver_dir: receiver_dir,
                 sender,
-                receiver,
+                receiver: Arc::new(receiver),
                 events,
+                sender_events,
                 target: receiver_id.device_id().to_owned(),
                 addr,
             }
         }
 
-        async fn offer_zero(&mut self) -> local_first_core::transfer::Incoming {
-            self.sender
-                .send(
-                    &self.target,
-                    self.addr,
-                    vec![OutgoingItem {
-                        kind: ItemKind::File {
-                            name: "空.txt".into(),
-                        },
-                        size: 0,
-                        source: Box::new(tokio::io::empty()),
-                    }],
-                )
+        async fn offer_zero(&mut self) -> Incoming {
+            self.offer(vec![OutgoingItem {
+                kind: ItemKind::File {
+                    name: "空.txt".into(),
+                },
+                size: 0,
+                source: Box::new(tokio::io::empty()),
+            }])
+            .await
+        }
+
+        async fn offer_text(&mut self, bytes: Vec<u8>) -> Incoming {
+            self.offer(vec![OutgoingItem {
+                kind: ItemKind::Text,
+                size: bytes.len() as u64,
+                source: Box::new(std::io::Cursor::new(bytes)),
+            }])
+            .await
+        }
+
+        async fn offer(&mut self, items: Vec<OutgoingItem>) -> Incoming {
+            let id = bounded(self.sender.send(&self.target, self.addr, items))
                 .await
                 .unwrap();
             let mut waiting = None;
             loop {
-                match self.events.recv().await.unwrap() {
+                match bounded(self.events.recv()).await.unwrap() {
                     TransferEvent::State {
                         transfer_id,
                         state: TransferState::Waiting,
                     } => waiting = Some(transfer_id),
                     TransferEvent::Incoming(request) => {
-                        assert_eq!(waiting, Some(request.offer.transfer_id));
+                        assert_eq!(waiting, Some(id));
+                        assert_eq!(request.offer.transfer_id, id);
                         return request;
                     }
                     _ => {}
@@ -320,23 +361,480 @@ mod tests {
             }
         }
 
+        async fn sender_terminal(&mut self, id: Uuid) -> TransferState {
+            loop {
+                if let TransferEvent::State { transfer_id, state } =
+                    bounded(self.sender_events.recv()).await.unwrap()
+                    && transfer_id == id
+                    && !matches!(
+                        state,
+                        TransferState::Connecting
+                            | TransferState::Waiting
+                            | TransferState::Sending { .. }
+                    )
+                {
+                    return state;
+                }
+            }
+        }
+
         async fn shutdown(self) {
-            self.sender.shutdown().await.unwrap();
-            self.receiver.shutdown().await.unwrap();
+            bounded(self.sender.shutdown()).await.unwrap();
+            bounded(Arc::into_inner(self.receiver).unwrap().shutdown())
+                .await
+                .unwrap();
         }
     }
 
-    async fn wait_record(snapshot: &Arc<Mutex<TransferSnapshot>>) -> TransferSnapshot {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            {
-                let current = snapshot.lock().unwrap().clone();
-                if current.records.len() == 1 {
-                    return current;
+    struct Queue {
+        tx: mpsc::UnboundedSender<Job>,
+        snapshot: Arc<Mutex<TransferSnapshot>>,
+        updates: mpsc::UnboundedReceiver<Update>,
+        driver: tokio::task::JoinHandle<()>,
+    }
+
+    impl Queue {
+        fn start(pair: &Pair) -> Self {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let (publish, updates) = mpsc::unbounded_channel();
+            let snapshot = Arc::new(Mutex::new(TransferSnapshot::default()));
+            let drive_snapshot = Arc::clone(&snapshot);
+            let service = Arc::clone(&pair.receiver);
+            let driver = tokio::spawn(async move {
+                drive(
+                    rx,
+                    &drive_snapshot,
+                    |_| async { unreachable!() },
+                    |update| {
+                        let _ = publish.send(update);
+                    },
+                    &mut Inbox::default(),
+                    || {},
+                    move |id| {
+                        let service = Arc::clone(&service);
+                        async move { service.cancel(id).await }
+                    },
+                )
+                .await;
+            });
+            Self {
+                tx,
+                snapshot,
+                updates,
+                driver,
+            }
+        }
+
+        fn incoming(&self, request: Incoming) -> Uuid {
+            let id = request.offer.transfer_id;
+            self.tx
+                .send(Job::Incoming(request, 1_000, Instant::now()))
+                .unwrap();
+            id
+        }
+
+        fn accept(&self, id: Uuid) -> oneshot::Receiver<Result<String, TransferError>> {
+            let (reply, result) = oneshot::channel();
+            self.tx.send(Job::AcceptText(id, reply)).unwrap();
+            result
+        }
+
+        async fn begin(
+            &self,
+            id: Uuid,
+            indices: Vec<u32>,
+        ) -> Result<Vec<OfferedFile>, TransferError> {
+            let (reply, result) = oneshot::channel();
+            self.tx.send(Job::Begin(id, indices, reply)).unwrap();
+            bounded(result).await.unwrap()
+        }
+
+        async fn finish(
+            &self,
+            id: Uuid,
+            items: std::io::Result<super::Prepared>,
+        ) -> Result<(), TransferError> {
+            let (reply, result) = oneshot::channel();
+            self.tx.send(Job::Finish(id, items, reply)).unwrap();
+            bounded(result).await.unwrap()
+        }
+
+        fn state(&self, transfer_id: Uuid, state: TransferState) {
+            self.tx
+                .send(Job::Event(TransferEvent::State { transfer_id, state }))
+                .unwrap();
+        }
+
+        // 暂扣 Core 终态，先把接收中与进度事件送进真实队列。
+        async fn hold_terminal(&self, pair: &mut Pair, id: Uuid) -> TransferState {
+            loop {
+                let event = bounded(pair.events.recv()).await.unwrap();
+                match event {
+                    TransferEvent::State { transfer_id, state } => {
+                        assert_eq!(transfer_id, id);
+                        if !matches!(state, TransferState::Receiving) {
+                            return state;
+                        }
+                        self.state(id, state);
+                    }
+                    TransferEvent::Progress { transfer_id, .. } => {
+                        assert_eq!(transfer_id, id);
+                        self.tx.send(Job::Event(event)).unwrap();
+                    }
+                    _ => panic!("意外的收件事件"),
                 }
             }
-            assert!(Instant::now() < deadline, "未登记入站记录");
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        async fn stop(self) {
+            self.tx.send(Job::Stop).unwrap();
+            bounded(self.driver).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn text_accept_checks_type_id_deadline_and_single_use() {
+        let mut pair = Pair::start().await;
+        let mut inbox = Inbox::default();
+        let mut snapshot = TransferSnapshot::default();
+        let arrived = Instant::now();
+        let deadline = arrived + Duration::from_secs(60);
+        let file = pair.offer_zero().await;
+        let file_id = file.offer.transfer_id;
+        assert!(inbox.accept(file, 1_000, arrived, &mut snapshot));
+        assert_eq!(
+            inbox.accept_text(file_id, arrived).unwrap_err(),
+            TransferError::InvalidText
+        );
+        assert_eq!(inbox.begin(file_id, &[0], arrived).unwrap().len(), 1);
+        assert_eq!(
+            inbox.accept_text(file_id, arrived).unwrap_err(),
+            TransferError::RequestExpired
+        );
+
+        let expired = pair.offer_text(vec![1]).await;
+        let expired_id = expired.offer.transfer_id;
+        assert!(inbox.accept(expired, 1_000, arrived, &mut snapshot));
+        assert_eq!(
+            inbox.accept_text(expired_id, deadline).unwrap_err(),
+            TransferError::RequestExpired
+        );
+        assert_eq!(
+            inbox.begin(expired_id, &[], deadline),
+            Err(TransferError::RequestExpired)
+        );
+
+        let valid = pair.offer_text(b"abc".to_vec()).await;
+        let id = valid.offer.transfer_id;
+        assert!(inbox.accept(valid, 1_000, arrived, &mut snapshot));
+        let mut duplicate = pair.offer_text(b"def".to_vec()).await;
+        let other_id = duplicate.offer.transfer_id;
+        Arc::get_mut(&mut duplicate.offer).unwrap().transfer_id = id;
+        assert!(!inbox.accept(duplicate, 2_000, arrived, &mut snapshot));
+        assert!(matches!(
+            pair.sender_terminal(other_id).await,
+            TransferState::Rejected(RejectReason::Declined)
+        ));
+        assert_eq!(
+            inbox.accept_text(other_id, arrived).unwrap_err(),
+            TransferError::RequestExpired
+        );
+        let body = inbox
+            .accept_text(id, deadline - Duration::from_millis(1))
+            .unwrap();
+        assert_eq!(
+            inbox
+                .accept_text(id, deadline - Duration::from_millis(1))
+                .unwrap_err(),
+            TransferError::RequestExpired
+        );
+        assert_eq!(bounded(body).await.unwrap().unwrap(), "abc");
+        drop(inbox);
+        pair.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn text_decline_and_legacy_rejection() {
+        let mut pair = Pair::start().await;
+        let queue = Queue::start(&pair);
+        let id = queue.incoming(pair.offer_text(vec![1]).await);
+        assert_eq!(
+            queue.begin(id, vec![0]).await,
+            Err(TransferError::InvalidIndex)
+        );
+        assert!(queue.snapshot.lock().unwrap().records[0].pending.is_some());
+        assert!(queue.begin(id, vec![]).await.unwrap().is_empty());
+        assert!(queue.snapshot.lock().unwrap().records[0].pending.is_none());
+        assert_eq!(
+            queue.begin(id, vec![]).await,
+            Err(TransferError::RequestExpired)
+        );
+        queue.state(id, queue.hold_terminal(&mut pair, id).await);
+        queue.stop().await;
+        assert!(matches!(
+            pair.sender_terminal(id).await,
+            TransferState::Rejected(RejectReason::Declined)
+        ));
+
+        let legacy = pair.offer_text(vec![2]).await;
+        let id = legacy.offer.transfer_id;
+        assert!(legacy.reject());
+        assert!(matches!(
+            pair.sender_terminal(id).await,
+            TransferState::Rejected(RejectReason::Declined)
+        ));
+        pair.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_manifests_are_declined_as_a_whole() {
+        let mut pair = Pair::start().await;
+        let mut inbox = Inbox::default();
+        let mut snapshot = TransferSnapshot::default();
+        let text = |size| OutgoingItem {
+            kind: ItemKind::Text,
+            size,
+            source: Box::new(tokio::io::empty()),
+        };
+        let file = OutgoingItem {
+            kind: ItemKind::File {
+                name: "file".into(),
+            },
+            size: 0,
+            source: Box::new(tokio::io::empty()),
+        };
+        for items in [
+            vec![],
+            vec![text(0)],
+            vec![text(1), text(1)],
+            vec![text(1), file],
+        ] {
+            let request = pair.offer(items).await;
+            let id = request.offer.transfer_id;
+            assert!(!inbox.accept(request, 1_000, Instant::now(), &mut snapshot));
+            assert!(snapshot.records.is_empty());
+            assert!(matches!(
+                pair.sender_terminal(id).await,
+                TransferState::Rejected(RejectReason::Declined)
+            ));
+        }
+        pair.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn split_utf8_interleaved_deliveries() {
+        let mut pair = Pair::start().await;
+        let mut queue = Queue::start(&pair);
+        let expected = " ".repeat(65_535) + "🙂\r\n";
+        let first = queue.incoming(pair.offer_text(expected.as_bytes().to_vec()).await);
+        let mut first_result = queue.accept(first);
+        for pending in [true, false] {
+            let Some(Update::Changed(snapshot)) = bounded(queue.updates.recv()).await else {
+                panic!("待确认状态未发布");
+            };
+            assert_eq!(snapshot.records[0].pending.is_some(), pending);
+            assert_eq!(snapshot.records[0].state, RecordState::Waiting);
+        }
+        let completed = queue.hold_terminal(&mut pair, first).await;
+        assert!(matches!(completed, TransferState::Completed));
+        assert_eq!(
+            bounded(accept_text(&queue.tx, first)).await,
+            Err(TransferError::RequestExpired)
+        );
+        assert!(matches!(
+            first_result.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            queue.snapshot.lock().unwrap().records[0].state,
+            RecordState::Receiving
+        );
+
+        let second = queue.incoming(pair.offer_text(b"second".to_vec()).await);
+        let (second_result, _) = tokio::join!(bounded(accept_text(&queue.tx, second)), async {
+            queue.state(second, queue.hold_terminal(&mut pair, second).await);
+        });
+        assert_eq!(second_result.unwrap(), "second");
+        assert!(matches!(
+            first_result.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        queue.state(first, completed);
+        assert!(bounded(first_result).await.unwrap().unwrap() == expected);
+        queue.state(first, TransferState::Completed);
+        assert_eq!(
+            bounded(accept_text(&queue.tx, first)).await,
+            Err(TransferError::RequestExpired)
+        );
+        let snapshot = queue.snapshot.lock().unwrap().clone();
+        assert!(
+            snapshot
+                .records
+                .iter()
+                .all(|r| r.state == RecordState::Completed && r.pending.is_none())
+        );
+        assert!(!serde_json::to_string(&snapshot).unwrap().contains("second"));
+        queue.stop().await;
+        pair.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn terminal_wins() {
+        let mut pair = Pair::start().await;
+        let queue = Queue::start(&pair);
+        for terminal in [
+            TransferState::Cancelled {
+                by: TransferSide::Sender,
+                reason: CancelReason::User,
+            },
+            TransferState::Failed(Failure::Io(std::io::Error::other("io"))),
+            TransferState::Rejected(RejectReason::Declined),
+        ] {
+            let id = queue.incoming(pair.offer_text(b"ready".to_vec()).await);
+            let mut result = queue.accept(id);
+            assert!(matches!(
+                queue.hold_terminal(&mut pair, id).await,
+                TransferState::Completed
+            ));
+            assert!(matches!(
+                result.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            queue.state(id, terminal);
+            assert_eq!(
+                bounded(result).await.unwrap(),
+                Err(TransferError::TextInterrupted)
+            );
+            queue.state(id, TransferState::Completed);
+        }
+        let snapshot = Arc::clone(&queue.snapshot);
+        queue.stop().await;
+        assert!(
+            snapshot
+                .lock()
+                .unwrap()
+                .records
+                .iter()
+                .all(|r| r.state.is_terminal() && r.state != RecordState::Completed)
+        );
+        pair.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_no_receipt() {
+        let mut pair = Pair::start().await;
+        let queue = Queue::start(&pair);
+        let id = queue.incoming(pair.offer_text(vec![0xff]).await);
+        let result = queue.accept(id);
+        let failed = queue.hold_terminal(&mut pair, id).await;
+        assert!(matches!(failed, TransferState::Failed(Failure::Storage(_))));
+        queue.state(id, failed);
+        assert_eq!(
+            bounded(result).await.unwrap(),
+            Err(TransferError::InvalidText)
+        );
+        let sender_state = pair.sender_terminal(id).await;
+        assert!(matches!(
+            sender_state,
+            TransferState::Failed(Failure::PeerStorage)
+        ));
+        queue.stop().await;
+        pair.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stop_and_channel_close_discard_ready_text() {
+        for stop in [true, false] {
+            let mut pair = Pair::start().await;
+            let queue = Queue::start(&pair);
+            let mut results = Vec::new();
+            for byte in [1, 2] {
+                let id = queue.incoming(pair.offer_text(vec![byte]).await);
+                results.push(queue.accept(id));
+                assert!(matches!(
+                    queue.hold_terminal(&mut pair, id).await,
+                    TransferState::Completed
+                ));
+            }
+            if stop {
+                queue.stop().await;
+            } else {
+                drop(queue.tx);
+                bounded(queue.driver).await.unwrap();
+            }
+            for result in results {
+                assert!(bounded(result).await.is_err());
+            }
+            pair.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn command_interrupted_if_queue_closes_before_or_after_submission() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let id = Uuid::new_v4();
+        let (pending, _) = tokio::join!(bounded(accept_text(&tx, id)), async {
+            drop(bounded(rx.recv()).await.unwrap());
+        });
+        assert_eq!(pending, Err(TransferError::TextInterrupted));
+        drop(rx);
+        assert_eq!(
+            bounded(accept_text(&tx, id)).await,
+            Err(TransferError::TextInterrupted)
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_during_text_receive_or_complete_without_body() {
+        for cancel in [true, false] {
+            let mut pair = Pair::start().await;
+            let queue = Queue::start(&pair);
+            // 仅给出第一帧，第二帧保持阻塞，确保真正执行到接收中。
+            let (mut writer, source) = tokio::io::duplex(65_536);
+            bounded(writer.write_all(&vec![b'a'; 65_536]))
+                .await
+                .unwrap();
+            let id = queue.incoming(
+                pair.offer(vec![OutgoingItem {
+                    kind: ItemKind::Text,
+                    size: 65_537,
+                    source: Box::new(source),
+                }])
+                .await,
+            );
+            let result = queue.accept(id);
+            for _ in 0..2 {
+                let event = bounded(pair.events.recv()).await.unwrap();
+                queue.tx.send(Job::Event(event)).unwrap();
+            }
+            assert_eq!(
+                bounded(accept_text(&queue.tx, id)).await,
+                Err(TransferError::RequestExpired)
+            );
+            assert_eq!(
+                queue.snapshot.lock().unwrap().records[0].transferred_bytes,
+                65_536
+            );
+            if cancel {
+                bounded(cancel_one(&queue.tx, id)).await.unwrap();
+                let terminal = queue.hold_terminal(&mut pair, id).await;
+                assert!(matches!(
+                    terminal,
+                    TransferState::Cancelled {
+                        by: TransferSide::Receiver,
+                        ..
+                    }
+                ));
+                queue.state(id, terminal);
+            } else {
+                queue.state(id, TransferState::Completed);
+            }
+            assert_eq!(
+                bounded(result).await.unwrap(),
+                Err(TransferError::TextInterrupted)
+            );
+            queue.stop().await;
+            pair.shutdown().await;
         }
     }
 
@@ -345,55 +843,28 @@ mod tests {
         let request = pair.offer_zero().await;
         let id = request.offer.transfer_id;
         let dir = tempfile::tempdir().unwrap();
-        let (tx, rx) = mpsc::unbounded_channel();
-        let snapshot = Arc::new(Mutex::new(TransferSnapshot::default()));
-        let drive_snapshot = Arc::clone(&snapshot);
-        let driver = tokio::spawn(async move {
-            let mut inbox = Inbox::default();
-            drive(
-                rx,
-                &drive_snapshot,
-                |_: crate::transfer::send::Batch| async { unreachable!() },
-                |_| {},
-                &mut inbox,
-                || {},
-                |_| std::future::ready(false),
-            )
-            .await;
-        });
-        tx.send(Job::Event(TransferEvent::State {
-            transfer_id: id,
-            state: TransferState::Waiting,
-        }))
-        .unwrap();
-        tx.send(Job::Incoming(request, 1_000, Instant::now()))
-            .unwrap();
-        wait_record(&snapshot).await;
-        let (reply, begun) = oneshot::channel();
-        tx.send(Job::Begin(id, vec![0], reply)).unwrap();
-        let files = begun.await.unwrap().unwrap();
-        let (dup_reply, duplicate) = oneshot::channel();
-        tx.send(Job::Begin(id, vec![0], dup_reply)).unwrap();
-        let duplicate = duplicate.await.unwrap();
+        let queue = Queue::start(&pair);
+        queue.state(id, TransferState::Waiting);
+        queue.incoming(request);
+        let files = queue.begin(id, vec![0]).await.unwrap();
+        let duplicate = queue.begin(id, vec![0]).await;
         let prepared = prepare(dir.path(), id, files, Cleanups::default());
-        tx.send(Job::Event(TransferEvent::State {
-            transfer_id: id,
-            state: terminal,
-        }))
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let (finish_reply, late_result) = oneshot::channel();
-        tx.send(Job::Finish(id, prepared, finish_reply)).unwrap();
-        let late_result = late_result.await.unwrap();
-        tx.send(Job::Stop).unwrap();
-        driver.await.unwrap();
-        let snapshot = snapshot.lock().unwrap().clone();
+        queue.state(id, terminal);
+        let late_result = queue.finish(id, prepared).await;
+        let snapshot = queue.snapshot.lock().unwrap().clone();
+        queue.stop().await;
         assert_eq!(snapshot.records.len(), 1);
         assert!(duplicate.is_err());
         assert_eq!(late_result.unwrap_err(), TransferError::RequestExpired);
         assert!(snapshot.records[0].pending.is_none());
         assert_eq!(snapshot.records[0].state, expected);
-        assert_eq!(snapshot.records[0].accepted_count, None);
+        assert!(matches!(
+            snapshot.records[0].content,
+            TransferContent::Files {
+                accepted_count: None,
+                ..
+            }
+        ));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         pair.shutdown().await;
     }
@@ -434,76 +905,32 @@ mod tests {
     #[tokio::test]
     async fn accepted_zero() {
         let mut pair = Pair::start().await;
-        let request = pair.offer_zero().await;
-        let id = request.offer.transfer_id;
+        let queue = Queue::start(&pair);
+        let id = queue.incoming(pair.offer_zero().await);
         let dir = tempfile::tempdir().unwrap();
-        let (tx, rx) = mpsc::unbounded_channel();
-        let snapshot = Arc::new(Mutex::new(TransferSnapshot::default()));
-        let drive_snapshot = Arc::clone(&snapshot);
-        let driver = tokio::spawn(async move {
-            let mut inbox = Inbox::default();
-            drive(
-                rx,
-                &drive_snapshot,
-                |_: crate::transfer::send::Batch| async { unreachable!() },
-                |_| {},
-                &mut inbox,
-                || {},
-                |_| std::future::ready(false),
-            )
-            .await;
-        });
-        tx.send(Job::Incoming(request, 1_000, Instant::now()))
-            .unwrap();
-        wait_record(&snapshot).await;
-        let (reply, begun) = oneshot::channel();
-        tx.send(Job::Begin(id, vec![0], reply)).unwrap();
-        let files = begun.await.unwrap().unwrap();
+        let files = queue.begin(id, vec![0]).await.unwrap();
         let prepared = prepare(dir.path(), id, files, Cleanups::default());
-        let (finish_reply, finished) = oneshot::channel();
-        tx.send(Job::Finish(id, prepared, finish_reply)).unwrap();
-        let result = finished.await.unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let remain = deadline.saturating_duration_since(Instant::now());
-            let event = tokio::time::timeout(remain, pair.events.recv())
-                .await
-                .expect("接收完成超时")
-                .expect("事件通道关闭");
-            let same = match &event {
-                TransferEvent::State { transfer_id, .. }
-                | TransferEvent::Progress { transfer_id, .. } => *transfer_id == id,
-                TransferEvent::Incoming(request) => request.offer.transfer_id == id,
-                _ => false,
-            };
-            if !same {
-                continue;
-            }
-            let done = matches!(
-                &event,
-                TransferEvent::State {
-                    transfer_id,
-                    state: TransferState::Completed
-                } if *transfer_id == id
-            );
-            tx.send(Job::Event(event)).unwrap();
-            if done {
-                break;
-            }
-        }
+        queue.finish(id, prepared).await.unwrap();
+        let terminal = queue.hold_terminal(&mut pair, id).await;
+        assert!(matches!(terminal, TransferState::Completed));
+        queue.state(id, terminal);
+        // 迟到的失败事件不能清除已经发布的文件路径。
+        queue.state(id, TransferState::Failed(Failure::Protocol));
         let (reveal_reply, revealed) = oneshot::channel();
-        tx.send(Job::Reveal(id, reveal_reply)).unwrap();
-        let path = revealed.await.unwrap();
-        let current = snapshot.lock().unwrap().clone();
-        tx.send(Job::Stop).unwrap();
-        driver.await.unwrap();
+        queue.tx.send(Job::Reveal(id, reveal_reply)).unwrap();
+        let path = bounded(revealed).await.unwrap();
+        let current = queue.snapshot.lock().unwrap().clone();
+        queue.stop().await;
         pair.shutdown().await;
-        assert_eq!(result, Ok(()));
         let r = &current.records[0];
-        assert_eq!(
-            (r.accepted_count, r.total_bytes, r.pending.is_none()),
-            (Some(1), 0, true)
-        );
+        assert!(matches!(
+            r.content,
+            TransferContent::Files {
+                accepted_count: Some(1),
+                ..
+            }
+        ));
+        assert_eq!((r.total_bytes, r.pending.is_none()), (0, true));
         assert_eq!(path, Some(dir.path().join("空.txt")));
     }
 
@@ -543,41 +970,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let blocked = dir.path().join("not-a-dir");
         std::fs::write(&blocked, b"x").unwrap();
-        let (tx, rx) = mpsc::unbounded_channel();
-        let snapshot = Arc::new(Mutex::new(TransferSnapshot::default()));
-        let drive_snapshot = Arc::clone(&snapshot);
-        let driver = tokio::spawn(async move {
-            let mut inbox = Inbox::default();
-            drive(
-                rx,
-                &drive_snapshot,
-                |_: crate::transfer::send::Batch| async { unreachable!() },
-                |_| {},
-                &mut inbox,
-                || {},
-                |_| std::future::ready(false),
-            )
-            .await;
-        });
-        tx.send(Job::Incoming(request, 1_000, Instant::now()))
-            .unwrap();
-        wait_record(&snapshot).await;
-        let (reply, begun) = oneshot::channel();
-        tx.send(Job::Begin(id, vec![0], reply)).unwrap();
-        let files = begun.await.unwrap().unwrap();
+        let queue = Queue::start(&pair);
+        queue.incoming(request);
+        let files = queue.begin(id, vec![0]).await.unwrap();
         let prepared = prepare(&blocked, id, files, Cleanups::default());
-        let (finish_reply, finished) = oneshot::channel();
-        tx.send(Job::Finish(id, prepared, finish_reply)).unwrap();
-        let result = finished.await.unwrap();
-        let current = snapshot.lock().unwrap().clone();
+        let result = queue.finish(id, prepared).await;
+        let current = queue.snapshot.lock().unwrap().clone();
         assert_eq!(result.unwrap_err(), TransferError::SaveFailed);
         assert!(current.records[0].pending.is_some());
-        assert_eq!(current.records[0].accepted_count, None);
-        let (reject_reply, rejected) = oneshot::channel();
-        tx.send(Job::Begin(id, vec![], reject_reply)).unwrap();
-        rejected.await.unwrap().unwrap();
-        tx.send(Job::Stop).unwrap();
-        driver.await.unwrap();
+        assert!(matches!(
+            current.records[0].content,
+            TransferContent::Files {
+                accepted_count: None,
+                ..
+            }
+        ));
+        // 下载目录不可用时仍能接收文本，等待文本终态也不阻塞文件答复。
+        let text_id = queue.incoming(pair.offer_text(b"ok".to_vec()).await);
+        let text = queue.accept(text_id);
+        let completed = queue.hold_terminal(&mut pair, text_id).await;
+        queue.begin(id, vec![]).await.unwrap();
+        queue.state(id, queue.hold_terminal(&mut pair, id).await);
+        queue.state(text_id, completed);
+        assert_eq!(bounded(text).await.unwrap().unwrap(), "ok");
+        assert_eq!(
+            queue.snapshot.lock().unwrap().records[0].state,
+            RecordState::Rejected {
+                reason: RejectReason::Declined
+            }
+        );
+        queue.stop().await;
         pair.shutdown().await;
     }
 

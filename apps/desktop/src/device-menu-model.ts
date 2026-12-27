@@ -9,9 +9,9 @@ export type DeviceMenuState = {
 };
 
 export type DeviceMenuItem = {
-  labelKey: "pick" | "retry" | CancelAction["labelKey"];
+  labelKey: "pick" | "editText" | "clipboard" | "retry" | CancelAction["labelKey"];
   disabled: boolean;
-} & ({ key: "send" } | { key: "cancel" | "retry"; ids: readonly string[] });
+} & ({ key: "send" | "text" | "clipboard" } | { key: "cancel" | "retry"; ids: readonly string[] });
 
 export type MenuPoint = { x: number; y: number };
 export type MenuSize = { width: number; height: number };
@@ -22,6 +22,8 @@ export function deviceMenuItems(deviceId: string, state: DeviceMenuState): Devic
   const cancelIds = cancel?.ids ?? [];
   return [
     { key: "send", labelKey: "pick", disabled: state.sending },
+    { key: "text", labelKey: "editText", disabled: state.sending },
+    { key: "clipboard", labelKey: "clipboard", disabled: state.sending },
     {
       key: "cancel",
       labelKey: cancel?.labelKey ?? "cancelSend",

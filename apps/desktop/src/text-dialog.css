@@ -1,0 +1,284 @@
+.app-tooltip {
+  position: fixed;
+  z-index: 30;
+  max-width: calc(100vw - 16px);
+  padding: 5px 9px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: #24262b;
+  color: white;
+  box-shadow: 0 2px 9px #1112;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+[data-theme="dark"] .app-tooltip {
+  background: #f2f2f2;
+  color: #252525;
+}
+.receive-toast[data-kind="copied"] {
+  color: var(--ink);
+}
+.receive-dialog.text-dialog {
+  --inset: 18px;
+  top: calc(var(--frame-top) + var(--title-height));
+  width: min(438px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - var(--frame-top) - var(--title-height) - 24px);
+  border-radius: 13px;
+  box-shadow: 0 15px 38px #0003;
+}
+.text-dialog::backdrop {
+  top: calc(var(--frame-top, 0px) + var(--title-height, 40px));
+}
+.text-dialog[data-os="mac"] {
+  border-radius: 16px;
+  box-shadow:
+    0 14px 44px #0003,
+    0 2px 8px #0001;
+}
+.receive-dialog.text-offer {
+  width: min(396px, calc(100vw - 24px));
+}
+.text-dialog.receive-dialog .dialog-head {
+  grid-template-columns: 38px minmax(0, 1fr) auto;
+  padding: var(--inset) var(--inset) 16px;
+}
+.text-dialog.receive-dialog .dialog-head .pin-marker {
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+}
+.text-dialog h2 {
+  font-size: 15px;
+  font-weight: 650;
+  outline: none;
+}
+.text-dialog .dialog-head p,
+.text-dialog .receive-meta {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.text-dialog .receive-countdown {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.receive-countdown svg {
+  width: 14px;
+  height: 14px;
+}
+.text-summary {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 11px;
+  padding: 13px 14px;
+  border-top: 1px solid var(--line);
+  font-weight: 550;
+}
+.text-summary svg {
+  width: 21px;
+  height: 21px;
+  color: var(--accent-ink);
+}
+.text-summary .size {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+}
+.text-foot {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 16px var(--inset);
+}
+.text-offer .text-foot {
+  padding: 15px 14px;
+}
+[data-os="win"] .text-foot {
+  padding-block: 13px;
+  border-top: 1px solid var(--line);
+  background: var(--sidebar);
+}
+[data-os="mac"] .text-summary {
+  border-bottom: 1px solid var(--line);
+  background: var(--window);
+}
+[data-os="mac"] .decline {
+  margin-right: auto;
+  border-color: transparent;
+  background: transparent;
+}
+.text-foot button:not(.icon-button) {
+  flex: none;
+  min-width: 62px;
+  height: 32px;
+  padding: 0 12px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.text-dialog .ghost-button:enabled:hover {
+  background: var(--hover);
+}
+.text-dialog button:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 2px;
+}
+.text-dialog[data-os="win"] button {
+  border-radius: 6px;
+}
+.text-viewer .copy-tool {
+  border: 1px solid var(--line);
+  background: var(--window);
+}
+.text-viewer .copy-tool:hover {
+  border-color: var(--selected-line);
+  background: var(--selected);
+  color: var(--accent-ink);
+}
+.text-viewer .copy-tool[data-copied="true"] {
+  border-color: #bddecf;
+  background: #e6f7ed;
+  color: #147146;
+}
+[data-theme="dark"] .text-viewer .copy-tool[data-copied="true"] {
+  border-color: #305d44;
+  background: #173928;
+  color: #91ebbb;
+}
+.text-hint,
+.text-viewer .receive-queue {
+  margin-right: auto;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.35;
+}
+.text-error {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  color: var(--danger);
+  font-size: 12px;
+}
+.text-error svg {
+  flex: none;
+}
+.text-viewer .receive-queue,
+.text-viewer .text-error,
+.text-editor .text-error {
+  margin: 0 var(--inset) 10px;
+}
+.text-editor textarea,
+.text-viewer .read-content {
+  flex: 0 1 auto;
+  margin: 0 var(--inset);
+  padding: 11px 13px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--window);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+}
+.text-editor textarea {
+  min-height: 0;
+  height: clamp(112px, 32vh, 180px);
+  resize: none;
+  background: var(--surface);
+  color: var(--ink);
+  caret-color: var(--accent-ink);
+}
+.text-editor textarea:focus {
+  border-color: var(--accent);
+  outline: none;
+  box-shadow: inset 0 -1px var(--accent);
+}
+.editor-size {
+  flex: none;
+  padding: 7px var(--inset) 1px;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: right;
+}
+.editor-size[data-over="true"] {
+  color: var(--danger);
+}
+.text-editor .text-foot button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.text-editor[data-os="win"] .text-foot {
+  margin-top: 15px;
+}
+.text-editor[data-os="win"] .text-foot button {
+  min-width: 75px;
+}
+.text-editor[data-os="mac"] .text-foot button {
+  min-width: 0;
+  height: 30px;
+}
+.text-viewer .read-content {
+  min-height: 115px;
+  max-height: 42vh;
+  tab-size: 4;
+  scrollbar-gutter: stable;
+}
+.text-viewer .read-content:focus-visible {
+  border-color: var(--selected-line);
+  outline: none;
+}
+.text-viewer[data-os="win"] .read-content {
+  margin-bottom: 15px;
+}
+.text-viewer .text-foot button:not(.icon-button) {
+  min-width: 76px;
+}
+@media (max-width: 440px) {
+  .receive-dialog.text-dialog {
+    --inset: 12px;
+  }
+  .text-dialog.receive-dialog .dialog-head {
+    grid-template-columns: 32px minmax(0, 1fr) auto;
+    gap: 8px;
+    padding-block: 14px;
+  }
+  .text-dialog.receive-dialog .dialog-head .pin-marker {
+    width: 32px;
+    height: 32px;
+  }
+  .text-dialog h2 {
+    font-size: 14px;
+  }
+  .text-dialog .dialog-head p,
+  .text-hint {
+    font-size: 11px;
+  }
+  .text-dialog .text-foot {
+    gap: 6px;
+    padding: 12px;
+  }
+  .editor-size {
+    padding-top: 8px;
+  }
+  .text-dialog.text-editor .text-foot button {
+    min-width: 0;
+    padding-inline: 9px;
+  }
+  .text-viewer .read-content {
+    min-height: 100px;
+    max-height: 39vh;
+  }
+}

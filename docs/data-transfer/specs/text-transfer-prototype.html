@@ -1,0 +1,1582 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<!-- 设计评审用离线原型。收发、复制和设备均为本页模拟。 -->
+<!--
+MIT License
+
+Copyright (c) 2020 Phosphor Icons
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>文本收发 · Local First 交互原型</title>
+<link rel="icon" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI1MTIiIGhlaWdodD0iNTEyIiB2aWV3Qm94PSIwIDAgNjQgNjQiPgogIDx0aXRsZT5Mb2NhbCBGaXJzdDwvdGl0bGU+CiAgPGRlZnM+CiAgICA8Y2xpcFBhdGggaWQ9InRpbGUiPjxyZWN0IHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgcng9IjE1IiAvPjwvY2xpcFBhdGg+CiAgPC9kZWZzPgogIDxyZWN0IHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgcng9IjE1IiBmaWxsPSIjZmZjMzVjIiAvPgogIDxnIGNsaXAtcGF0aD0idXJsKCN0aWxlKSI+CiAgICA8cGF0aCBkPSJNMTEgNDYuNWMuNS03IDUtMTEuNSAxMi0xMi41aDIwYzcgMSAxMS41IDUuNSAxMiAxMi41eiIgZmlsbD0iIzU2NmM4ZSIgLz4KICAgIDxyZWN0IHg9Ii0xIiB5PSI0NiIgd2lkdGg9IjY2IiBoZWlnaHQ9IjQuNiIgZmlsbD0iI2ZmZjBjZSIgLz4KICAgIDxnIGZpbGw9IiM1NjZjOGUiPgogICAgICA8cmVjdCB4PSIxNy41IiB5PSI0MCIgd2lkdGg9IjguNiIgaGVpZ2h0PSIxOCIgcng9IjQuMyIgLz4KICAgICAgPHJlY3QgeD0iMzYuNSIgeT0iNDAiIHdpZHRoPSI4LjYiIGhlaWdodD0iMTMuNSIgcng9IjQuMyIgLz4KICAgIDwvZz4KICAgIDxwYXRoIGQ9Ik0yMC42IDU1LjN2MS44TTIzIDU1LjN2MS44TTM5LjYgNTAuOHYxLjhNNDIgNTAuOHYxLjgiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmYzM1YyIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2Utd2lkdGg9IjEiIC8+CiAgICA8ZyB0cmFuc2Zvcm09InJvdGF0ZSgtNiAzMiAyNSkiPgogICAgICA8cGF0aCBkPSJNMTguNSAyMCAxOSA5LjVsNy41IDV6TTQ1LjUgMjAgNDUgOS41bC03LjUgNXoiIGZpbGw9IiM1NjZjOGUiIHN0cm9rZT0iIzU2NmM4ZSIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIgc3Ryb2tlLXdpZHRoPSI0IiAvPgogICAgICA8cGF0aCBkPSJNMTYgMjYuNWMwLTguNSA3LTEzLjUgMTYtMTMuNXMxNiA1IDE2IDEzLjVjMCA2LjUtNyAxMS0xNiAxMXMtMTYtNC41LTE2LTExeiIgZmlsbD0iIzU2NmM4ZSIgLz4KICAgICAgPGNpcmNsZSBjeD0iMjUuNSIgY3k9IjI1LjUiIHI9IjMuMyIgZmlsbD0iI2ZmYzM1YyIgLz4KICAgICAgPGNpcmNsZSBjeD0iMzguNSIgY3k9IjI1LjUiIHI9IjMuMyIgZmlsbD0iI2ZmYzM1YyIgLz4KICAgICAgPGNpcmNsZSBjeD0iMjUuNiIgY3k9IjI1LjciIHI9IjIuMiIgZmlsbD0iIzJhMWEwOCIgLz4KICAgICAgPGNpcmNsZSBjeD0iMzguNiIgY3k9IjI1LjciIHI9IjIuMiIgZmlsbD0iIzJhMWEwOCIgLz4KICAgICAgPGNpcmNsZSBjeD0iMjYuNCIgY3k9IjI0LjciIHI9Ii43IiBmaWxsPSIjZmZmIiAvPgogICAgICA8Y2lyY2xlIGN4PSIzOS40IiBjeT0iMjQuNyIgcj0iLjciIGZpbGw9IiNmZmYiIC8+CiAgICAgIDxwYXRoIGQ9Ik0zMC44IDMwLjJoMi40TDMyIDMxLjZ6IiBmaWxsPSIjZmZjMzVjIiBzdHJva2U9IiNmZmMzNWMiIHN0cm9rZS1saW5lam9pbj0icm91bmQiIHN0cm9rZS13aWR0aD0iLjciIC8+CiAgICAgIDxwYXRoIGQ9Ik0zMC42IDMzaDIuOHYxLjJhMS40IDEuNCAwIDAgMS0yLjggMHoiIGZpbGw9IiNmMjg3OWEiIC8+CiAgICAgIDxwYXRoIGQ9Ik0zMiAzMS43di42bTAgMHEtMS4xIDEtMi40LjRtMi40LS40cTEuMSAxIDIuNC40IiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmMzNWMiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLXdpZHRoPSIuOCIgLz4KICAgIDwvZz4KICA8L2c+Cjwvc3ZnPgo=">
+<style>
+
+.app {
+  --title-height: 40px;
+  --radar-header-height: 63px;
+  --frame-top: 0px;
+  --app-height: max(400px, 100cqh - var(--frame-top));
+  position: relative;
+  display: grid;
+  grid-template-rows: var(--title-height) minmax(0, 1fr);
+  min-width: 320px;
+  height: var(--app-height);
+  margin-top: var(--frame-top);
+  overflow: hidden;
+  background: var(--window);
+  color: var(--ink);
+  font:
+    14px / 1.5 "Segoe UI",
+    "Microsoft YaHei UI",
+    "PingFang SC",
+    sans-serif;
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --window: #fafafa;
+  --sidebar: #f5f5f5;
+  --surface: #fff;
+  --ink: #202020;
+  --muted: #606060;
+  --line: #dfdfdf;
+  --hover: #e8e8e8;
+  --accent: #f59e0b;
+  --on-accent: #422600;
+  --accent-ink: #8c4a03;
+  --selected: #fff0ce;
+  --selected-line: #eec370;
+  --ring: #f1d8ab;
+  --pulse: #eab452;
+  --danger: #9f3228;
+  --pin-shadow: 0 2px 7px #00000014;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --window: #121212;
+  --sidebar: #181818;
+  --surface: #202020;
+  --ink: #f5f5f5;
+  --muted: #b0b0b0;
+  --line: #343434;
+  --hover: #2e2e2e;
+  --accent: #ffc35c;
+  --on-accent: #512b08;
+  --accent-ink: #ffcf7b;
+  --selected: #523615;
+  --selected-line: #a8752e;
+  --ring: #5d4625;
+  --pulse: #b7803b;
+  --danger: #ffafa2;
+  --pin-shadow: 0 2px 7px #0003;
+}
+
+button {
+  transition:
+    background-color 150ms,
+    border-color 150ms,
+    color 150ms;
+}
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}
+.titlebar,
+.brand,
+.sidebar-header,
+.radar-header,
+.network {
+  display: flex;
+  align-items: center;
+}
+.titlebar {
+  padding-left: 16px;
+  box-shadow: inset 0 -1px var(--line);
+  background: var(--surface);
+  user-select: none;
+  /* WebView2 直接处理窗口拖动，其他环境由 Tauri 的拖动区域接管。 */
+
+}
+.titlebar[data-controls="macos"] {
+  /* 原生窗口按钮占 60px，左右各留 14px。 */
+  padding-left: 88px;
+}
+.titlebar[data-controls="pending"] {
+  padding-right: min(50vw, 12rem);
+}
+.titlebar[data-controls="dwm"] {
+  padding-right: var(--caption-width);
+}
+.titlebar > :not(.brand) {
+  app-region: no-drag;
+}
+.brand {
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.icon-button {
+  display: grid;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  place-items: center;
+  border-radius: 8px;
+}
+.icon-button:focus-visible {
+  outline-offset: 1px;
+}
+.icon-button > svg,
+.network > svg {
+  width: 18px;
+  height: 18px;
+}
+.settings-button {
+  margin-right: 12px;
+}
+.settings-button[aria-pressed="true"] {
+  background: var(--selected);
+  color: var(--accent-ink);
+}
+.retry,
+.radar-pages button {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.titlebar .icon-button:enabled:hover,
+.transfers-button[aria-expanded="true"],
+:is(.sidebar-toggle, .retry, .radar-pages button):enabled:hover {
+  background: var(--hover);
+}
+.window-controls {
+  display: flex;
+  align-self: stretch;
+}
+.window-button {
+  display: grid;
+  width: 46px;
+  place-items: center;
+  cursor: default;
+  outline-offset: -3px;
+}
+.window-button:hover {
+  background: var(--hover);
+}
+.window-close:hover {
+  background: #c42b1c;
+  color: #fff;
+}
+
+.workbench[hidden] {
+  display: none;
+}
+.workbench {
+  display: grid;
+  grid-template-columns: 208px minmax(0, 1fr);
+  min-height: 0;
+  transition: grid-template-columns 180ms ease-out;
+}
+.workbench[data-collapsed="true"] {
+  grid-template-columns: 52px minmax(0, 1fr);
+}
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  padding: 16px 10px;
+  border-right: 1px solid var(--line);
+  background: var(--sidebar);
+}
+.sidebar-header {
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.sidebar-header h2 {
+  line-height: 16px;
+  font-size: 13px;
+  font-weight: 650;
+}
+.count {
+  margin-inline-start: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+.sidebar-toggle {
+  color: var(--muted);
+}
+.sidebar-devices {
+  min-height: 0;
+  overflow: auto;
+}
+.device-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  padding: 2px;
+}
+.device-list > li {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.device-row {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  min-height: 54px;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 9px 10px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  text-align: left;
+}
+.row-action {
+  display: grid;
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  place-items: center;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+}
+.row-action:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.row-action:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+.device-row:hover {
+  background: var(--hover);
+}
+.device-row[aria-pressed="true"] {
+  border-color: var(--selected-line);
+  background: var(--selected);
+}
+.device-row:focus-visible {
+  outline-offset: -2px;
+}
+.device-row .device-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.row-text {
+  display: grid;
+  min-width: 0;
+  gap: 1px;
+}
+.row-status {
+  overflow: hidden;
+  color: var(--accent-ink);
+  font-size: 11px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.row-status[data-kind="waiting"],
+.row-status[data-kind="connecting"] {
+  color: var(--muted);
+}
+.row-status[data-kind="rejected"],
+.row-status[data-kind="failed"],
+.row-status[data-kind="cancelled"] {
+  color: var(--danger);
+}
+.row-status[data-tone="danger"],
+.pin-status[data-tone="danger"] {
+  color: var(--danger);
+}
+.row-status[data-tone="muted"],
+.pin-status[data-tone="muted"] {
+  color: var(--muted);
+}
+.row-bar {
+  position: absolute;
+  right: 9px;
+  bottom: 5px;
+  left: 39px;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--ring);
+  pointer-events: none;
+}
+.row-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 250ms linear;
+}
+.row-bar[data-indeterminate] > span {
+  width: 35%;
+  animation: slide 1.4s ease-in-out infinite;
+}
+@keyframes slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(290%);
+  }
+}
+.sidebar-empty {
+  padding: 7px 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.radar {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-width: 0;
+}
+.radar-header {
+  flex-wrap: wrap;
+  align-content: center;
+  gap: 8px;
+  min-height: var(--radar-header-height);
+  padding: 0 24px;
+}
+.send-wrap {
+  display: inline-flex;
+  margin-left: auto;
+}
+.send-button {
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.receive-dialog .send-button {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.send-button:disabled {
+  pointer-events: none;
+}
+.send-button:enabled:hover {
+  filter: brightness(1.06);
+}
+.send-error {
+  flex: 1 0 100%;
+  color: var(--danger);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.network {
+  color: var(--accent-ink);
+}
+[data-failed="true"] .network {
+  color: var(--danger);
+}
+.radar-plot {
+  --plot-height: calc(var(--app-height) - var(--title-height) - var(--radar-header-height));
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+.radar-field {
+  position: absolute;
+  grid-row: 1 / 2;
+  /* 保持雷达中心位置，空间不足时给下方提示让出本机标签的高度。 */
+  top: min(var(--plot-height) * 0.46, 100% - 76px);
+  left: 50%;
+  /* 雷达随绘图区高度缩放，空间足够时至少保留原型直径，窄屏和矮窗口优先保留边距。 */
+  width: min(76%, max(344px, var(--plot-height) * 0.8), var(--plot-height) - 64px);
+  transform: translate(-50%, -50%);
+}
+.radar-field::before {
+  display: block;
+  padding-top: 100%;
+  content: "";
+}
+.radar-field[data-paged="true"] {
+  top: 46%;
+}
+.peers {
+  position: absolute;
+  top: 50%;
+  width: 100%;
+  min-width: 0;
+  height: max(100%, 210px);
+  transform: translateY(-50%);
+}
+.rings {
+  position: absolute;
+  inset: 0;
+}
+.radar-ring,
+.pulse {
+  position: absolute;
+  border: 1px solid var(--ring);
+  border-radius: 50%;
+}
+.radar-ring:nth-child(1) {
+  inset: 0;
+}
+.radar-ring:nth-child(2) {
+  inset: 13%;
+}
+.radar-ring:nth-child(3) {
+  inset: 26%;
+}
+.radar-ring:nth-child(4) {
+  inset: 39%;
+}
+.pulse {
+  inset: 0;
+  border-color: var(--pulse);
+  animation: scan 5.5s ease-out infinite;
+}
+
+@keyframes scan {
+  0% {
+    opacity: 0;
+    transform: scale(0.2);
+  }
+  16% {
+    opacity: 0.7;
+  }
+  90%,
+  100% {
+    opacity: 0;
+    transform: scale(1.08);
+  }
+}
+.pin {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  display: grid;
+  width: max-content;
+  max-width: min(115px, 39%);
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+  gap: 6px;
+  transform: translate(-50%, -24px);
+  border-radius: 12px;
+  white-space: nowrap;
+}
+.peers .pin:nth-child(1) {
+  left: 13%;
+  top: 25%;
+}
+.peers .pin:nth-child(2) {
+  left: 88%;
+  top: 30%;
+}
+.peers .pin:nth-child(3) {
+  left: 77%;
+  top: 82%;
+}
+.peers .pin:nth-child(4) {
+  left: 16%;
+  top: 79%;
+}
+.peers .pin:nth-child(5) {
+  top: 11%;
+}
+.peers .pin:nth-child(6) {
+  left: 9%;
+  top: 49%;
+}
+.peers .pin:nth-child(7) {
+  left: 91%;
+  top: 49%;
+}
+.peers .pin:nth-child(8) {
+  top: 87%;
+}
+.peers[data-dense="true"] .pin:nth-child(1) {
+  left: 10%;
+  top: 15%;
+}
+.peers[data-dense="true"] .pin:nth-child(2) {
+  left: 90%;
+  top: 17%;
+}
+.peers[data-dense="true"] .pin:nth-child(3) {
+  left: 90%;
+  top: 83%;
+}
+.peers[data-dense="true"] .pin:nth-child(4) {
+  left: 10%;
+  top: 83%;
+}
+.pin-marker {
+  position: relative;
+  display: grid;
+  width: 48px;
+  height: 48px;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  background: var(--surface);
+  color: var(--accent-ink);
+  box-shadow: var(--pin-shadow);
+}
+.pin-ring {
+  position: absolute;
+  top: -8px;
+  left: -8px;
+  width: 64px;
+  height: 64px;
+  overflow: visible;
+  pointer-events: none;
+}
+.pin-ring path {
+  fill: none;
+  stroke-width: 3;
+  stroke-linecap: round;
+}
+.pin-ring .track {
+  stroke: var(--ring);
+}
+.pin-ring .value {
+  stroke: var(--accent);
+  transition: stroke-dasharray 250ms linear;
+}
+.pin-ring .waiting {
+  stroke: var(--accent);
+  stroke-dasharray: 5 6;
+  stroke-width: 2.5;
+  animation: march 0.9s linear infinite;
+}
+@keyframes march {
+  to {
+    stroke-dashoffset: -11;
+  }
+}
+.pin-badge {
+  position: absolute;
+  top: -9px;
+  right: -9px;
+  display: grid;
+  width: 20px;
+  height: 20px;
+  place-items: center;
+  border: 2px solid var(--window);
+  border-radius: 50%;
+  pointer-events: none;
+}
+.pin-badge.done {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.pin-badge.failed {
+  background: var(--danger);
+  color: var(--surface);
+}
+.pin-status {
+  max-width: 100%;
+  margin-top: -4px;
+  padding: 0 6px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--window);
+  color: var(--accent-ink);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+}
+.pin .device-name {
+  max-width: 100%;
+  overflow: hidden;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--window);
+  text-overflow: ellipsis;
+  font-size: 12px;
+  font-weight: 600;
+}
+.local .pin-marker {
+  border-color: transparent;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.peers :hover > .pin-marker {
+  border-color: var(--selected-line);
+}
+.pin[aria-pressed="true"] .pin-marker {
+  border-color: var(--accent);
+  background: var(--selected);
+}
+.pin[aria-pressed="true"] .device-name {
+  background: var(--selected);
+  color: var(--accent-ink);
+}
+.local {
+  z-index: 1;
+}
+.local-label {
+  margin-top: -7px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.device-icon {
+  display: block;
+  flex: 0 0 auto;
+  color: var(--accent-ink);
+}
+.pin-marker .device-icon {
+  width: 24px;
+  height: 24px;
+  color: inherit;
+}
+.radar-pages {
+  grid-row: 2;
+  display: flex;
+  align-items: center;
+  justify-self: center;
+  gap: 12px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.radar-pages button {
+  display: grid;
+  width: 28px;
+  height: 26px;
+  place-items: center;
+}
+.message {
+  grid-row: 2;
+  justify-self: center;
+  position: relative;
+  width: max-content;
+  max-width: min(365px, calc(100% - 24px));
+  display: flex;
+  flex-direction: column;
+  max-height: calc(var(--plot-height) - 156px);
+  margin-bottom: 16px;
+  padding: 10px 14px;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+  text-align: center;
+  font-size: 12px;
+}
+.message-detail {
+  overflow: auto;
+}
+.message p {
+  margin-top: 2px;
+  color: var(--muted);
+}
+[data-failed="true"] .message strong {
+  color: var(--danger);
+}
+.retry {
+  align-self: center;
+  margin-top: 9px;
+  padding: 4px 12px;
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+@container stage (max-width: 660px) {
+  .workbench {
+    grid-template-columns: 153px minmax(0, 1fr);
+  }
+  .radar-header {
+    padding: 0 12px;
+  }
+  .pin .device-name {
+    padding-inline: 4px;
+  }
+}
+@container stage (max-width: 500px) {
+  .titlebar {
+    padding-left: 12px;
+  }
+  .settings-button {
+    margin-right: 8px;
+  }
+  .window-button {
+    width: 36px;
+  }
+  .workbench {
+    grid-template-columns: 125px minmax(0, 1fr);
+    /* 缩到窄窗口时立即调整侧栏宽度，避免挤压扫描图。 */
+    transition: none;
+  }
+  .sidebar {
+    padding-inline: 8px;
+  }
+  .sidebar-header {
+    gap: 4px;
+  }
+  .device-list > li {
+    display: grid;
+    grid-template: 1fr 1fr / minmax(0, 1fr);
+    grid-auto-flow: column;
+  }
+  /* 单个操作与设备垂直居中，两个操作时在右侧上下排列。 */
+  .device-row,
+  .row-action:nth-child(2):last-child {
+    grid-row: 1 / -1;
+  }
+  .device-row {
+    gap: 4px;
+    padding: 6px 2px 10px;
+    font-size: 12px;
+  }
+  .device-row .device-icon {
+    width: 16px;
+    height: 16px;
+  }
+  .device-row .device-name {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .row-bar {
+    right: 4px;
+    bottom: 4px;
+    left: 22px;
+  }
+  .radar-field {
+    width: min(83%, 300px, var(--plot-height) - 64px);
+  }
+  .pin {
+    max-width: min(115px, 52%);
+  }
+  .peers[data-dense="true"] .pin {
+    max-width: 32%;
+  }
+  .peers[data-dense="true"] .pin-status {
+    max-width: 100%;
+    padding-inline: 2px;
+  }
+  .peers .pin:nth-child(1) {
+    left: 19%;
+    top: 15%;
+  }
+  .peers .pin:nth-child(2) {
+    left: 81%;
+    top: 15%;
+  }
+  .peers .pin:nth-child(3) {
+    left: 79%;
+    top: 89%;
+  }
+  .peers .pin:nth-child(4) {
+    left: 21%;
+    top: 89%;
+  }
+  .peers .pin:nth-child(3):last-child {
+    left: 66%;
+  }
+}
+@container stage (max-width: 420px) {
+  .titlebar:is([data-controls="pending"], [data-controls="dwm"]) .brand span {
+    display: none;
+  }
+}
+@container stage (max-width: 360px) {
+  .brand span {
+    display: none;
+  }
+}
+@container stage (max-width: 500px), (max-height: 470px) {
+  .pin {
+    gap: 3px;
+    transform: translate(-50%, -18px);
+  }
+  .pin-marker {
+    width: 36px;
+    height: 36px;
+    border-radius: 11px;
+  }
+  .pin-marker .device-icon {
+    width: 20px;
+    height: 20px;
+  }
+  .pin-ring {
+    top: -6px;
+    left: -6px;
+    width: 48px;
+    height: 48px;
+  }
+  .pin-status,
+  .row-status {
+    max-width: 100%;
+  }
+  .pin .device-name {
+    padding: 1px 3px;
+    font-size: 10px;
+  }
+  .local-label {
+    margin-top: -4px;
+  }
+}
+
+.device-menu {
+  position: fixed;
+  z-index: 5;
+  min-width: 176px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  padding: 4px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: 0 8px 24px #0002;
+  color: var(--ink);
+  font-size: 13px;
+}
+.device-menu-title {
+  padding: 4px 10px 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 11px;
+}
+.device-menu button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+.device-menu button svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+}
+.device-menu button:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+.device-menu button:focus-visible,
+.device-menu:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}
+.device-menu button:enabled:hover {
+  background: var(--hover);
+}
+
+*{box-sizing:border-box;margin:0}
+:root{font-family:"Segoe UI","Microsoft YaHei UI","PingFang SC",sans-serif;color:#252829;font-synthesis:none;background:#f4f5f6;line-height:1.5;--sub:#666a71;--border:#d8dbdf}
+body{min-height:100svh;background:radial-gradient(ellipse at 78% 20%,#fafbfc 0,#f3f4f6 70%);padding:clamp(16px,calc(12vh - 62px),78px) 30px 24px}
+button,input,textarea{font:inherit;color:inherit}
+button{background:none;border:0;padding:0;cursor:pointer;line-height:inherit}
+svg{width:1em;height:1em;fill:currentColor;display:block;flex-shrink:0}
+[hidden]{display:none!important}
+button:focus-visible{outline:2px solid #ac6400;outline-offset:3px}
+button:hover{transition:background 120ms,color 120ms}
+button:disabled{cursor:default}
+h1,h2,h3,p{margin:0}
+button, .nocopy{user-select:none}
+.shell{max-width:1116px;margin:0 auto}
+.intro,.align,.actions,.demo-tools,.lead,.variant-top,.button-strip,.preview-row,.flex,.top-buttons,.sample,.explain,.pair{display:flex;align-items:center}
+.intro{justify-content:space-between;margin-bottom:27px;gap:18px}
+.lead{gap:15px}
+.lead img{width:42px;height:42px}
+.lead small{display:block;color:#6c6f75;font-size:12px;font-weight:500;letter-spacing:.025em;margin-bottom:1px}
+h1{font-size:25px;letter-spacing:-.03em;line-height:1.35;font-weight:680}
+.top-buttons{gap:10px}
+.lab-btn,.tools-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;white-space:nowrap;font-size:13px;line-height:1;font-weight:500;border:1px solid var(--border);background:#fff;border-radius:9px;min-height:36px;padding:0 14px;box-shadow:0 1px 2px #13202e06}
+.lab-btn svg,.tools-btn svg{width:17px;height:17px}
+.lab-btn:hover,.tools-btn:hover{background:#eceef0}
+.lab-btn.dark{background:#26292d;color:white;border-color:#26292d}
+.lab-btn.dark:hover{background:#42454b}
+.layout{display:grid;grid-template-columns:274px minmax(0,800px);gap:42px;align-items:start}
+.proposals{min-width:0}
+.rail-head,.demo-tools{height:36px;display:flex;align-items:center;margin-bottom:11px}
+.rail-head{justify-content:space-between;color:#232527;font-size:15px;letter-spacing:.02em;font-weight:630}
+.rail-head small{font-weight:400;font-size:12px;color:var(--sub);letter-spacing:0}
+.variants{display:grid;gap:12px}
+.variant{width:100%;border:1px solid var(--border);background:#ffffffad;border-radius:13px;text-align:left;display:block;padding:15px 17px 17px;box-shadow:0 2px 3px #13202e03;position:relative;color:#272a2f}
+.variant:hover{background:white;border-color:#aeb3ba}
+.variant[aria-pressed=true]{background:#fffbf3;border-color:#d9850d;box-shadow:0 0 0 1px #d9850d, 0 3px 8px #d5840910}
+.variant-top{font-size:15px;font-weight:600;gap:10px}
+.letter{display:grid;place-items:center;width:23px;height:23px;border:1px solid #d9dade;border-radius:6px;font-size:13px;color:#62666e;background:#fff;font-weight:650}
+.variant[aria-pressed=true] .letter{color:#442300;background:#ffbd50;border-color:#ffbd50}
+.variant-top .rec{color:#935007;font-weight:500;font-size:11px;margin-left:-2px}
+.variant-top .pick{margin-left:auto;display:grid;place-items:center;border:1px solid var(--border);border-radius:50%;width:16px;height:16px}
+.variant[aria-pressed=true] .pick{border:5px solid #c67207}
+.variant-desc{display:block;color:#62656a;font-size:12px;line-height:1.6;margin-top:9px;white-space:normal}
+.preview-row{height:35px;margin-top:12px;gap:5px}
+.preview-row .button-strip{pointer-events:none;transform:scale(.93);transform-origin:left;--accent:#f59e0b;--on-accent:#422600;--ink:#242424;--surface:white;--line:#dcdcdc}
+.example{display:flex;gap:9px;color:#64686f;font-size:12px;line-height:1.8;padding:0 3px;margin-top:19px}
+.example svg{width:16px;height:16px;margin-top:3px}
+.demo{min-width:0}
+.demo-tools{gap:8px;justify-content:space-between}
+.demo-tools .align{gap:5px}
+.tools-btn{min-width:31px;border:0;box-shadow:none;background:transparent;padding:0 7px;min-height:31px;color:#64666a;font-size:12px}
+.tools-btn[aria-pressed=true]{background:#e8e9eb;color:#222}
+.tools-btn.only{padding:0}
+.role{display:flex;align-items:center;gap:8px;font-size:13px;color:#50545a}
+.role svg{height:17px;width:17px}
+.role strong{font-weight:600;color:#24272b}
+.role i{font-size:11px;font-style:normal;color:#767a82}
+.line{height:16px;width:1px;background:#d9dce1;margin:0 6px}
+.mat{width:100%;min-height:clamp(460px,calc(100vh - 226px),540px);display:grid;place-items:center;position:relative}
+#stage{width:100%;height:clamp(460px,calc(100vh - 226px),540px);container:stage / size;isolation:isolate;border-radius:11px;outline:1px solid #1b243324;box-shadow:0 17px 48px -19px #111b2d38,0 3px 7px -2px #111b2d16;overflow:hidden;background:white}
+.mat.narrow{background-image:radial-gradient(#d5d7d9 .8px,transparent .9px);background-size:14px 14px;border-radius:13px}
+.mat.narrow #stage{width:320px;height:400px}
+.flow{display:flex;align-items:flex-start;gap:12px;margin-top:21px;font-size:13px;color:#50545d;line-height:1.7;min-height:36px}
+.flow .hint{flex:1;display:flex;gap:9px;align-items:flex-start}
+.flow .hint svg{width:18px;height:18px;margin-top:2px;color:#8a5109}
+.flow .text-btn{display:flex;align-items:center;gap:5px;font-size:13px;color:#864803;font-weight:600;white-space:nowrap;min-height:24px}
+.text-btn:hover{text-decoration:underline}
+.flow .text-btn svg{width:15px;height:15px}
+.fail-sim{display:flex;gap:6px;font-size:12px;color:#555a5f;align-items:center;flex:none;min-height:24px;cursor:pointer}
+.fail-sim input{accent-color:#a45805}
+@media (max-width:1120px){body{padding-inline:20px}.layout{gap:24px;grid-template-columns:254px minmax(0,1fr)}.variant{padding-inline:14px}}
+@media (max-width:930px){
+body{padding:15px 20px 23px}.shell{max-width:800px}.intro{margin-bottom:18px}.layout{grid-template-columns:minmax(0,1fr);gap:12px}.rail-head{display:none}.variants{grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.variant{padding:11px 12px}.variant-top{font-size:13px;gap:7px}.variant-top .rec{display:none}.preview-row{margin-top:5px}.variant-desc{margin-top:5px}.example{display:none}.demo-tools{margin-bottom:8px}.flow{margin-top:15px}
+#stage,.mat{height:clamp(410px,calc(100svh - 330px),540px);min-height:0}.mat{height:auto}}
+@media (max-width:710px){
+.preview-row,.variant-desc,.variant-top .pick,.role i,.lab-btn span.wide{display:none}.variant{padding:9px 7px}.variant-top{justify-content:center}.intro{gap:4px}.lead{gap:10px}.lead img{width:34px;height:34px}.lead small{font-size:11px}h1{font-size:19px}.flow{flex-wrap:wrap;gap:8px}.flow .hint{flex:1 1 100%}.lab-btn{padding:0 10px;font-size:12px;gap:5px;min-height:33px}.top-buttons{gap:7px}
+#stage{height:clamp(400px,calc(100svh - 240px),540px)}}
+@media (max-width:520px){
+body{padding:14px 10px}.lead img{display:none}.lead small{font-size:10px}.variant-top{gap:4px;font-size:12px}.variant-top .letter{font-size:11px;width:auto;height:auto;display:block;background:transparent!important;color:inherit;border:0}.variant{border-radius:8px;padding-inline:0}.variants{gap:6px}.tools-btn .wide,.role span:not(.line),.role .line{display:none}.role{gap:5px}.demo-tools{height:28px}.lead h1{font-size:18px}}
+@media (prefers-reduced-motion:reduce){*,*:after,*:before{animation:none!important;transition:none!important}}
+
+.app{height:100%;--app-height:100cqh;--plot-height:calc(100cqh - 103px);--frame-top:0;--title-height:40px;font-weight:400}
+.app h2{font-size:13px}
+.app button{color:inherit}
+.app ul,.app fieldset{padding:0;border:0;margin:0;list-style:none}
+.app fieldset{min-width:0}
+.app .device-list{padding:2px}
+.app .device-row{width:100%}
+.app .device-icon{width:20px;height:20px}
+.app .pin-marker .device-icon{width:24px;height:24px}
+.app .brand img{width:24px;height:24px}
+.app .pin{background:none}
+.app .local{pointer-events:none}
+.app .workbench[data-collapsed=true] .sidebar-devices,.app .workbench[data-collapsed=true] h2{display:none}
+.app .radar-field{--plot-height:calc(100cqh - 103px)}
+.app .radar{grid-template-rows:63px minmax(0,1fr)}
+.app .window-button svg{width:13px;height:13px}
+.app .window-button{pointer-events:none}
+.app .titlebar .settings-button{margin-right:10px;margin-left:6px;pointer-events:none}
+.app .titlebar .transfers-button{margin-left:auto}
+.app .radar-header{position:relative}
+.app .radar-field .pin:focus-visible{outline-offset:2px}
+.app .send-wrap{position:relative}
+.button-strip{gap:6px;--border-round:8px;font-size:13px}
+.action-chip{height:32px;min-width:32px;padding:0 10px;display:inline-flex;align-items:center;justify-content:center;gap:6px;border-radius:var(--border-round);background:var(--surface);border:1px solid var(--line);white-space:nowrap;font-size:13px;font-weight:500;color:var(--ink)}
+.action-chip svg{height:17px;width:17px}
+.action-chip.amber{color:var(--on-accent);background:var(--accent);border-color:transparent}
+.action-chip .caret{width:13px;height:13px}
+.split{display:flex;align-items:center}
+.split .action-chip:first-child{border-radius:var(--border-round) 0 0 var(--border-round);padding-inline:10px 11px}
+.split .dropdown{padding:0;width:28px;min-width:auto;border-radius:0 var(--border-round) var(--border-round) 0;border-left:1px solid #5d300040}
+.split .action-chip:focus-visible{z-index:1}
+.action-chip:is(:hover,[aria-expanded=true]):not(.amber){background:var(--hover)}
+.action-chip.amber:hover,.action-chip.amber[aria-expanded=true]{filter:brightness(1.06)}
+.app .device-menu{position:absolute;z-index:8;min-width:200px;max-width:calc(100% - 16px);max-height:calc(100% - 24px);box-shadow:0 8px 24px #0002}
+.app .device-menu button{padding-block:8px;gap:10px}
+.app .device-menu button svg{width:17px;height:17px;flex-basis:17px}
+.device-menu hr{border:0;height:1px;background:var(--line);margin:4px}
+.app .device-menu button[disabled]{opacity:.38}
+.app .device-menu-title{font-size:12px;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.shade{position:absolute;inset:40px 0 0;display:grid;place-items:center;background:#0000002e;z-index:10}
+[data-theme=dark] .shade{background:#0008}
+.dialog{width:min(438px,calc(100% - 24px));max-height:calc(100cqh - 64px);display:flex;flex-direction:column;background:var(--surface);border:1px solid var(--line);box-shadow:0 15px 38px #0003;border-radius:13px;overflow:hidden;color:var(--ink)}
+.dialog .head{display:flex;gap:12px;padding:18px 18px 16px;flex-shrink:0;align-items:center}
+.dialog .head .pin-marker{width:38px;height:38px;box-shadow:none;flex:none;border-radius:11px;background:var(--selected);border-color:transparent;color:var(--accent-ink)}
+.dialog .head .pin-marker .device-icon{width:20px;height:20px}
+.dialog .head h3{font-size:15px;font-weight:650}
+.dialog .head p,.small{color:var(--muted);font-size:12px}
+.dialog .head p{margin-top:2px}
+.dialog .head .icon-button{color:var(--muted);margin-left:auto;align-self:flex-start}
+.dialog .head .icon-button:hover{background:var(--hover)}
+.dialog .body{min-height:0;padding:0 18px;overflow:auto}
+.dialog textarea,.read-content{resize:none;width:100%;border:1px solid var(--line);color:var(--ink);background:var(--window);border-radius:8px;display:block;line-height:1.65;padding:11px 13px;font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;user-select:text}
+.dialog textarea{height:clamp(112px,32cqh,180px);caret-color:var(--accent-ink);background:var(--surface)}
+.dialog textarea:focus{outline:none;border-color:var(--accent);box-shadow:inset 0 -1px var(--accent)}
+.dialog .read-content{min-height:88px;max-height:37cqh}
+.dialog .subline{display:flex;justify-content:flex-end;padding:7px 0 1px;font-size:12px;color:var(--muted)}
+.subline [data-over=true],.dialog .oops{color:var(--danger)}
+.dialog .oops{font-size:12px;margin:0 0 10px;display:flex;align-items:center;gap:5px}
+.dialog .foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:16px 18px;flex-shrink:0}
+.dialog .foot .small{display:flex;gap:6px;margin-right:auto;align-items:center}
+.dialog .foot button,.soft{font-size:13px;border:1px solid var(--line);background:var(--surface);border-radius:7px;height:32px;padding:0 12px;display:flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap}
+.dialog .foot button:hover,.soft:hover{background:var(--hover)}
+.dialog .foot button svg{width:16px;height:16px}
+.dialog .foot .primary{font-weight:600;background:var(--accent);border-color:transparent;color:var(--on-accent)}
+.dialog .foot .primary:hover{background:var(--accent);filter:brightness(1.05)}
+.dialog .foot .flat{margin-right:auto;border:0;background:none;padding-inline:9px}
+.dialog .foot .flat:hover{background:var(--hover)}
+.dialog.offer{width:min(396px,calc(100% - 24px))}
+.offer .body{display:flex;align-items:center;padding:13px 14px;gap:11px;border-block:1px solid var(--line);background:var(--window);margin:0 1px}
+.offer .body>svg{width:21px;height:21px;color:var(--accent-ink)}
+.offer .body>span{font-weight:550}
+.offer .body .bytes{margin-left:auto;font-size:13px;font-weight:400;color:var(--muted)}
+.offer .foot{padding:15px 14px}
+.dialog .head .ttl{display:flex;align-items:center;gap:4px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.dialog .head .ttl svg{height:14px;width:14px}
+.flash{display:flex;align-items:center;gap:8px;position:absolute;z-index:7;max-width:calc(100% - 20px);left:50%;bottom:18px;transform:translateX(-50%);background:#292a2e;color:#fff;border:1px solid #ffffff1a;border-radius:9px;font-size:13px;padding:10px 15px;box-shadow:0 3px 12px #0002;white-space:nowrap}
+.flash>svg{width:18px;height:18px;color:#ffbf53;flex:none}
+.flash button{font-size:12px;color:#ffcf7b;margin-left:5px;text-decoration:underline}
+.log{position:absolute;right:calc(min(190px,22cqw));top:42px;z-index:9;width:min(334px,calc(100% - 16px));border-radius:10px;border:1px solid var(--line);background:var(--surface);box-shadow:0 8px 26px #0002;font-size:13px}
+.log .flex{padding:10px 13px;gap:8px}
+.log .flex h3{font-size:14px}
+.log .flex .icon-button{margin-left:auto}
+.log .icon-button:hover{background:var(--hover)}
+.log p{padding:16px;text-align:center;color:var(--muted)}
+.log .entries{max-height:52cqh;overflow:auto}
+.log .entry{display:flex;align-items:center;gap:10px;padding:8px 12px;border-top:1px solid var(--line)}
+.log .entry>svg{width:19px;height:19px;color:var(--accent-ink)}
+.entry .mini{font-size:12px;color:var(--muted);display:block}
+.entry .far{margin-left:auto;color:var(--muted);font-size:12px}
+.entry .icon-button{width:24px;height:24px}
+.log footer{padding:10px 14px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
+@container stage (max-width:625px){
+.app .window-button{width:36px}
+.app .log{right:8px}
+.app .pin-marker .device-icon{width:20px;height:20px}
+}
+@container stage (max-width:500px){
+.app .action-chip{padding:0;width:32px;gap:0}
+.app .action-chip:not(.just-icon){gap:4px;padding:0 7px;width:auto}
+.app .inline .action-chip .label{display:none}
+.app .inline .action-chip{padding:0;width:32px;gap:0}
+.app .radar-header{padding-inline:9px}
+.app .device-row>.device-icon{width:16px;height:16px}
+.app .titlebar .window-button{width:27px}
+.app .split .dropdown{padding:0;width:26px}
+.app .brand span{display:none}
+.app .sidebar-header{gap:2px}
+}
+@container stage (max-width:389px){
+.dialog .foot{padding:13px 11px;gap:6px}
+.dialog .head{padding:14px 12px;gap:9px}
+.dialog .body{padding-inline:12px}
+.dialog .foot button{padding-inline:9px}
+.dialog .foot .small{display:none}
+.dialog.offer .foot button{font-size:12px;padding:0 8px}
+
+.dialog .head h3{font-size:14px}
+.dialog .head .pin-marker{width:32px;height:32px}
+.app .device-list{padding:0}
+.app .network svg{width:16px;height:16px}
+.app .flash{white-space:normal;width:max-content}
+.dialog .read-content{max-height:32cqh}
+}
+
+.sr-only{position:absolute;overflow:hidden;clip-path:inset(50%);width:1px;height:1px;white-space:nowrap}
+.os{display:flex;align-items:center;gap:1px;padding:3px;background:#e5e7ea;border-radius:10px;border:1px solid #dfe1e4}
+.os button{display:flex;align-items:center;gap:7px;justify-content:center;min-height:30px;padding-inline:14px;border-radius:7px;font-weight:500;color:#626670;font-size:13px}
+.os button svg{width:16px;height:16px}
+.os button[aria-pressed=true]{color:#161819;background:#fff;box-shadow:0 1px 4px #1217271a,0 1px 1px #1217270c}
+.os button[aria-pressed=false]:hover{color:#1d1e22;background:#ffffff66}
+.scenes{display:grid;gap:6px;border-radius:16px;background:#ffffffe6;padding:8px;border:1px solid #dcdee1;box-shadow:0 2px 5px #111a3104}
+.scene{display:flex;align-items:center;gap:12px;padding:14px 11px;border:1px solid transparent;border-radius:10px;text-align:left;color:#292c31}
+.scene:hover{background:#f2f3f5}
+.scene[aria-pressed=true]{border-color:#f6cf86;background:#fff4dd;color:#7d4300}
+.scene .mark{display:grid;place-items:center;width:34px;height:34px;border-radius:9px;color:#555a63;background:#f1f2f4;flex:none}
+.scene[aria-pressed=true] .mark{background:#ffe4af;color:#854702}
+.scene .mark svg{height:19px;width:19px}
+.scene b{font-size:14px;font-weight:600}
+.scene small{display:block;font-size:12px;margin-top:3px;color:#686b72}
+.scene[aria-pressed=true] small{color:#8a5817}
+.scene>svg{margin-left:auto;color:#878a91;font-size:14px}
+.scene[aria-pressed=true]>svg{color:#8e4c01}
+.scene:nth-child(3){position:relative;margin-top:11px}
+.scene:nth-child(3)::before{position:absolute;content:'';height:1px;background:#e1e2e4;left:6px;right:6px;top:-10px}
+.scene span:nth-child(2){flex:1}
+.app .traffic{display:none}
+.app[data-os=mac] .traffic{display:flex;width:60px;justify-content:space-between;margin-right:14px;align-items:center;flex:none}
+.app[data-os=mac] .traffic b{height:12px;width:12px;border:1px solid #00000010;border-radius:100%;background:#ff5f57}
+.app[data-os=mac] .traffic b:nth-child(2){background:#febc2e}
+.app[data-os=mac] .traffic b:nth-child(3){background:#28c840}
+.app[data-os=mac] .titlebar{padding-left:14px}
+.app[data-os=mac] .window-controls{display:none}
+.app[data-os=mac] .log{right:16px}
+.app[data-os=mac] .dialog{border-radius:16px;box-shadow:0 14px 44px #0003,0 2px 8px #0001}
+.app[data-os=mac] .shade{background:#00000022}
+.app[data-os=mac][data-theme=dark] .shade{background:#0007}
+.app[data-os=mac] .dialog .foot button{height:30px;border-radius:8px}
+.app[data-os=mac] .dialog .foot .flat{margin-right:auto}
+.app[data-os=win] .dialog .foot .flat{margin-right:0}
+.app[data-os=win] .dialog .foot{background:var(--sidebar);border-top:1px solid var(--line);padding-block:13px}
+.app[data-os=win] .dialog .foot button{border-radius:6px;min-width:75px}
+.app[data-os=win] .offer .foot button.flat{background:var(--surface);border:1px solid var(--line);min-width:62px}
+.app[data-os=win] .dialog .foot button.flat:hover{background:var(--hover)}
+.app[data-os=win] .offer .body{border-bottom:none; background:var(--surface)}
+.app[data-os=win] .dialog:not(.offer) .body{padding-bottom:15px}
+.app .dialog.received .foot .small{display:flex;color:var(--muted);line-height:1.35}
+.app .dialog.received .foot button{min-width:76px}
+.app .dialog.received .head .copy-tool{align-self:center;color:var(--ink);background:var(--window);border:1px solid var(--line);flex-shrink:0;margin-left:auto}
+.app .dialog.received .head .copy-tool:hover{color:var(--accent-ink);background:var(--selected);border-color:var(--selected-line)}
+.app .dialog.received .head .copy-tool.ok{color:#147146;background:#e6f7ed;border-color:#bddecf}
+.app[data-theme=dark] .dialog.received .head .copy-tool.ok{color:#91ebbb;background:#173928;border-color:#305d44}
+.app .dialog.received .read-content{min-height:115px;max-height:42cqh;scrollbar-gutter:stable}
+.app .dialog.received .read-content:focus-visible{outline:none;border-color:var(--selected-line)}
+.app .dialog .foot,.app .dialog .head,.app .dialog .body{flex-shrink:0}
+.app .dialog .body{flex-shrink:1}
+.app .offer .foot{gap:8px}
+.app .offer .foot button.flat{padding-inline:12px}
+.app .app-tooltip{position:absolute;z-index:30;pointer-events:none;border-radius:6px;background:#24262b;box-shadow:0 2px 9px #1112;padding:5px 9px;color:white;font-size:12px;font-weight:400;line-height:1.5;white-space:nowrap;max-width:calc(100% - 16px);overflow:hidden;text-overflow:ellipsis}
+.app[data-theme=dark] .app-tooltip{background:#f2f2f2;color:#252525}
+.app .button-strip{gap:8px}
+.app .button-strip .action-chip{display:grid;place-items:center;flex:none;border-radius:8px;gap:0;width:32px;min-width:32px;height:32px;padding:0}
+.app .button-strip .action-chip svg{width:18px;height:18px}
+.app .button-strip .action-chip.amber{color:var(--on-accent)}
+.app .button-strip .action-chip:not(.amber):hover{color:var(--accent-ink);background:var(--selected);border-color:var(--selected-line)}
+.app .button-strip .action-chip:focus-visible{outline-offset:1px}
+.app .dialog .head{gap:10px}
+.app .dialog .foot .small{font-size:12px}
+.app .dialog .oops{margin-bottom:10px}
+.app .dialog .head p{overflow-wrap:anywhere}
+.app .dialog .read-content{tab-size:4}
+@container stage (max-width:389px){
+.app .dialog .foot{gap:6px;padding:12px}
+.app .dialog .foot button,.app[data-os=win] .dialog.offer .foot button,.app[data-os=win] .dialog.offer .foot button.flat{padding-inline:9px;min-width:0}
+.app .dialog.offer .foot button{padding-inline:10px;height:33px}
+.app .dialog .foot .small{font-size:11px}
+.app .dialog .read-content{min-height:100px;max-height:39cqh}
+.app .dialog .head{gap:8px}
+.app .dialog .head p{font-size:11px}
+.app .dialog.received .head .copy-tool{height:32px;width:32px}
+.app .dialog.received .head .copy-tool svg{width:18px;height:18px}
+.app .dialog .subline{padding-top:8px}
+.app .inline{gap:6px}
+}
+@media (max-width:930px){
+.scenes{grid-template-columns:repeat(5,minmax(0,1fr));padding:5px;border-radius:12px;gap:4px}
+.scene{min-width:0;flex-direction:row;justify-content:center;gap:5px;white-space:nowrap;padding:8px 0;border-radius:8px}
+.scene b{font-size:13px}.scene small,.scene>svg,.scene:nth-child(3)::before{display:none}
+.scene:nth-child(3){margin-top:0}
+.scene .mark{height:18px;width:18px}.scene .mark svg{width:17px;height:17px}.scene .mark,.scene[aria-pressed=true] .mark{background:transparent}
+.scene span:nth-child(2){flex:none}
+#stage{height:clamp(410px,calc(100svh - 270px),540px)}
+}
+@media (max-width:610px){.os button{padding-inline:9px;gap:4px;font-size:12px}.os button svg{display:none}.scene{flex-direction:column;padding:7px 0 5px}.scene b{font-size:12px}.scene .mark{width:20px;height:20px}.scene .mark svg{height:18px;width:18px}}
+@media (max-width:435px){.os button{padding-inline:6px;font-size:11px;min-height:26px}.lead small{display:none}.os{padding:2px}.top-buttons{gap:5px}.lab-btn{padding:0 7px;min-height:31px}.scenes{gap:2px}.scene b{font-size:11px}.flow{font-size:12px}}
+
+.app .dialog.offer:focus{outline:none}
+.app[data-os] .dialog.offer .foot button.receive-action{width:32px;height:32px;min-width:32px;flex:0 0 32px;padding:0;display:grid;place-items:center;gap:0}
+.app[data-os] .dialog.offer .foot button.receive-action svg{display:block;width:18px;height:18px}
+.app .dialog.offer .foot button.receive-action:focus-visible{outline:2px solid var(--accent-ink);outline-offset:2px}
+
+</style>
+</head><body>
+<svg aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden"><symbol id="i-PaperPlaneTilt" viewBox="0 0 256 256" fill="currentColor"><path d="M227.32,28.68a16,16,0,0,0-15.66-4.08l-.15,0L19.57,82.84a16,16,0,0,0-2.49,29.8L102,154l41.3,84.87A15.86,15.86,0,0,0,157.74,248q.69,0,1.38-.06a15.88,15.88,0,0,0,14-11.51l58.2-191.94c0-.05,0-.1,0-.15A16,16,0,0,0,227.32,28.68ZM157.83,231.85l-.05.14,0-.07-40.06-82.3,48-48a8,8,0,0,0-11.31-11.31l-48,48L24.08,98.25l-.07,0,.14,0L216,40Z"></path></symbol><symbol id="i-CaretDown" viewBox="0 0 256 256" fill="currentColor"><path d="M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80A8,8,0,0,1,53.66,90.34L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z"></path></symbol><symbol id="i-ClipboardText" viewBox="0 0 256 256" fill="currentColor"><path d="M168,152a8,8,0,0,1-8,8H96a8,8,0,0,1,0-16h64A8,8,0,0,1,168,152Zm-8-40H96a8,8,0,0,0,0,16h64a8,8,0,0,0,0-16Zm56-64V216a16,16,0,0,1-16,16H56a16,16,0,0,1-16-16V48A16,16,0,0,1,56,32H92.26a47.92,47.92,0,0,1,71.48,0H200A16,16,0,0,1,216,48ZM96,64h64a32,32,0,0,0-64,0ZM200,48H173.25A47.93,47.93,0,0,1,176,64v8a8,8,0,0,1-8,8H88a8,8,0,0,1-8-8V64a47.93,47.93,0,0,1,2.75-16H56V216H200Z"></path></symbol><symbol id="i-TextT" viewBox="0 0 256 256" fill="currentColor"><path d="M208,56V88a8,8,0,0,1-16,0V64H136V192h24a8,8,0,0,1,0,16H96a8,8,0,0,1,0-16h24V64H64V88a8,8,0,0,1-16,0V56a8,8,0,0,1,8-8H200A8,8,0,0,1,208,56Z"></path></symbol><symbol id="i-FolderOpen" viewBox="0 0 256 256" fill="currentColor"><path d="M245,110.64A16,16,0,0,0,232,104H216V88a16,16,0,0,0-16-16H130.67L102.94,51.2a16.14,16.14,0,0,0-9.6-3.2H40A16,16,0,0,0,24,64V208h0a8,8,0,0,0,8,8H211.1a8,8,0,0,0,7.59-5.47l28.49-85.47A16.05,16.05,0,0,0,245,110.64ZM93.34,64,123.2,86.4A8,8,0,0,0,128,88h72v16H69.77a16,16,0,0,0-15.18,10.94L40,158.7V64Zm112,136H43.1l26.67-80H232Z"></path></symbol><symbol id="i-Files" viewBox="0 0 256 256" fill="currentColor"><path d="M213.66,66.34l-40-40A8,8,0,0,0,168,24H88A16,16,0,0,0,72,40V56H56A16,16,0,0,0,40,72V216a16,16,0,0,0,16,16H168a16,16,0,0,0,16-16V200h16a16,16,0,0,0,16-16V72A8,8,0,0,0,213.66,66.34ZM168,216H56V72h76.69L168,107.31v84.53c0,.06,0,.11,0,.16s0,.1,0,.16V216Zm32-32H184V104a8,8,0,0,0-2.34-5.66l-40-40A8,8,0,0,0,136,56H88V40h76.69L200,75.31Zm-56-32a8,8,0,0,1-8,8H88a8,8,0,0,1,0-16h48A8,8,0,0,1,144,152Zm0,32a8,8,0,0,1-8,8H88a8,8,0,0,1,0-16h48A8,8,0,0,1,144,184Z"></path></symbol><symbol id="i-ArrowsLeftRight" viewBox="0 0 256 256" fill="currentColor"><path d="M213.66,181.66l-32,32a8,8,0,0,1-11.32-11.32L188.69,184H48a8,8,0,0,1,0-16H188.69l-18.35-18.34a8,8,0,0,1,11.32-11.32l32,32A8,8,0,0,1,213.66,181.66Zm-139.32-64a8,8,0,0,0,11.32-11.32L67.31,88H208a8,8,0,0,0,0-16H67.31L85.66,53.66A8,8,0,0,0,74.34,42.34l-32,32a8,8,0,0,0,0,11.32Z"></path></symbol><symbol id="i-Gear" viewBox="0 0 256 256" fill="currentColor"><path d="M128,80a48,48,0,1,0,48,48A48.05,48.05,0,0,0,128,80Zm0,80a32,32,0,1,1,32-32A32,32,0,0,1,128,160Zm88-29.84q.06-2.16,0-4.32l14.92-18.64a8,8,0,0,0,1.48-7.06,107.21,107.21,0,0,0-10.88-26.25,8,8,0,0,0-6-3.93l-23.72-2.64q-1.48-1.56-3-3L186,40.54a8,8,0,0,0-3.94-6,107.71,107.71,0,0,0-26.25-10.87,8,8,0,0,0-7.06,1.49L130.16,40Q128,40,125.84,40L107.2,25.11a8,8,0,0,0-7.06-1.48A107.6,107.6,0,0,0,73.89,34.51a8,8,0,0,0-3.93,6L67.32,64.27q-1.56,1.49-3,3L40.54,70a8,8,0,0,0-6,3.94,107.71,107.71,0,0,0-10.87,26.25,8,8,0,0,0,1.49,7.06L40,125.84Q40,128,40,130.16L25.11,148.8a8,8,0,0,0-1.48,7.06,107.21,107.21,0,0,0,10.88,26.25,8,8,0,0,0,6,3.93l23.72,2.64q1.49,1.56,3,3L70,215.46a8,8,0,0,0,3.94,6,107.71,107.71,0,0,0,26.25,10.87,8,8,0,0,0,7.06-1.49L125.84,216q2.16.06,4.32,0l18.64,14.92a8,8,0,0,0,7.06,1.48,107.21,107.21,0,0,0,26.25-10.88,8,8,0,0,0,3.93-6l2.64-23.72q1.56-1.48,3-3L215.46,186a8,8,0,0,0,6-3.94,107.71,107.71,0,0,0,10.87-26.25,8,8,0,0,0-1.49-7.06Zm-16.1-6.5a73.93,73.93,0,0,1,0,8.68,8,8,0,0,0,1.74,5.48l14.19,17.73a91.57,91.57,0,0,1-6.23,15L187,173.11a8,8,0,0,0-5.1,2.64,74.11,74.11,0,0,1-6.14,6.14,8,8,0,0,0-2.64,5.1l-2.51,22.58a91.32,91.32,0,0,1-15,6.23l-17.74-14.19a8,8,0,0,0-5-1.75h-.48a73.93,73.93,0,0,1-8.68,0,8,8,0,0,0-5.48,1.74L100.45,215.8a91.57,91.57,0,0,1-15-6.23L82.89,187a8,8,0,0,0-2.64-5.1,74.11,74.11,0,0,1-6.14-6.14,8,8,0,0,0-5.1-2.64L46.43,170.6a91.32,91.32,0,0,1-6.23-15l14.19-17.74a8,8,0,0,0,1.74-5.48,73.93,73.93,0,0,1,0-8.68,8,8,0,0,0-1.74-5.48L40.2,100.45a91.57,91.57,0,0,1,6.23-15L69,82.89a8,8,0,0,0,5.1-2.64,74.11,74.11,0,0,1,6.14-6.14A8,8,0,0,0,82.89,69L85.4,46.43a91.32,91.32,0,0,1,15-6.23l17.74,14.19a8,8,0,0,0,5.48,1.74,73.93,73.93,0,0,1,8.68,0,8,8,0,0,0,5.48-1.74L155.55,40.2a91.57,91.57,0,0,1,15,6.23L173.11,69a8,8,0,0,0,2.64,5.1,74.11,74.11,0,0,1,6.14,6.14,8,8,0,0,0,5.1,2.64l22.58,2.51a91.32,91.32,0,0,1,6.23,15l-14.19,17.74A8,8,0,0,0,199.87,123.66Z"></path></symbol><symbol id="i-Sidebar" viewBox="0 0 256 256" fill="currentColor"><path d="M216,40H40A16,16,0,0,0,24,56V200a16,16,0,0,0,16,16H216a16,16,0,0,0,16-16V56A16,16,0,0,0,216,40ZM40,152H56a8,8,0,0,0,0-16H40V120H56a8,8,0,0,0,0-16H40V88H56a8,8,0,0,0,0-16H40V56H80V200H40Zm176,48H96V56H216V200Z"></path></symbol><symbol id="i-LinuxLogo" viewBox="0 0 256 256" fill="currentColor"><path d="M161.22,209.74a4,4,0,0,1-3.31,6.26H98.1a4,4,0,0,1-3.31-6.26,40,40,0,0,1,66.43,0Zm68.93,3.37a8.29,8.29,0,0,1-6.43,2.89H184.56a4,4,0,0,1-3.76-2.65,56,56,0,0,0-105.59,0A4,4,0,0,1,71.45,216H32.23a8.2,8.2,0,0,1-6.42-2.93A8,8,0,0,1,25.75,203c.06-.07,7.64-9.78,15.12-28.72C47.77,156.8,56,127.64,56,88a72,72,0,0,1,144,0c0,39.64,8.23,68.8,15.13,86.28,7.48,18.94,15.06,28.65,15.13,28.74A8,8,0,0,1,230.15,213.11ZM88,100a12,12,0,1,0,12-12A12,12,0,0,0,88,100Zm79.16,32.42a8,8,0,0,0-10.73-3.58L128,143.06,99.58,128.84a8,8,0,0,0-7.15,14.32l32,16a8,8,0,0,0,7.15,0l32-16A8,8,0,0,0,167.16,132.42ZM168,100a12,12,0,1,0-12,12A12,12,0,0,0,168,100Z"></path></symbol><symbol id="i-AppleLogo" viewBox="0 0 256 256" fill="currentColor"><path d="M128.23,30A40,40,0,0,1,167,0h1a8,8,0,0,1,0,16h-1a24,24,0,0,0-23.24,18,8,8,0,1,1-15.5-4ZM223.3,169.59a8.07,8.07,0,0,0-2.8-3.4C203.53,154.53,200,134.64,200,120c0-17.67,13.47-33.06,21.5-40.67a8,8,0,0,0,0-11.62C208.82,55.74,187.82,48,168,48a72.23,72.23,0,0,0-40,12.13,71.56,71.56,0,0,0-90.71,9.09A74.63,74.63,0,0,0,16,123.4a127,127,0,0,0,40.14,89.73A39.8,39.8,0,0,0,83.59,224h87.68a39.84,39.84,0,0,0,29.12-12.57,125,125,0,0,0,17.82-24.6C225.23,174,224.33,172,223.3,169.59Z"></path></symbol><symbol id="i-WindowsLogo" viewBox="0 0 256 256" fill="currentColor"><path d="M104,144v51.64a8,8,0,0,1-8,8,8.54,8.54,0,0,1-1.43-.13l-64-11.64A8,8,0,0,1,24,184V144a8,8,0,0,1,8-8H96A8,8,0,0,1,104,144Zm-2.87-89.78a8,8,0,0,0-6.56-1.73l-64,11.64A8,8,0,0,0,24,72v40a8,8,0,0,0,8,8H96a8,8,0,0,0,8-8V60.36A8,8,0,0,0,101.13,54.22ZM208,136H128a8,8,0,0,0-8,8v57.45a8,8,0,0,0,6.57,7.88l80,14.54A7.61,7.61,0,0,0,208,224a8,8,0,0,0,8-8V144A8,8,0,0,0,208,136Zm5.13-102.14a8,8,0,0,0-6.56-1.73l-80,14.55A8,8,0,0,0,120,54.55V112a8,8,0,0,0,8,8h80a8,8,0,0,0,8-8V40A8,8,0,0,0,213.13,33.86Z"></path></symbol><symbol id="i-Broadcast" viewBox="0 0 256 256" fill="currentColor"><path d="M128,88a40,40,0,1,0,40,40A40,40,0,0,0,128,88Zm0,64a24,24,0,1,1,24-24A24,24,0,0,1,128,152Zm73.71,7.14a80,80,0,0,1-14.08,22.2,8,8,0,0,1-11.92-10.67,63.95,63.95,0,0,0,0-85.33,8,8,0,1,1,11.92-10.67,80.08,80.08,0,0,1,14.08,84.47ZM69,103.09a64,64,0,0,0,11.26,67.58,8,8,0,0,1-11.92,10.67,79.93,79.93,0,0,1,0-106.67A8,8,0,1,1,80.29,85.34,63.77,63.77,0,0,0,69,103.09ZM248,128a119.58,119.58,0,0,1-34.29,84,8,8,0,1,1-11.42-11.2,103.9,103.9,0,0,0,0-145.56A8,8,0,1,1,213.71,44,119.58,119.58,0,0,1,248,128ZM53.71,200.78A8,8,0,1,1,42.29,212a119.87,119.87,0,0,1,0-168,8,8,0,1,1,11.42,11.2,103.9,103.9,0,0,0,0,145.56Z"></path></symbol><symbol id="i-Minus" viewBox="0 0 256 256" fill="currentColor"><path d="M224,128a8,8,0,0,1-8,8H40a8,8,0,0,1,0-16H216A8,8,0,0,1,224,128Z"></path></symbol><symbol id="i-Square" viewBox="0 0 256 256" fill="currentColor"><path d="M208,32H48A16,16,0,0,0,32,48V208a16,16,0,0,0,16,16H208a16,16,0,0,0,16-16V48A16,16,0,0,0,208,32Zm0,176H48V48H208V208Z"></path></symbol><symbol id="i-X" viewBox="0 0 256 256" fill="currentColor"><path d="M205.66,194.34a8,8,0,0,1-11.32,11.32L128,139.31,61.66,205.66a8,8,0,0,1-11.32-11.32L116.69,128,50.34,61.66A8,8,0,0,1,61.66,50.34L128,116.69l66.34-66.35a8,8,0,0,1,11.32,11.32L139.31,128Z"></path></symbol><symbol id="i-PencilSimple" viewBox="0 0 256 256" fill="currentColor"><path d="M227.31,73.37,182.63,28.68a16,16,0,0,0-22.63,0L36.69,152A15.86,15.86,0,0,0,32,163.31V208a16,16,0,0,0,16,16H92.69A15.86,15.86,0,0,0,104,219.31L227.31,96a16,16,0,0,0,0-22.63ZM92.69,208H48V163.31l88-88L180.69,120ZM192,108.68,147.31,64l24-24L216,84.68Z"></path></symbol><symbol id="i-ArrowRight" viewBox="0 0 256 256" fill="currentColor"><path d="M221.66,133.66l-72,72a8,8,0,0,1-11.32-11.32L196.69,136H40a8,8,0,0,1,0-16H196.69L138.34,61.66a8,8,0,0,1,11.32-11.32l72,72A8,8,0,0,1,221.66,133.66Z"></path></symbol><symbol id="i-ArrowLeft" viewBox="0 0 256 256" fill="currentColor"><path d="M224,128a8,8,0,0,1-8,8H59.31l58.35,58.34a8,8,0,0,1-11.32,11.32l-72-72a8,8,0,0,1,0-11.32l72-72a8,8,0,0,1,11.32,11.32L59.31,120H216A8,8,0,0,1,224,128Z"></path></symbol><symbol id="i-ArrowDown" viewBox="0 0 256 256" fill="currentColor"><path d="M205.66,149.66l-72,72a8,8,0,0,1-11.32,0l-72-72a8,8,0,0,1,11.32-11.32L120,196.69V40a8,8,0,0,1,16,0V196.69l58.34-58.35a8,8,0,0,1,11.32,11.32Z"></path></symbol><symbol id="i-ArrowUp" viewBox="0 0 256 256" fill="currentColor"><path d="M205.66,117.66a8,8,0,0,1-11.32,0L136,59.31V216a8,8,0,0,1-16,0V59.31L61.66,117.66a8,8,0,0,1-11.32-11.32l72-72a8,8,0,0,1,11.32,0l72,72A8,8,0,0,1,205.66,117.66Z"></path></symbol><symbol id="i-Copy" viewBox="0 0 256 256" fill="currentColor"><path d="M216,32H88a8,8,0,0,0-8,8V80H40a8,8,0,0,0-8,8V216a8,8,0,0,0,8,8H168a8,8,0,0,0,8-8V176h40a8,8,0,0,0,8-8V40A8,8,0,0,0,216,32ZM160,208H48V96H160Zm48-48H176V88a8,8,0,0,0-8-8H96V48H208Z"></path></symbol><symbol id="i-Check" viewBox="0 0 256 256" fill="currentColor"><path d="M229.66,77.66l-128,128a8,8,0,0,1-11.32,0l-56-56a8,8,0,0,1,11.32-11.32L96,188.69,218.34,66.34a8,8,0,0,1,11.32,11.32Z"></path></symbol><symbol id="i-CheckCircle" viewBox="0 0 256 256" fill="currentColor"><path d="M173.66,98.34a8,8,0,0,1,0,11.32l-56,56a8,8,0,0,1-11.32,0l-24-24a8,8,0,0,1,11.32-11.32L112,148.69l50.34-50.35A8,8,0,0,1,173.66,98.34ZM232,128A104,104,0,1,1,128,24,104.11,104.11,0,0,1,232,128Zm-16,0a88,88,0,1,0-88,88A88.1,88.1,0,0,0,216,128Z"></path></symbol><symbol id="i-Eye" viewBox="0 0 256 256" fill="currentColor"><path d="M247.31,124.76c-.35-.79-8.82-19.58-27.65-38.41C194.57,61.26,162.88,48,128,48S61.43,61.26,36.34,86.35C17.51,105.18,9,124,8.69,124.76a8,8,0,0,0,0,6.5c.35.79,8.82,19.57,27.65,38.4C61.43,194.74,93.12,208,128,208s66.57-13.26,91.66-38.34c18.83-18.83,27.3-37.61,27.65-38.4A8,8,0,0,0,247.31,124.76ZM128,192c-30.78,0-57.67-11.19-79.93-33.25A133.47,133.47,0,0,1,25,128,133.33,133.33,0,0,1,48.07,97.25C70.33,75.19,97.22,64,128,64s57.67,11.19,79.93,33.25A133.46,133.46,0,0,1,231.05,128C223.84,141.46,192.43,192,128,192Zm0-112a48,48,0,1,0,48,48A48.05,48.05,0,0,0,128,80Zm0,80a32,32,0,1,1,32-32A32,32,0,0,1,128,160Z"></path></symbol><symbol id="i-Sun" viewBox="0 0 256 256" fill="currentColor"><path d="M120,40V16a8,8,0,0,1,16,0V40a8,8,0,0,1-16,0Zm72,88a64,64,0,1,1-64-64A64.07,64.07,0,0,1,192,128Zm-16,0a48,48,0,1,0-48,48A48.05,48.05,0,0,0,176,128ZM58.34,69.66A8,8,0,0,0,69.66,58.34l-16-16A8,8,0,0,0,42.34,53.66Zm0,116.68-16,16a8,8,0,0,0,11.32,11.32l16-16a8,8,0,0,0-11.32-11.32ZM192,72a8,8,0,0,0,5.66-2.34l16-16a8,8,0,0,0-11.32-11.32l-16,16A8,8,0,0,0,192,72Zm5.66,114.34a8,8,0,0,0-11.32,11.32l16,16a8,8,0,0,0,11.32-11.32ZM48,128a8,8,0,0,0-8-8H16a8,8,0,0,0,0,16H40A8,8,0,0,0,48,128Zm80,80a8,8,0,0,0-8,8v24a8,8,0,0,0,16,0V216A8,8,0,0,0,128,208Zm112-88H216a8,8,0,0,0,0,16h24a8,8,0,0,0,0-16Z"></path></symbol><symbol id="i-Moon" viewBox="0 0 256 256" fill="currentColor"><path d="M233.54,142.23a8,8,0,0,0-8-2,88.08,88.08,0,0,1-109.8-109.8,8,8,0,0,0-10-10,104.84,104.84,0,0,0-52.91,37A104,104,0,0,0,136,224a103.09,103.09,0,0,0,62.52-20.88,104.84,104.84,0,0,0,37-52.91A8,8,0,0,0,233.54,142.23ZM188.9,190.34A88,88,0,0,1,65.66,67.11a89,89,0,0,1,31.4-26A106,106,0,0,0,96,56,104.11,104.11,0,0,0,200,160a106,106,0,0,0,14.92-1.06A89,89,0,0,1,188.9,190.34Z"></path></symbol><symbol id="i-Desktop" viewBox="0 0 256 256" fill="currentColor"><path d="M208,40H48A24,24,0,0,0,24,64V176a24,24,0,0,0,24,24h72v16H96a8,8,0,0,0,0,16h64a8,8,0,0,0,0-16H136V200h72a24,24,0,0,0,24-24V64A24,24,0,0,0,208,40ZM48,56H208a8,8,0,0,1,8,8v80H40V64A8,8,0,0,1,48,56ZM208,184H48a8,8,0,0,1-8-8V160H216v16A8,8,0,0,1,208,184Z"></path></symbol><symbol id="i-DeviceMobile" viewBox="0 0 256 256" fill="currentColor"><path d="M176,16H80A24,24,0,0,0,56,40V216a24,24,0,0,0,24,24h96a24,24,0,0,0,24-24V40A24,24,0,0,0,176,16ZM72,64H184V192H72Zm8-32h96a8,8,0,0,1,8,8v8H72V40A8,8,0,0,1,80,32Zm96,192H80a8,8,0,0,1-8-8v-8H184v8A8,8,0,0,1,176,224Z"></path></symbol><symbol id="i-ArrowCounterClockwise" viewBox="0 0 256 256" fill="currentColor"><path d="M224,128a96,96,0,0,1-94.71,96H128A95.38,95.38,0,0,1,62.1,197.8a8,8,0,0,1,11-11.63A80,80,0,1,0,71.43,71.39a3.07,3.07,0,0,1-.26.25L44.59,96H72a8,8,0,0,1,0,16H24a8,8,0,0,1-8-8V56a8,8,0,0,1,16,0V85.8L60.25,60A96,96,0,0,1,224,128Z"></path></symbol><symbol id="i-WarningCircle" viewBox="0 0 256 256" fill="currentColor"><path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm-8-80V80a8,8,0,0,1,16,0v56a8,8,0,0,1-16,0Zm20,36a12,12,0,1,1-12-12A12,12,0,0,1,140,172Z"></path></symbol><symbol id="i-Clock" viewBox="0 0 256 256" fill="currentColor"><path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm64-88a8,8,0,0,1-8,8H128a8,8,0,0,1-8-8V72a8,8,0,0,1,16,0v48h48A8,8,0,0,1,192,128Z"></path></symbol><symbol id="i-CaretRight" viewBox="0 0 256 256" fill="currentColor"><path d="M181.66,133.66l-80,80a8,8,0,0,1-11.32-11.32L164.69,128,90.34,53.66a8,8,0,0,1,11.32-11.32l80,80A8,8,0,0,1,181.66,133.66Z"></path></symbol><symbol id="i-CaretLeft" viewBox="0 0 256 256" fill="currentColor"><path d="M165.66,202.34a8,8,0,0,1-11.32,11.32l-80-80a8,8,0,0,1,0-11.32l80-80a8,8,0,0,1,11.32,11.32L91.31,128Z"></path></symbol><symbol id="i-DotsThree" viewBox="0 0 256 256" fill="currentColor"><path d="M140,128a12,12,0,1,1-12-12A12,12,0,0,1,140,128Zm56-12a12,12,0,1,0,12,12A12,12,0,0,0,196,116ZM60,116a12,12,0,1,0,12,12A12,12,0,0,0,60,116Z"></path></symbol><symbol id="i-Trash" viewBox="0 0 256 256" fill="currentColor"><path d="M216,48H176V40a24,24,0,0,0-24-24H104A24,24,0,0,0,80,40v8H40a8,8,0,0,0,0,16h8V208a16,16,0,0,0,16,16H192a16,16,0,0,0,16-16V64h8a8,8,0,0,0,0-16ZM96,40a8,8,0,0,1,8-8h48a8,8,0,0,1,8,8v8H96Zm96,168H64V64H192ZM112,104v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Zm48,0v64a8,8,0,0,1-16,0V104a8,8,0,0,1,16,0Z"></path></symbol><symbol id="i-Broom" viewBox="0 0 256 256" fill="currentColor"><path d="M235.5,216.81c-22.56-11-35.5-34.58-35.5-64.8V134.73a15.94,15.94,0,0,0-10.09-14.87L165,110a8,8,0,0,1-4.48-10.34l21.32-53a28,28,0,0,0-16.1-37,28.14,28.14,0,0,0-35.82,16,.61.61,0,0,0,0,.12L108.9,79a8,8,0,0,1-10.37,4.49L73.11,73.14A15.89,15.89,0,0,0,55.74,76.8C34.68,98.45,24,123.75,24,152a111.45,111.45,0,0,0,31.18,77.53A8,8,0,0,0,61,232H232a8,8,0,0,0,3.5-15.19ZM67.14,88l25.41,10.3a24,24,0,0,0,31.23-13.45l21-53c2.56-6.11,9.47-9.27,15.43-7a12,12,0,0,1,6.88,15.92L145.69,93.76a24,24,0,0,0,13.43,31.14L184,134.73V152c0,.33,0,.66,0,1L55.77,101.71A108.84,108.84,0,0,1,67.14,88Zm48,128a87.53,87.53,0,0,1-24.34-42,8,8,0,0,0-15.49,4,105.16,105.16,0,0,0,18.36,38H64.44A95.54,95.54,0,0,1,40,152a85.9,85.9,0,0,1,7.73-36.29l137.8,55.12c3,18,10.56,33.48,21.89,45.16Z"></path></symbol><symbol id="i-CheckFat" viewBox="0 0 256 256" fill="currentColor"><path d="M243.28,68.24l-24-23.56a16,16,0,0,0-22.59,0L104,136.23l-36.69-35.6a16,16,0,0,0-22.58.05l-24,24a16,16,0,0,0,0,22.61l71.62,72a16,16,0,0,0,22.63,0L243.33,90.91A16,16,0,0,0,243.28,68.24ZM103.62,208,32,136l24-24a.6.6,0,0,1,.08.08l42.35,41.09a8,8,0,0,0,11.19,0L208.06,56,232,79.6Z"></path></symbol><symbol id="i-SealCheck" viewBox="0 0 256 256" fill="currentColor"><path d="M225.86,102.82c-3.77-3.94-7.67-8-9.14-11.57-1.36-3.27-1.44-8.69-1.52-13.94-.15-9.76-.31-20.82-8-28.51s-18.75-7.85-28.51-8c-5.25-.08-10.67-.16-13.94-1.52-3.56-1.47-7.63-5.37-11.57-9.14C146.28,23.51,138.44,16,128,16s-18.27,7.51-25.18,14.14c-3.94,3.77-8,7.67-11.57,9.14C88,40.64,82.56,40.72,77.31,40.8c-9.76.15-20.82.31-28.51,8S41,67.55,40.8,77.31c-.08,5.25-.16,10.67-1.52,13.94-1.47,3.56-5.37,7.63-9.14,11.57C23.51,109.72,16,117.56,16,128s7.51,18.27,14.14,25.18c3.77,3.94,7.67,8,9.14,11.57,1.36,3.27,1.44,8.69,1.52,13.94.15,9.76.31,20.82,8,28.51s18.75,7.85,28.51,8c5.25.08,10.67.16,13.94,1.52,3.56,1.47,7.63,5.37,11.57,9.14C109.72,232.49,117.56,240,128,240s18.27-7.51,25.18-14.14c3.94-3.77,8-7.67,11.57-9.14,3.27-1.36,8.69-1.44,13.94-1.52,9.76-.15,20.82-.31,28.51-8s7.85-18.75,8-28.51c.08-5.25.16-10.67,1.52-13.94,1.47-3.56,5.37-7.63,9.14-11.57C232.49,146.28,240,138.44,240,128S232.49,109.73,225.86,102.82Zm-11.55,39.29c-4.79,5-9.75,10.17-12.38,16.52-2.52,6.1-2.63,13.07-2.73,19.82-.1,7-.21,14.33-3.32,17.43s-10.39,3.22-17.43,3.32c-6.75.1-13.72.21-19.82,2.73-6.35,2.63-11.52,7.59-16.52,12.38S132,224,128,224s-9.15-4.92-14.11-9.69-10.17-9.75-16.52-12.38c-6.1-2.52-13.07-2.63-19.82-2.73-7-.1-14.33-.21-17.43-3.32s-3.22-10.39-3.32-17.43c-.1-6.75-.21-13.72-2.73-19.82-2.63-6.35-7.59-11.52-12.38-16.52S32,132,32,128s4.92-9.15,9.69-14.11,9.75-10.17,12.38-16.52c2.52-6.1,2.63-13.07,2.73-19.82.1-7,.21-14.33,3.32-17.43S70.51,56.9,77.55,56.8c6.75-.1,13.72-.21,19.82-2.73,6.35-2.63,11.52-7.59,16.52-12.38S124,32,128,32s9.15,4.92,14.11,9.69,10.17,9.75,16.52,12.38c6.1,2.52,13.07,2.63,19.82,2.73,7,.1,14.33.21,17.43,3.32s3.22,10.39,3.32,17.43c.1,6.75.21,13.72,2.73,19.82,2.63,6.35,7.59,11.52,12.38,16.52S224,124,224,128,219.08,137.15,214.31,142.11ZM173.66,98.34a8,8,0,0,1,0,11.32l-56,56a8,8,0,0,1-11.32,0l-24-24a8,8,0,0,1,11.32-11.32L112,148.69l50.34-50.35A8,8,0,0,1,173.66,98.34Z"></path></symbol><symbol id="i-StackSimple" viewBox="0 0 256 256" fill="currentColor"><path d="M12,111l112,64a8,8,0,0,0,7.94,0l112-64a8,8,0,0,0,0-13.9l-112-64a8,8,0,0,0-7.94,0l-112,64A8,8,0,0,0,12,111ZM128,49.21,223.87,104,128,158.79,32.13,104ZM246.94,140A8,8,0,0,1,244,151L132,215a8,8,0,0,1-7.94,0L12,151A8,8,0,0,1,20,137.05l108,61.74,108-61.74A8,8,0,0,1,246.94,140Z"></path></symbol><symbol id="i-CursorClick" viewBox="0 0 256 256" fill="currentColor"><path d="M88,24V16a8,8,0,0,1,16,0v8a8,8,0,0,1-16,0ZM16,104h8a8,8,0,0,0,0-16H16a8,8,0,0,0,0,16ZM124.42,39.16a8,8,0,0,0,10.74-3.58l8-16a8,8,0,0,0-14.31-7.16l-8,16A8,8,0,0,0,124.42,39.16Zm-96,81.69-16,8a8,8,0,0,0,7.16,14.31l16-8a8,8,0,1,0-7.16-14.31ZM219.31,184a16,16,0,0,1,0,22.63l-12.68,12.68a16,16,0,0,1-22.63,0L132.7,168,115,214.09c0,.1-.08.21-.13.32a15.83,15.83,0,0,1-14.6,9.59l-.79,0a15.83,15.83,0,0,1-14.41-11L32.8,52.92A16,16,0,0,1,52.92,32.8L213,85.07a16,16,0,0,1,1.41,29.8l-.32.13L168,132.69ZM208,195.31,156.69,144h0a16,16,0,0,1,4.93-26l.32-.14,45.95-17.64L48,48l52.2,159.86,17.65-46c0-.11.08-.22.13-.33a16,16,0,0,1,11.69-9.34,16.72,16.72,0,0,1,3-.28,16,16,0,0,1,11.3,4.69L195.31,208Z"></path></symbol><symbol id="i-Info" viewBox="0 0 256 256" fill="currentColor"><path d="M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,192a88,88,0,1,1,88-88A88.1,88.1,0,0,1,128,216Zm16-40a8,8,0,0,1-8,8,16,16,0,0,1-16-16V128a8,8,0,0,1,0-16,16,16,0,0,1,16,16v40A8,8,0,0,1,144,176ZM112,84a12,12,0,1,1,12,12A12,12,0,0,1,112,84Z"></path></symbol><symbol id="i-TrayArrowDown" viewBox="0 0 256 256" fill="currentColor"><path d="M208,32H48A16,16,0,0,0,32,48V208a16,16,0,0,0,16,16H208a16,16,0,0,0,16-16V48A16,16,0,0,0,208,32Zm0,16V152h-28.7A15.86,15.86,0,0,0,168,156.69L148.69,176H107.31L88,156.69A15.86,15.86,0,0,0,76.69,152H48V48Zm0,160H48V168H76.69L96,187.31A15.86,15.86,0,0,0,107.31,192h41.38A15.86,15.86,0,0,0,160,187.31L179.31,168H208v40ZM90.34,125.66a8,8,0,0,1,11.32-11.32L120,132.69V72a8,8,0,0,1,16,0v60.69l18.34-18.35a8,8,0,0,1,11.32,11.32l-32,32a8,8,0,0,1-11.32,0Z"></path></symbol><symbol id="i-FileText" viewBox="0 0 256 256" fill="currentColor"><path d="M213.66,82.34l-56-56A8,8,0,0,0,152,24H56A16,16,0,0,0,40,40V216a16,16,0,0,0,16,16H200a16,16,0,0,0,16-16V88A8,8,0,0,0,213.66,82.34ZM160,51.31,188.69,80H160ZM200,216H56V40h88V88a8,8,0,0,0,8,8h48V216Zm-32-80a8,8,0,0,1-8,8H96a8,8,0,0,1,0-16h64A8,8,0,0,1,168,136Zm0,32a8,8,0,0,1-8,8H96a8,8,0,0,1,0-16h64A8,8,0,0,1,168,168Z"></path></symbol><symbol id="i-ArrowBendDownLeft" viewBox="0 0 256 256" fill="currentColor"><path d="M232,56A104.11,104.11,0,0,1,128,160H51.31l34.35,34.34a8,8,0,0,1-11.32,11.32l-48-48a8,8,0,0,1,0-11.32l48-48a8,8,0,0,1,11.32,11.32L51.31,144H128a88.1,88.1,0,0,0,88-88,8,8,0,0,1,16,0Z"></path></symbol><symbol id="i-XCircle" viewBox="0 0 256 256" fill="currentColor"><path d="M165.66,101.66,139.31,128l26.35,26.34a8,8,0,0,1-11.32,11.32L128,139.31l-26.34,26.35a8,8,0,0,1-11.32-11.32L116.69,128,90.34,101.66a8,8,0,0,1,11.32-11.32L128,116.69l26.34-26.35a8,8,0,0,1,11.32,11.32ZM232,128A104,104,0,1,1,128,24,104.11,104.11,0,0,1,232,128Zm-16,0a88,88,0,1,0-88,88A88.1,88.1,0,0,0,216,128Z"></path></symbol></svg>
+<div class="shell">
+  <header class="intro">
+    <div class="lead"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI1MTIiIGhlaWdodD0iNTEyIiB2aWV3Qm94PSIwIDAgNjQgNjQiPgogIDx0aXRsZT5Mb2NhbCBGaXJzdDwvdGl0bGU+CiAgPGRlZnM+CiAgICA8Y2xpcFBhdGggaWQ9InRpbGUiPjxyZWN0IHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgcng9IjE1IiAvPjwvY2xpcFBhdGg+CiAgPC9kZWZzPgogIDxyZWN0IHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgcng9IjE1IiBmaWxsPSIjZmZjMzVjIiAvPgogIDxnIGNsaXAtcGF0aD0idXJsKCN0aWxlKSI+CiAgICA8cGF0aCBkPSJNMTEgNDYuNWMuNS03IDUtMTEuNSAxMi0xMi41aDIwYzcgMSAxMS41IDUuNSAxMiAxMi41eiIgZmlsbD0iIzU2NmM4ZSIgLz4KICAgIDxyZWN0IHg9Ii0xIiB5PSI0NiIgd2lkdGg9IjY2IiBoZWlnaHQ9IjQuNiIgZmlsbD0iI2ZmZjBjZSIgLz4KICAgIDxnIGZpbGw9IiM1NjZjOGUiPgogICAgICA8cmVjdCB4PSIxNy41IiB5PSI0MCIgd2lkdGg9IjguNiIgaGVpZ2h0PSIxOCIgcng9IjQuMyIgLz4KICAgICAgPHJlY3QgeD0iMzYuNSIgeT0iNDAiIHdpZHRoPSI4LjYiIGhlaWdodD0iMTMuNSIgcng9IjQuMyIgLz4KICAgIDwvZz4KICAgIDxwYXRoIGQ9Ik0yMC42IDU1LjN2MS44TTIzIDU1LjN2MS44TTM5LjYgNTAuOHYxLjhNNDIgNTAuOHYxLjgiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmYzM1YyIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2Utd2lkdGg9IjEiIC8+CiAgICA8ZyB0cmFuc2Zvcm09InJvdGF0ZSgtNiAzMiAyNSkiPgogICAgICA8cGF0aCBkPSJNMTguNSAyMCAxOSA5LjVsNy41IDV6TTQ1LjUgMjAgNDUgOS41bC03LjUgNXoiIGZpbGw9IiM1NjZjOGUiIHN0cm9rZT0iIzU2NmM4ZSIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIgc3Ryb2tlLXdpZHRoPSI0IiAvPgogICAgICA8cGF0aCBkPSJNMTYgMjYuNWMwLTguNSA3LTEzLjUgMTYtMTMuNXMxNiA1IDE2IDEzLjVjMCA2LjUtNyAxMS0xNiAxMXMtMTYtNC41LTE2LTExeiIgZmlsbD0iIzU2NmM4ZSIgLz4KICAgICAgPGNpcmNsZSBjeD0iMjUuNSIgY3k9IjI1LjUiIHI9IjMuMyIgZmlsbD0iI2ZmYzM1YyIgLz4KICAgICAgPGNpcmNsZSBjeD0iMzguNSIgY3k9IjI1LjUiIHI9IjMuMyIgZmlsbD0iI2ZmYzM1YyIgLz4KICAgICAgPGNpcmNsZSBjeD0iMjUuNiIgY3k9IjI1LjciIHI9IjIuMiIgZmlsbD0iIzJhMWEwOCIgLz4KICAgICAgPGNpcmNsZSBjeD0iMzguNiIgY3k9IjI1LjciIHI9IjIuMiIgZmlsbD0iIzJhMWEwOCIgLz4KICAgICAgPGNpcmNsZSBjeD0iMjYuNCIgY3k9IjI0LjciIHI9Ii43IiBmaWxsPSIjZmZmIiAvPgogICAgICA8Y2lyY2xlIGN4PSIzOS40IiBjeT0iMjQuNyIgcj0iLjciIGZpbGw9IiNmZmYiIC8+CiAgICAgIDxwYXRoIGQ9Ik0zMC44IDMwLjJoMi40TDMyIDMxLjZ6IiBmaWxsPSIjZmZjMzVjIiBzdHJva2U9IiNmZmMzNWMiIHN0cm9rZS1saW5lam9pbj0icm91bmQiIHN0cm9rZS13aWR0aD0iLjciIC8+CiAgICAgIDxwYXRoIGQ9Ik0zMC42IDMzaDIuOHYxLjJhMS40IDEuNCAwIDAgMS0yLjggMHoiIGZpbGw9IiNmMjg3OWEiIC8+CiAgICAgIDxwYXRoIGQ9Ik0zMiAzMS43di42bTAgMHEtMS4xIDEtMi40LjRtMi40LS40cTEuMSAxIDIuNC40IiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmMzNWMiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLXdpZHRoPSIuOCIgLz4KICAgIDwvZz4KICA8L2c+Cjwvc3ZnPgo=" alt=""><div><small>Local First　/　交互原型</small><h1>文本收发</h1></div></div>
+    <div class="top-buttons"><div class="os" role="group" aria-label="预览平台">
+      <button data-platform="win" aria-pressed="true"><i data-icon="WindowsLogo"></i>Windows</button>
+      <button data-platform="mac" aria-pressed="false"><i data-icon="AppleLogo"></i>macOS</button>
+    </div><button class="lab-btn" data-do="reset" title="重置演示" aria-label="重置演示"><i data-icon="ArrowCounterClockwise"></i><span class="wide">重置</span></button></div>
+  </header>
+  <div class="layout">
+    <aside class="proposals">
+      <div class="rail-head"><span>体验场景</span><small>点击直接预览</small></div>
+      <nav class="scenes" aria-label="交互场景" id="scenes"></nav>
+      <div class="example"><i data-icon="Info"></i><span>原型仅使用示例数据。不会改动系统剪贴板，也不会连接其他设备。</span></div>
+    </aside>
+    <main class="demo">
+      <div class="demo-tools">
+        <div class="role" id="role"></div>
+        <div class="align">
+          <button class="tools-btn" data-do="width" aria-pressed="false" title="切换窗口大小"><i data-icon="DeviceMobile"></i><span id="widthText">窄窗口</span></button>
+          <span class="line"></span>
+          <button class="tools-btn only" data-do="theme" aria-label="切换明暗主题" title="切换明暗主题"><i data-icon="Moon"></i></button>
+        </div>
+      </div>
+      <div class="mat">
+        <div id="stage">
+          <div class="app" id="app" data-os="win" data-theme="light">
+            <div class="titlebar"><div class="traffic" aria-hidden="true"><b></b><b></b><b></b></div>
+              <div class="brand"><img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI1MTIiIGhlaWdodD0iNTEyIiB2aWV3Qm94PSIwIDAgNjQgNjQiPgogIDx0aXRsZT5Mb2NhbCBGaXJzdDwvdGl0bGU+CiAgPGRlZnM+CiAgICA8Y2xpcFBhdGggaWQ9InRpbGUiPjxyZWN0IHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgcng9IjE1IiAvPjwvY2xpcFBhdGg+CiAgPC9kZWZzPgogIDxyZWN0IHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgcng9IjE1IiBmaWxsPSIjZmZjMzVjIiAvPgogIDxnIGNsaXAtcGF0aD0idXJsKCN0aWxlKSI+CiAgICA8cGF0aCBkPSJNMTEgNDYuNWMuNS03IDUtMTEuNSAxMi0xMi41aDIwYzcgMSAxMS41IDUuNSAxMiAxMi41eiIgZmlsbD0iIzU2NmM4ZSIgLz4KICAgIDxyZWN0IHg9Ii0xIiB5PSI0NiIgd2lkdGg9IjY2IiBoZWlnaHQ9IjQuNiIgZmlsbD0iI2ZmZjBjZSIgLz4KICAgIDxnIGZpbGw9IiM1NjZjOGUiPgogICAgICA8cmVjdCB4PSIxNy41IiB5PSI0MCIgd2lkdGg9IjguNiIgaGVpZ2h0PSIxOCIgcng9IjQuMyIgLz4KICAgICAgPHJlY3QgeD0iMzYuNSIgeT0iNDAiIHdpZHRoPSI4LjYiIGhlaWdodD0iMTMuNSIgcng9IjQuMyIgLz4KICAgIDwvZz4KICAgIDxwYXRoIGQ9Ik0yMC42IDU1LjN2MS44TTIzIDU1LjN2MS44TTM5LjYgNTAuOHYxLjhNNDIgNTAuOHYxLjgiIGZpbGw9Im5vbmUiIHN0cm9rZT0iI2ZmYzM1YyIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2Utd2lkdGg9IjEiIC8+CiAgICA8ZyB0cmFuc2Zvcm09InJvdGF0ZSgtNiAzMiAyNSkiPgogICAgICA8cGF0aCBkPSJNMTguNSAyMCAxOSA5LjVsNy41IDV6TTQ1LjUgMjAgNDUgOS41bC03LjUgNXoiIGZpbGw9IiM1NjZjOGUiIHN0cm9rZT0iIzU2NmM4ZSIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIgc3Ryb2tlLXdpZHRoPSI0IiAvPgogICAgICA8cGF0aCBkPSJNMTYgMjYuNWMwLTguNSA3LTEzLjUgMTYtMTMuNXMxNiA1IDE2IDEzLjVjMCA2LjUtNyAxMS0xNiAxMXMtMTYtNC41LTE2LTExeiIgZmlsbD0iIzU2NmM4ZSIgLz4KICAgICAgPGNpcmNsZSBjeD0iMjUuNSIgY3k9IjI1LjUiIHI9IjMuMyIgZmlsbD0iI2ZmYzM1YyIgLz4KICAgICAgPGNpcmNsZSBjeD0iMzguNSIgY3k9IjI1LjUiIHI9IjMuMyIgZmlsbD0iI2ZmYzM1YyIgLz4KICAgICAgPGNpcmNsZSBjeD0iMjUuNiIgY3k9IjI1LjciIHI9IjIuMiIgZmlsbD0iIzJhMWEwOCIgLz4KICAgICAgPGNpcmNsZSBjeD0iMzguNiIgY3k9IjI1LjciIHI9IjIuMiIgZmlsbD0iIzJhMWEwOCIgLz4KICAgICAgPGNpcmNsZSBjeD0iMjYuNCIgY3k9IjI0LjciIHI9Ii43IiBmaWxsPSIjZmZmIiAvPgogICAgICA8Y2lyY2xlIGN4PSIzOS40IiBjeT0iMjQuNyIgcj0iLjciIGZpbGw9IiNmZmYiIC8+CiAgICAgIDxwYXRoIGQ9Ik0zMC44IDMwLjJoMi40TDMyIDMxLjZ6IiBmaWxsPSIjZmZjMzVjIiBzdHJva2U9IiNmZmMzNWMiIHN0cm9rZS1saW5lam9pbj0icm91bmQiIHN0cm9rZS13aWR0aD0iLjciIC8+CiAgICAgIDxwYXRoIGQ9Ik0zMC42IDMzaDIuOHYxLjJhMS40IDEuNCAwIDAgMS0yLjggMHoiIGZpbGw9IiNmMjg3OWEiIC8+CiAgICAgIDxwYXRoIGQ9Ik0zMiAzMS43di42bTAgMHEtMS4xIDEtMi40LjRtMi40LS40cTEuMSAxIDIuNC40IiBmaWxsPSJub25lIiBzdHJva2U9IiNmZmMzNWMiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLXdpZHRoPSIuOCIgLz4KICAgIDwvZz4KICA8L2c+Cjwvc3ZnPgo=" alt=""><span>Local First</span></div>
+              <button class="icon-button transfers-button" data-do="log" title="传输" aria-label="传输"><i data-icon="ArrowsLeftRight"></i></button>
+              <span class="icon-button settings-button"><i data-icon="Gear"></i></span>
+              <div class="window-controls" aria-hidden="true"><span class="window-button"><i data-icon="Minus"></i></span><span class="window-button"><i data-icon="Square"></i></span><span class="window-button"><i data-icon="X"></i></span></div>
+            </div>
+            <div id="work" class="workbench" data-collapsed="false">
+              <div class="sidebar">
+                <div class="sidebar-header"><button class="sidebar-toggle icon-button" data-do="collapse" aria-label="切换侧栏"><i data-icon="Sidebar"></i></button><h2>在线设备 <span class="count">4</span></h2></div>
+                <div class="sidebar-devices"><ul class="device-list" id="peersSide"></ul></div>
+              </div>
+              <section class="radar">
+                <header class="radar-header"><span class="network" title="正在扫描"><i data-icon="Broadcast"></i></span><div class="send-wrap" id="tools"></div></header>
+                <section class="radar-plot"><div class="radar-field">
+                  <div class="rings"><span class="radar-ring"></span><span class="radar-ring"></span><span class="radar-ring"></span><span class="radar-ring"></span><span class="pulse"></span></div>
+                  <div class="local pin" id="local"></div><fieldset class="peers" id="peersMap"></fieldset>
+                </div></section>
+              </section>
+            </div>
+            <section id="menu" class="device-menu" hidden></section>
+            <section id="log" class="log" hidden></section>
+            <div id="flash" class="flash" role="status" hidden></div>
+            <div class="app-tooltip" id="tooltip" role="tooltip" aria-hidden="true" hidden></div><div role="status" class="sr-only" id="announce"></div><div id="shade" class="shade" hidden><section class="dialog" id="dialog" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="title"></section></div>
+          </div>
+        </div>
+      </div>
+      <footer class="flow">
+        <div class="hint"><i data-icon="CursorClick"></i><span id="hint" aria-live="polite"></span></div>
+        <label class="fail-sim" hidden><input id="simulateFail" type="checkbox">模拟复制失败</label>
+        <button class="text-btn" id="next" hidden></button>
+      </footer>
+    </main>
+  </div>
+</div>
+<script>
+const $=s=>document.querySelector(s), $$=s=>Array.from(document.querySelectorAll(s));
+function icon(name,cls=''){return '<svg class="'+cls+'" focusable="false" aria-hidden="true" viewBox="0 0 256 256"><use href="#i-'+name+'"/></svg>'}
+$$('[data-icon]').forEach(el=>el.outerHTML=icon(el.dataset.icon));
+const demoText='周五 14:30 在三楼小会议室碰面。\n请带上两台测试机，现场试一下局域网互传。';
+const devices=[['Windows · M2YT','WindowsLogo'],['Windows · K6ZM','WindowsLogo'],['macOS · J4IT','AppleLogo'],['Windows · V3FX','WindowsLogo'],['macOS · F7JT','AppleLogo']].map(([name,logo])=>({name,logo}));
+const scenes=[
+ ['home','PaperPlaneTilt','发送入口','图标与悬停提示'],
+ ['edit','PencilSimple','编辑文本','粘贴、修改后发送'],
+ ['offer','TrayArrowDown','接收请求','确认前不展示正文'],
+ ['reading','Eye','查看文本','复制全文或选择一段'],
+ ['failure','WarningCircle','复制失败','查看原文并重试']
+];
+let peer=1,receiver=false,mode='home',pending='',byteCount=0,viewLog=[],simLog=[],lastFocus=null;
+let flashTimer,waitTimer,deadline,tickTimer,activePeer,menuFocus,tipTimer,okTimer,copyFailed=false;
+const shade=$('#shade'),menu=$('#menu'),log=$('#log'),flash=$('#flash'),dlg=$('#dialog'),app=$('#app'), tip=$('#tooltip');
+const isMac=()=>app.dataset.os==='mac';
+$('#scenes').innerHTML=scenes.map(([key,ico,title,subtitle])=>'<button class="scene" data-scene="'+key+'" aria-pressed="false"><span class="mark">'+icon(ico)+'</span><span><b>'+title+'</b><small>'+subtitle+'</small></span>'+icon('CaretRight')+'</button>').join('');
+function action(key,glyph,title,help,extra=''){
+ return '<button class="action-chip just-icon '+extra+'" data-do="'+key+'" aria-label="'+title+'" data-tip="'+help+'">'+icon(glyph)+'</button>';
+}
+function strip(to){
+ const dest=' · '+devices[to].name;
+ return '<span class="button-strip inline" role="group" aria-label="发送给 '+devices[to].name+'">'+
+ action('edit','TextT','发送文本','发送文本…'+dest)+
+ action('clip','ClipboardText','发送剪贴板文本','直接发送剪贴板文本'+dest)+
+ action('files','PaperPlaneTilt','发送文件','发送文件…'+dest,'amber')+'</span>';
+}
+function sceneHighlight(){
+ const curr=mode==='reading'&&copyFailed?'failure':mode==='end'||mode==='waiting'?'home':mode;
+ $$('[data-scene]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.scene===curr));
+}
+function hideTip(){
+ clearTimeout(tipTimer);tip.hidden=true;
+}
+function showTip(btn,immediate=false){
+ hideTip();
+ const display=()=>{
+ if(!btn.isConnected||btn.disabled||btn.closest('[inert]'))return;
+ tip.textContent=btn.dataset.tip;tip.hidden=false;
+ const r=btn.getBoundingClientRect(),a=app.getBoundingClientRect();
+ const x=(r.left+r.right)/2-a.left-tip.offsetWidth/2,below=r.bottom-a.top+7;
+ tip.style.left=Math.max(8,Math.min(a.width-8-tip.offsetWidth,x))+'px';
+ tip.style.top=(below+tip.offsetHeight+5<a.height?below:r.top-a.top-tip.offsetHeight-7)+'px';
+ };
+ if(immediate)display();else tipTimer=setTimeout(display,300)
+}
+document.addEventListener('pointerover',e=>{
+ const t=e.target.closest('[data-tip]');if(t&&!t.contains(e.relatedTarget))showTip(t)
+});
+document.addEventListener('pointerout',e=>{
+ const t=e.target.closest('[data-tip]');if(t&&!t.contains(e.relatedTarget))hideTip()
+});
+document.addEventListener('focusin',e=>{if(e.target.matches('button[data-tip]:focus-visible'))showTip(e.target,true)});
+document.addEventListener('focusout',hideTip);
+window.addEventListener('blur',hideTip);
+function setPlatform(platform){
+ const id=receiver?peer:0;
+ const names=platform==='mac'?['macOS','AppleLogo']:['Windows','WindowsLogo'];
+ devices[id]={name:names[0]+' · '+devices[id].name.split(' · ')[1],logo:names[1]};
+ hideMenu();paint();
+ if(mode==='reading')readHint();
+}
+function orderActions(){
+ const bar=dlg.querySelector('.foot');
+ if(!bar)return;
+ const sequence=mode==='edit'?(isMac()?['close','submit']:['submit','close']):mode==='offer'?(isMac()?['reject','view','copyNow']:['copyNow','view','reject']):[];
+ for(const action of sequence){
+ const btn=bar.querySelector('[data-do='+action+']');if(btn)bar.append(btn);
+ }
+ if(mode==='edit')bar.querySelector('[data-do=submit]').setAttribute('aria-keyshortcuts',isMac()?'Meta+Enter':'Control+Enter');
+}
+function gotoScene(next){
+ const platform=app.dataset.os;
+ reset(true);
+ if(next==='home'||next==='edit'){
+ setPlatform(platform);if(next==='edit')edit();return;
+ }
+ offer(true);setPlatform(platform);
+ if(next==='reading'||next==='failure')showReceived(next==='failure');
+}
+const bytes=s=>new TextEncoder().encode(s).length;
+const size=n=>n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KiB':(n/1048576).toFixed(2)+' MiB';
+function marker(id){return '<span class="pin-marker">'+icon(devices[id].logo,'device-icon')+'</span>'}
+const titleName=id=>'<span class="device-name">'+devices[id].name+'</span>';
+function paint(){
+ const me=receiver?peer:0, to=receiver?0:peer;
+ let ids=[1,2,3,4].map(id=>id===me?0:id);
+ const peerButton=(id,pin)=>'<button data-peer="'+id+'" class="'+(pin?'pin':'device-row')+'" aria-pressed="'+(id===to)+'" title="'+devices[id].name+'">'+(pin?marker(id):icon(devices[id].logo,'device-icon'))+titleName(id)+'</button>';
+ $('#peersSide').innerHTML=ids.map(id=>'<li>'+peerButton(id,false)+'</li>').join('');
+ $('#peersMap').innerHTML=ids.map(id=>peerButton(id,true)).join('');
+ $('#local').innerHTML=marker(me)+titleName(me)+'<span class="local-label">本机</span>';
+ $('#role').innerHTML=icon(devices[me].logo)+'<strong>'+(receiver?'接收端':'发送端')+'</strong><span>'+devices[me].name+'</span>';
+ $('#tools').innerHTML=strip(to);
+ app.dataset.os=devices[me].logo==='AppleLogo'?'mac':'win';
+ $$('[data-platform]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.platform===app.dataset.os));
+ if(!shade.hidden)orderActions();
+ sceneHighlight();
+ if(mode==='home') guide();
+}
+function guide(message,go,desc){
+ $('.flow').hidden=false;
+ sceneHighlight();
+ $('#hint').textContent=message||'在右上角的图标上悬停，或按 Tab 键查看提示。点剪贴板图标会直接发送示例文本。';
+ $('.fail-sim').hidden=mode!=='offer';
+ $('#next').hidden=!go;
+ $('#next').dataset.do=go||'';
+ $('#next').innerHTML=go==='back'?icon('ArrowLeft')+desc:go?desc+icon('ArrowRight'):'';
+}
+function toast(title,kind='CheckCircle',hold=false,btn=''){
+ clearTimeout(flashTimer);flash.innerHTML=icon(kind)+'<span>'+title+'</span>'+btn;
+ flash.hidden=false;
+ if(!hold)flashTimer=setTimeout(()=>flash.hidden=true,3500);
+}
+function hideMenu(){
+ menu.hidden=true;log.hidden=true;
+ $$('[aria-expanded=true]').forEach(e=>e.removeAttribute('aria-expanded'));
+}
+function pop(trigger,event,context=false){
+ if(!menu.hidden && menuFocus===trigger && !context){hideMenu();return}
+ hideMenu();menuFocus=trigger;
+ const tgt=receiver?0:peer;
+ const items=[['files','FolderOpen','发送文件…'],['edit','TextT','发送文本…'],['clip','ClipboardText','发送剪贴板文本']];
+
+ if(context)items.push(['disable','X','取消发送'],['disable','ArrowCounterClockwise','重新发送']);
+ menu.innerHTML='<div class="device-menu-title">发送给 '+devices[tgt].name+'</div>'+items.map(([key,ico,txt],idx)=>(idx===3?'<hr>':'')+'<button data-do="'+key+'" '+(key==='disable'?'disabled':'')+'>'+icon(ico)+txt+'</button>').join('');
+ menu.hidden=false;trigger.setAttribute('aria-expanded','true');
+ const rect=trigger.getBoundingClientRect(),outer=app.getBoundingClientRect();
+ const x=context?(event.clientX||rect.right)-outer.left:rect.right-outer.left-menu.offsetWidth;
+ const y=context?(event.clientY||rect.top)-outer.top:rect.bottom-outer.top+7;
+ menu.style.left=Math.max(8,Math.min(x,outer.width-menu.offsetWidth-8))+'px';
+ menu.style.top=Math.max(43,Math.min(y,outer.height-menu.offsetHeight-8))+'px';
+ if(event.detail===0&&!context)menu.querySelector('button').focus({preventScroll:true});
+}
+function closeDlg(){
+ hideTip();clearTimeout(okTimer);copyFailed=false;$('#announce').textContent='';
+ clearInterval(tickTimer);shade.hidden=true;dlg.replaceChildren();$('#work').inert=false;$('.titlebar').inert=false;
+ if(lastFocus?.isConnected)lastFocus.focus({preventScroll:true});
+}
+function showDialog(css,html){
+ if(shade.hidden)lastFocus=document.activeElement;
+ hideMenu();flash.hidden=true;
+ $('#work').inert=true;$('.titlebar').inert=true;
+ dlg.className='dialog '+css;dlg.innerHTML=html;shade.hidden=false;orderActions();
+ (css==='offer'?dlg:dlg.querySelector('textarea')||dlg.querySelector('[data-autofocus]')||dlg.querySelector('button'))?.focus({preventScroll:true});
+}
+function header(id,title,sub,tool=''){return '<div class="head">'+marker(id)+'<div><h3 id="title">'+title+'</h3><p>'+sub+'</p></div>'+(tool||'')+'</div>'}
+function reset(keep=false){
+ clearTimeout(waitTimer);closeDlg();hideMenu();flash.hidden=true;pending='';mode='home';receiver=false;byteCount=0;$('#simulateFail').checked=false;
+ if(!keep){peer=1;viewLog=[];simLog=[];$('#work').dataset.collapsed='false'}
+ paint();
+}
+function edit(){
+ mode='edit';
+ showDialog('compose',header(peer,'发送文本','发送给 '+devices[peer].name)+'<div class="body"><textarea aria-label="要发送的文本" spellcheck="false" autocomplete="off" placeholder="输入或粘贴纯文本"></textarea><div class="subline"><span id="metric"></span></div></div><div class="foot"><button data-do="close">取消</button><button data-do="submit" class="primary">'+icon('PaperPlaneTilt')+'发送</button></div>');
+ const area=$('textarea');area.value=demoText;
+ area.oninput=()=>{const n=bytes(area.value);$('#metric').textContent=(n>1048576?'超出限制 · ':'')+size(n)+' / 1 MiB';$('#metric').dataset.over=n>1048576;$('[data-do=submit]').disabled=n>1048576||!n};
+ area.oninput();area.focus();area.setSelectionRange(area.value.length,area.value.length);
+ sceneHighlight();$('.flow').hidden=true;
+}
+function send(value){
+ if(!value||bytes(value)>1048576)return;
+ closeDlg();pending=value;byteCount=bytes(value);mode='waiting';activePeer=peer;
+ toast('等待 '+devices[peer].name+' 确认','Clock',true,'<button data-do="cancel">取消</button>');
+ guide('已发出请求，原型将自动切到接收端。','preview','立即切换');
+ waitTimer=setTimeout(()=>offer(false),1300);
+}
+function offer(manual=true){
+ clearTimeout(waitTimer);closeDlg();hideMenu();
+ if(manual){pending=demoText;byteCount=bytes(pending);activePeer=peer}
+ receiver=true;mode='offer';paint();
+ showDialog('offer',header(0,'来自 '+devices[0].name,'<span class="ttl">'+icon('Clock')+'<span id="seconds">60 秒后自动拒绝</span></span>',false)+'<div class="body">'+icon('TextT')+'<span>纯文本</span><span class="bytes">'+size(byteCount)+'</span></div><div class="foot"><button class="flat" data-do="reject">拒绝</button><button class="receive-action" data-do="view" aria-label="接收并查看" data-tip="接收并查看">'+icon('Eye')+'</button><button class="primary receive-action" data-do="copyNow" aria-label="接收并复制" data-tip="接收并复制">'+icon('Copy')+'</button></div>');
+ deadline=Date.now()+60000;
+ tickTimer=setInterval(()=>{const s=Math.ceil((deadline-Date.now())/1000);if(s<=0)return finish('已超时','已超时，自动拒绝','Clock');$('#seconds').textContent=s+' 秒后自动拒绝'},250);
+ guide('悬停或按 Tab 查看按钮提示。');
+}
+
+function readHint(){
+ const close=isMac()?'Esc 或 ⌘ + .':'Esc';
+ guide(copyFailed?'复制失败时自动展示原文，可点右上角的复制图标重试。':'点击正文上方的图标复制全文。按 '+close+' 关闭查看窗口，正文随即清除。');
+}
+function showReceived(failed=false){
+ clearInterval(tickTimer);mode='reading';copyFailed=failed;
+ const tool='<button class="icon-button copy-tool" data-do="copyRead" aria-label="复制全文" data-tip="'+(failed?'重试复制全文':'复制全文')+'">'+icon('Copy')+'</button>';
+ showDialog('received',header(0,'收到的文本','来自 '+devices[0].name+' · '+size(byteCount),tool)+
+ '<div class="body">'+(failed?'<p class="oops" role="alert">'+icon('WarningCircle')+'复制失败，可重试或手动选择文字。</p>':'')+
+ '<div class="read-content" id="received" tabindex="0" aria-label="收到的正文" dir="auto" data-autofocus></div></div>'+
+ '<div class="foot"><span class="small">关闭后不保留正文</span><button data-do="close">关闭</button></div>');
+ $('#received').textContent=pending;pending='';readHint();
+}
+function copied(btn){
+ clearTimeout(okTimer);
+ const notice=dlg.querySelector('.oops');
+ if(notice)notice.remove();
+ copyFailed=false;
+ btn.innerHTML=icon('Check');btn.classList.add('ok');btn.dataset.tip='已复制';
+ $('#announce').textContent='已复制全文';showTip(btn,true);
+ guide('已模拟复制。正文仍可选取，关闭后应用不再保留这段文字。');
+ okTimer=setTimeout(()=>{
+ if(!btn.isConnected)return;
+ btn.innerHTML=icon('Copy');btn.classList.remove('ok');btn.dataset.tip='复制全文';hideTip();$('#announce').textContent='';
+ },1500)
+}
+function finish(status,notice,ico='CheckCircle'){
+ clearTimeout(waitTimer);closeDlg();pending='';mode='end';
+ const target=activePeer||peer;
+ viewLog.unshift({name:devices[target].name,amount:size(byteCount),status:status==='已接收'?'已送达':status==='已拒绝'?'对方已拒绝':status});
+ if(receiver)simLog.unshift({name:devices[0].name,amount:size(byteCount),status});
+ byteCount=0;$('#simulateFail').checked=false;
+ paint();toast(notice,ico);
+ guide(status==='已接收'?'可以点标题栏的双向箭头查看记录。关闭或直接复制后，记录里没有正文。':'本次请求已结束。文本记录不提供重新发送。','back','返回发送端');
+}
+function openLog(){
+ if(!log.hidden){hideMenu();return}
+ hideMenu();const rows=receiver?simLog:viewLog;
+ log.innerHTML='<div class="flex"><h3>传输</h3><button class="icon-button" data-do="clearLog" title="清除已结束记录" aria-label="清除已结束记录" '+(!rows.length?'disabled':'')+'>'+icon('Broom')+'</button></div><div class="entries">'+(rows.length?rows.map((r,i)=>'<div class="entry">'+icon(receiver?'ArrowDown':'ArrowUp')+'<div>纯文本<span class="mini">'+r.name+'</span></div><span class="far">'+r.status+' · '+r.amount+'</span><button class="icon-button" data-do="remove" data-item="'+i+'" title="移除记录" aria-label="移除记录">'+icon('Minus')+'</button></div>').join(''):'<p>暂无传输</p>')+'</div><footer>退出应用后自动清空传输记录</footer>';
+ log.hidden=false;flash.hidden=true;
+}
+function switchToSender(){
+ if(receiver&&mode==='end'){
+  [devices[0],devices[peer]]=[devices[peer],devices[0]];
+  viewLog=[];simLog=[];receiver=false;mode='home';paint();flash.hidden=true;
+ }
+}
+function changePeer(id){
+ if(mode==='waiting')return;
+ if(receiver&&mode==='end'){
+ const old=peer;
+ switchToSender();
+ if(id===0)id=old;
+ }
+ if(id>0)peer=id;
+ hideMenu();paint();
+}
+document.addEventListener('click',ev=>{
+ hideTip();
+ const platform=ev.target.closest('[data-platform]'),scene=ev.target.closest('[data-scene]');
+ if(platform){setPlatform(platform.dataset.platform);return}
+ if(scene){gotoScene(scene.dataset.scene);return}
+ const peerButton=ev.target.closest('[data-peer]');
+ const btn=ev.target.closest('[data-do]'),act=btn?.dataset.do;
+
+ if(peerButton){changePeer(Number(peerButton.dataset.peer));return}
+ if(!['log','clearLog','remove'].includes(act)&&(!ev.target.closest('.log,.device-menu')||btn))hideMenu();
+ if(!btn||btn.disabled)return;
+ if(mode==='waiting'&&!['reset','cancel','preview','simulate','theme','width'].includes(act))return;
+ if(['files','clip','edit'].includes(act)&&receiver)switchToSender();
+ if(mode==='offer' && ['view','copyNow','reject'].includes(act) && Date.now()>=deadline){finish('已超时','已超时，自动拒绝','Clock');return}
+ switch(act){
+ case 'reset':{const platform=app.dataset.os;reset();setPlatform(platform);break}
+ case 'back':reset(true);break;
+ case 'theme':{
+ const dark=app.dataset.theme==='light';app.dataset.theme=dark?'dark':'light';btn.innerHTML=icon(dark?'Sun':'Moon');break}
+ case 'width':{
+ const narrow=$('.mat').classList.toggle('narrow');btn.setAttribute('aria-pressed',narrow);btn.innerHTML=icon(narrow?'Desktop':'DeviceMobile')+'<span>'+(narrow?'标准窗口':'窄窗口')+'</span>';break}
+ case 'collapse':$('#work').dataset.collapsed=$('#work').dataset.collapsed!=='true';break;
+ case 'files':toast('此处会打开系统文件选择框','FolderOpen');break;
+ case 'edit':edit();break;
+ case 'clip':send(demoText);break;
+ case 'submit':send($('textarea').value);break;
+ case 'simulate':$('#simulateFail').checked=false;offer();break;
+ case 'preview':offer(false);break;
+ case 'cancel':finish('已取消','已取消发送','XCircle');break;
+ case 'view':showReceived();break;
+ case 'copyNow':if($('#simulateFail').checked)showReceived(true);else finish('已接收','已接收并复制到剪贴板');break;
+ case 'copyRead':copied(btn);break;
+ case 'reject':finish('已拒绝','已拒绝接收','XCircle');break;
+ case 'close':if(mode==='reading')finish('已接收','已关闭文本');else reset(true);break;
+ case 'log':openLog();break;
+ case 'clearLog':case 'remove':{
+ const rows=receiver?simLog:viewLog;
+ if(act==='clearLog')rows.length=0;else rows.splice(Number(btn.dataset.item),1);
+ log.hidden=true;openLog();break}
+ }
+});
+document.addEventListener('contextmenu',ev=>{
+ const t=ev.target.closest('[data-peer]');if(!t||!shade.hidden||mode==='waiting')return;
+ ev.preventDefault();const before=t.getBoundingClientRect();
+ changePeer(Number(t.dataset.peer));
+ const src=$(t.classList.contains('pin')?'.pin[aria-pressed=true]':'.device-row[aria-pressed=true]');
+ pop(src,ev,true);
+});
+document.addEventListener('keydown',ev=>{
+ if(ev.isComposing)return;
+ if(ev.key==='Escape'||(isMac()&&ev.metaKey&&ev.key==='.')){
+ hideTip();
+ ev.preventDefault();
+ if(!menu.hidden||!log.hidden){hideMenu();menuFocus?.focus({preventScroll:true})}
+ else if(mode==='edit'||mode==='reading')$('[data-do=close]').click();
+ else if(mode!=='waiting')flash.hidden=true;
+ }
+ if(!menu.hidden&&['ArrowUp','ArrowDown'].includes(ev.key)){
+ ev.preventDefault();const els=$$('#menu button:enabled');const i=els.indexOf(document.activeElement);els[(i+(ev.key==='ArrowUp'?-1:1)+els.length)%els.length].focus();
+ }
+ if(ev.key==='Enter'&&(isMac()?ev.metaKey:ev.ctrlKey)&&mode==='edit'&&ev.target.tagName==='TEXTAREA'){ev.preventDefault();$('[data-do=submit]').click()}
+ if(mode==='reading'&&ev.target.id==='received'&&(isMac()?ev.metaKey:ev.ctrlKey)&&ev.key.toLowerCase()==='a'){
+ ev.preventDefault();const selection=window.getSelection(),range=document.createRange();
+ range.selectNodeContents(ev.target);selection.removeAllRanges();selection.addRange(range);
+ }
+});
+window.addEventListener('resize',()=>{hideMenu();hideTip()});
+paint();
+
+</script>
+</body></html>

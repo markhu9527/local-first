@@ -40,6 +40,7 @@ function record({
 }) {
   return {
     transferId: id,
+    kind: "files",
     direction,
     peer,
     fileCount,

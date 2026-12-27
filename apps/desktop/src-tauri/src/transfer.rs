@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::discovery::DiscoveryState;
 
+mod clipboard;
 mod download;
 pub(crate) mod drag;
 mod queue;
@@ -24,12 +25,14 @@ mod receive;
 mod records;
 mod send;
 mod source;
+mod text;
 
+use clipboard::{TextAction, TextResult};
 use download::Cleanups;
 use queue::{Job, cancel_one, dismiss_records, drive};
 use receive::Inbox;
 use records::TransferSnapshot;
-use send::{enqueue, prepare};
+use send::{Batch, enqueue, prepare, prepare_text};
 
 const DOWNLOAD_DIR_ENV: &str = "LOCAL_FIRST_DOWNLOAD_DIR";
 
@@ -49,6 +52,13 @@ pub(crate) enum TransferError {
     RevealFailed,
     FileMoved,
     TooManyFiles,
+    EmptyText,
+    TextTooLarge,
+    InvalidText,
+    TextInterrupted,
+    NoClipboardText,
+    ClipboardReadFailed,
+    ClipboardWriteFailed,
     PeerOffline,
     FolderUnsupported,
     StaleDrop,
@@ -157,6 +167,16 @@ impl TransferRuntime {
         .await
     }
 
+    pub(crate) async fn send_text(
+        &self,
+        discovery: &DiscoveryState,
+        device_id: &str,
+        text: String,
+    ) -> Result<Uuid, TransferError> {
+        let batch = prepare_text(text, || discovery.transfer_target(device_id))?;
+        start_batch(&self.jobs, batch, None, None).await
+    }
+
     pub(crate) fn shutdown(&self) -> io::Result<()> {
         let Some(task) = self.task.lock().expect("传输任务锁已损坏").take() else {
             return Ok(());
@@ -224,6 +244,15 @@ async fn start_paths(
     lookup: impl FnOnce() -> (Option<DeviceInfo>, Vec<SocketAddrV4>),
 ) -> Result<Uuid, TransferError> {
     let batch = prepare(&paths, lookup).await?;
+    start_batch(jobs, batch, Some(paths), replaces).await
+}
+
+async fn start_batch(
+    jobs: &mpsc::UnboundedSender<Job>,
+    batch: Batch,
+    paths: Option<Vec<PathBuf>>,
+    replaces: Option<Uuid>,
+) -> Result<Uuid, TransferError> {
     let (reply, result) = oneshot::channel();
     jobs.send(Job::Start {
         batch,
@@ -329,6 +358,17 @@ pub(crate) async fn transfer_reveal(
 }
 
 #[tauri::command]
+pub(crate) async fn transfer_accept_text(
+    app: tauri::AppHandle,
+    state: State<'_, TransferRuntime>,
+    transfer_id: Uuid,
+    action: TextAction,
+) -> Result<TextResult, TransferError> {
+    let text = queue::accept_text(&state.jobs, transfer_id).await?;
+    Ok(clipboard::deliver_text(app, action, text).await)
+}
+
+#[tauri::command]
 pub(crate) async fn transfer_respond(
     app: tauri::AppHandle,
     state: State<'_, TransferRuntime>,
@@ -361,6 +401,46 @@ pub(crate) async fn transfer_respond(
         .send(Job::Finish(transfer_id, prepared, reply))
         .map_err(|_| TransferError::RequestExpired)?;
     finished.await.map_err(|_| TransferError::RequestExpired)?
+}
+
+#[tauri::command]
+pub(crate) async fn transfer_send_text(
+    state: State<'_, TransferRuntime>,
+    discovery: State<'_, DiscoveryState>,
+    device_id: String,
+    text: String,
+) -> Result<Uuid, TransferError> {
+    state.send_text(&discovery, &device_id, text).await
+}
+
+#[tauri::command]
+pub(crate) async fn transfer_read_clipboard(
+    app: tauri::AppHandle,
+) -> Result<String, TransferError> {
+    clipboard::read(app).await
+}
+
+#[tauri::command]
+pub(crate) async fn transfer_send_clipboard(
+    app: tauri::AppHandle,
+    state: State<'_, TransferRuntime>,
+    discovery: State<'_, DiscoveryState>,
+    device_id: String,
+) -> Result<Uuid, TransferError> {
+    clipboard::send(clipboard::read(app), |text| {
+        state.send_text(&discovery, &device_id, text)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn transfer_copy_text(
+    app: tauri::AppHandle,
+    text: String,
+) -> Result<(), TransferError> {
+    clipboard::deliver_text(app, TextAction::Copy, text)
+        .await
+        .into_copy_result()
 }
 
 #[tauri::command]

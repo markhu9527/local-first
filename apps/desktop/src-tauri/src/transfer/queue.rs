@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use local_first_core::transfer::{Incoming, ItemKind, TransferEvent};
+use local_first_core::transfer::{Incoming, ItemKind, RejectReason, TransferEvent, TransferState};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -13,19 +13,23 @@ use super::TransferError;
 use super::download::FirstPath;
 use super::receive::{Inbox, Prepared};
 use super::records::{
-    Direction, OfferedFile, RecordState, TransferRecord, TransferSnapshot, Update,
+    Direction, OfferedFile, RecordState, TransferContent, TransferRecord, TransferSnapshot, Update,
 };
 use super::send::Batch;
+use super::text::TextBody;
+
+type TextReply = oneshot::Sender<Result<String, TransferError>>;
 
 pub(super) enum Job {
     Start {
         batch: Batch,
-        paths: Vec<PathBuf>,
+        paths: Option<Vec<PathBuf>>,
         replaces: Option<Uuid>,
         reply: oneshot::Sender<Result<Uuid, TransferError>>,
     },
     RetrySource(Uuid, oneshot::Sender<Option<(String, Vec<PathBuf>)>>),
     Incoming(Incoming, u64, std::time::Instant),
+    AcceptText(Uuid, TextReply),
     Begin(
         Uuid,
         Vec<u32>,
@@ -43,6 +47,28 @@ pub(super) enum Job {
     Stop,
 }
 
+pub(super) async fn accept_text(
+    jobs: &UnboundedSender<Job>,
+    id: Uuid,
+) -> Result<String, TransferError> {
+    let (reply, result) = oneshot::channel();
+    jobs.send(Job::AcceptText(id, reply))
+        .map_err(|_| TransferError::TextInterrupted)?;
+    result.await.map_err(|_| TransferError::TextInterrupted)?
+}
+
+fn clear_pending(snapshot: &Mutex<TransferSnapshot>, id: Uuid) -> Update {
+    let mut records = snapshot.lock().expect("传输记录锁已损坏");
+    if let Some(record) = records
+        .records
+        .iter_mut()
+        .find(|record| record.transfer_id == id)
+    {
+        record.pending = None;
+    }
+    records.changed()
+}
+
 pub(super) async fn cancel_one(jobs: &UnboundedSender<Job>, id: Uuid) -> Result<(), TransferError> {
     let (reply, result) = oneshot::channel();
     jobs.send(Job::Cancel(id, reply))
@@ -52,6 +78,25 @@ pub(super) async fn cancel_one(jobs: &UnboundedSender<Job>, id: Uuid) -> Result<
         Ok(false) => Err(TransferError::CancelDenied),
         Err(_) => Err(TransferError::CancelFailed),
     }
+}
+
+fn outgoing_metadata(batch: &Batch) -> Option<(TransferContent, u128)> {
+    let (first, rest) = batch.items.split_first()?;
+    let mut total_bytes = u128::from(first.size);
+    let content = match &first.kind {
+        ItemKind::Text if rest.is_empty() => TransferContent::Text,
+        ItemKind::Text => return None,
+        ItemKind::File { name } => {
+            for item in rest {
+                if !matches!(item.kind, ItemKind::File { .. }) {
+                    return None;
+                }
+                total_bytes += u128::from(item.size);
+            }
+            TransferContent::files(batch.items.len(), name)
+        }
+    };
+    Some((content, total_bytes))
 }
 
 pub(super) async fn drive<Fut, C>(
@@ -68,6 +113,7 @@ pub(super) async fn drive<Fut, C>(
 {
     let mut sources = HashMap::<Uuid, Vec<PathBuf>>::new();
     let mut saved = HashMap::<Uuid, FirstPath>::new();
+    let mut texts = HashMap::<Uuid, (TextBody, TextReply)>::new();
     let mut cancels = tokio::task::JoinSet::new();
     while let Some(job) = rx.recv().await {
         match job {
@@ -77,6 +123,11 @@ pub(super) async fn drive<Fut, C>(
                 replaces,
                 reply,
             } => {
+                let Some((content, total_bytes)) = outgoing_metadata(&batch) else {
+                    let _ = reply.send(Err(TransferError::StartFailed));
+                    continue;
+                };
+                let paths = paths.filter(|_| matches!(content, TransferContent::Files { .. }));
                 if let Some(old) = replaces {
                     let allowed = {
                         let records = snapshot.lock().expect("传输记录锁已损坏");
@@ -84,7 +135,9 @@ pub(super) async fn drive<Fut, C>(
                             record.transfer_id == old
                                 && record.can_retry()
                                 && record.peer.device_id == batch.peer.device_id
-                        }) && sources.get(&old) == Some(&paths)
+                        }) && paths
+                            .as_ref()
+                            .is_some_and(|paths| sources.get(&old) == Some(paths))
                     };
                     if !allowed {
                         let _ = reply.send(Err(TransferError::RetryDenied));
@@ -92,18 +145,14 @@ pub(super) async fn drive<Fut, C>(
                     }
                 }
                 let peer = batch.peer.clone();
-                let file_count = u32::try_from(batch.items.len()).unwrap_or(u32::MAX);
-                let first_file_name = match batch.items.first().map(|item| &item.kind) {
-                    Some(ItemKind::File { name }) => name.clone(),
-                    _ => String::new(),
-                };
-                let total_bytes = batch.items.iter().map(|item| u128::from(item.size)).sum();
                 match submit(batch).await {
                     Ok(id) => {
                         if let Some(old) = replaces {
                             sources.remove(&old);
                         }
-                        sources.insert(id, paths);
+                        if let Some(paths) = paths {
+                            sources.insert(id, paths);
+                        }
                         let started_at = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .map(|elapsed| elapsed.as_millis() as u64)
@@ -117,9 +166,7 @@ pub(super) async fn drive<Fut, C>(
                                 transfer_id: id,
                                 direction: Direction::Send,
                                 peer,
-                                file_count,
-                                first_file_name,
-                                accepted_count: None,
+                                content,
                                 transferred_bytes: 0,
                                 total_bytes,
                                 state: RecordState::Connecting,
@@ -164,40 +211,43 @@ pub(super) async fn drive<Fut, C>(
                     attention();
                 }
             }
+            Job::AcceptText(id, reply) => match inbox.accept_text(id, std::time::Instant::now()) {
+                Ok(body) => {
+                    texts.insert(id, (body, reply));
+                    publish(clear_pending(snapshot, id));
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                }
+            },
             Job::Begin(id, indices, reply) => {
                 let result = inbox.begin(id, &indices, std::time::Instant::now());
                 if result.as_ref().is_ok_and(|files| files.is_empty()) {
-                    let update = {
-                        let mut records = snapshot.lock().expect("传输记录锁已损坏");
-                        if let Some(record) = records
-                            .records
-                            .iter_mut()
-                            .find(|record| record.transfer_id == id)
-                        {
-                            record.pending = None;
-                        }
-                        records.changed()
-                    };
-                    publish(update);
+                    publish(clear_pending(snapshot, id));
                 }
                 let _ = reply.send(result);
             }
             Job::Finish(id, items, reply) => {
                 let result = inbox.finish(id, items, std::time::Instant::now());
                 match result {
-                    Ok((accepted_count, total_bytes, first)) => {
-                        saved.insert(id, first.path);
+                    Ok((count, total_bytes, first)) => {
                         let update = {
                             let mut records = snapshot.lock().expect("传输记录锁已损坏");
                             if let Some(record) = records
                                 .records
                                 .iter_mut()
                                 .find(|record| record.transfer_id == id)
+                                && let TransferContent::Files {
+                                    accepted_count,
+                                    first_file_name,
+                                    ..
+                                } = &mut record.content
                             {
+                                saved.insert(id, first.path);
                                 record.pending = None;
-                                record.accepted_count = Some(accepted_count);
+                                *accepted_count = Some(count);
                                 record.total_bytes = total_bytes;
-                                record.first_file_name = first.name;
+                                *first_file_name = first.name;
                             }
                             records.changed()
                         };
@@ -235,60 +285,54 @@ pub(super) async fn drive<Fut, C>(
                 }
             }
             Job::Event(event) => {
-                let transfer_id = match &event {
-                    TransferEvent::State { transfer_id, .. }
-                    | TransferEvent::Progress { transfer_id, .. } => Some(*transfer_id),
+                let id = match &event {
+                    TransferEvent::State { transfer_id, state }
+                        if !matches!(state, TransferState::Waiting) =>
+                    {
+                        inbox.release(*transfer_id);
+                        Some(*transfer_id)
+                    }
                     _ => None,
                 };
-                if let TransferEvent::State { transfer_id, state } = &event
-                    && !matches!(state, local_first_core::transfer::TransferState::Waiting)
-                {
-                    inbox.release(*transfer_id);
-                }
                 let update = snapshot.lock().expect("传输记录锁已损坏").apply(event);
-                if let Some(update) = update {
-                    if let Some(id) = transfer_id {
-                        let drop_paths = snapshot
-                            .lock()
-                            .expect("传输记录锁已损坏")
-                            .records
-                            .iter()
-                            .find(|record| record.transfer_id == id)
-                            .is_some_and(|record| {
-                                matches!(
-                                    record.state,
-                                    RecordState::Completed
-                                        | RecordState::Rejected {
-                                            reason:
-                                                local_first_core::transfer::RejectReason::Invalid
-                                        }
-                                )
-                            });
-                        if drop_paths {
-                            sources.remove(&id);
-                        }
+                let Some(update) = update else { continue };
+                let mut delivery = None;
+                if let (Some(id), Update::Changed(records)) = (id, &update)
+                    && let Some(record) = records
+                        .records
+                        .iter()
+                        .find(|record| record.transfer_id == id)
+                    && record.state.is_terminal()
+                {
+                    if matches!(
+                        record.state,
+                        RecordState::Completed
+                            | RecordState::Rejected {
+                                reason: RejectReason::Invalid
+                            }
+                    ) {
+                        sources.remove(&id);
                     }
-                    if let Some(id) = transfer_id {
-                        let release_saved = snapshot
-                            .lock()
-                            .expect("传输记录锁已损坏")
-                            .records
-                            .iter()
-                            .find(|record| record.transfer_id == id)
-                            .is_some_and(|record| {
-                                record.direction == Direction::Receive
-                                    && matches!(
-                                        record.state,
-                                        RecordState::Rejected { .. }
-                                            | RecordState::Cancelled { .. }
-                                            | RecordState::Failed { .. }
-                                    )
-                            });
-                        if release_saved {
-                            saved.remove(&id);
-                        }
+                    if record.direction == Direction::Receive
+                        && record.state != RecordState::Completed
+                    {
+                        saved.remove(&id);
                     }
-                    publish(update);
+                    if let Some((mut body, reply)) = texts.remove(&id) {
+                        // 写入端关闭仅代表正文就绪，首个终态决定能否交付。
+                        let result = match (&record.state, body.try_recv()) {
+                            (RecordState::Completed, Ok(Ok(text))) => Ok(text),
+                            (_, Ok(Err(TransferError::InvalidText))) => {
+                                Err(TransferError::InvalidText)
+                            }
+                            _ => Err(TransferError::TextInterrupted),
+                        };
+                        delivery = Some((reply, result));
+                    }
+                }
+                publish(update);
+                if let Some((reply, result)) = delivery {
+                    let _ = reply.send(result);
                 }
             }
             Job::Cancel(id, reply) => {
@@ -313,6 +357,8 @@ pub(super) async fn drive<Fut, C>(
             Job::Stop => break,
         }
     }
+    drop(rx);
+    drop(texts);
     while cancels.join_next().await.is_some() {}
 }
 
@@ -414,7 +460,10 @@ pub(super) fn reveal_path(
         .records
         .iter()
         .find(|record| record.transfer_id == id)?;
-    if record.direction != Direction::Receive || record.state != RecordState::Completed {
+    if record.direction != Direction::Receive
+        || record.state != RecordState::Completed
+        || !matches!(record.content, TransferContent::Files { .. })
+    {
         return None;
     }
     saved.get(&id)?.get().cloned()
@@ -427,10 +476,11 @@ mod tests {
     use crate::transfer::download::FirstPath;
     use crate::transfer::receive::Inbox;
     use crate::transfer::records::{
-        Direction, FailReason, RecordState, TransferRecord, TransferSnapshot,
+        CancelBy, Direction, FailReason, PendingOffer, RecordState, TransferContent,
+        TransferRecord, TransferSnapshot,
     };
-    use crate::transfer::send::Batch;
-    use crate::transfer::{retry_source, start_paths};
+    use crate::transfer::send::{Batch, prepare_text};
+    use crate::transfer::{retry_source, start_batch, start_paths};
     use local_first_core::discovery::DeviceInfo;
     use local_first_core::identity::Platform;
     use local_first_core::transfer::{
@@ -470,6 +520,16 @@ mod tests {
         }
     }
 
+    fn text_batch() -> Batch {
+        prepare_text("测试正文".into(), || {
+            (
+                Some(peer()),
+                vec![SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9)],
+            )
+        })
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn early_events() {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -492,7 +552,7 @@ mod tests {
         });
         tx.send(Job::Start {
             batch: offered,
-            paths: Vec::new(),
+            paths: Some(Vec::new()),
             replaces: None,
             reply,
         })
@@ -557,6 +617,7 @@ mod tests {
         assert_eq!(result.await.unwrap(), Ok(id));
         assert_eq!(updates.len(), 5);
         assert_eq!(updates[0]["records"].as_array().unwrap().len(), 1);
+        assert_eq!(updates[0]["records"][0]["kind"], "files");
         assert_eq!(updates[0]["records"][0]["state"]["kind"], "connecting");
         assert_eq!(updates[1]["records"][0]["state"]["kind"], "waiting");
         assert_eq!(updates[1]["records"][0]["acceptedCount"], json!(null));
@@ -578,46 +639,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn early_events_for_text() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let snapshot = Mutex::new(TransferSnapshot::default());
+        let id = Uuid::from_u128(1);
+        let mut updates = Vec::new();
+        let mut inbox = Inbox::default();
+        let submit = |_: Batch| {
+            for state in [
+                TransferState::Connecting,
+                TransferState::Waiting,
+                TransferState::Rejected(RejectReason::Declined),
+            ] {
+                tx.send(Job::Event(TransferEvent::State {
+                    transfer_id: id,
+                    state,
+                }))
+                .unwrap();
+            }
+            std::future::ready(Ok(id))
+        };
+        let caller = async {
+            assert_eq!(start_batch(&tx, text_batch(), None, None).await, Ok(id));
+            assert_eq!(retry_source(&tx, id).await, Err(TransferError::RetryDenied));
+            tx.send(Job::Stop).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                drive(
+                    rx,
+                    &snapshot,
+                    submit,
+                    |update| updates.push(json!(update)),
+                    &mut inbox,
+                    || {},
+                    |_| std::future::ready(false),
+                ),
+                caller
+            );
+        })
+        .await
+        .unwrap();
+        assert_eq!(updates.len(), 3);
+        for frame in &updates {
+            let rows = frame["records"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["transferId"], json!(id));
+            assert_eq!(rows[0]["kind"], "text");
+            assert_eq!(rows[0]["totalBytes"], "12");
+            assert!(!frame.to_string().contains("测试正文"));
+        }
+        assert_eq!(updates[1]["records"][0]["state"]["kind"], "waiting");
+        assert_eq!(
+            updates[2]["records"][0]["state"],
+            json!({"kind": "rejected", "reason": "declined"})
+        );
+    }
+
+    #[tokio::test]
     async fn failed_enqueue() {
         let (tx, rx) = mpsc::unbounded_channel();
         let snapshot = Mutex::new(TransferSnapshot::default());
-        let (reply, result) = oneshot::channel();
-        tx.send(Job::Start {
-            batch: batch(),
-            paths: Vec::new(),
-            replaces: None,
-            reply,
-        })
-        .unwrap();
-        let submit_tx = tx.clone();
-        let mut updates = Vec::new();
         let mut inbox = Inbox::default();
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            drive(
-                rx,
-                &snapshot,
-                |_: Batch| {
-                    let submit_tx = submit_tx.clone();
-                    let snapshot = &snapshot;
-                    async move {
-                        assert!(snapshot.try_lock().is_ok());
-                        submit_tx.send(Job::Stop).unwrap();
-                        Err(TransferError::TooManyFiles)
-                    }
-                },
-                |update| {
-                    assert!(snapshot.try_lock().is_ok());
-                    updates.push(json!(update));
-                },
-                &mut inbox,
-                || {},
-                |_| std::future::ready(false),
-            ),
-        )
+        let submit = |batch: Batch| {
+            assert!(snapshot.try_lock().is_ok());
+            assert_eq!(batch.items.len(), 1, "无效清单不应提交给 Core");
+            std::future::ready(Err(match batch.items[0].kind {
+                ItemKind::Text => TransferError::StartFailed,
+                ItemKind::File { .. } => TransferError::TooManyFiles,
+            }))
+        };
+        let caller = async {
+            assert_eq!(
+                start_batch(&tx, batch(), Some(Vec::new()), None).await,
+                Err(TransferError::TooManyFiles)
+            );
+            assert_eq!(
+                start_batch(&tx, text_batch(), None, None).await,
+                Err(TransferError::StartFailed)
+            );
+            let mut empty = batch();
+            empty.items.clear();
+            let mut mixed = batch();
+            mixed.items.extend(text_batch().items);
+            let mut multiple = text_batch();
+            multiple.items.extend(text_batch().items);
+            for invalid in [empty, mixed, multiple] {
+                assert_eq!(
+                    start_batch(&tx, invalid, None, None).await,
+                    Err(TransferError::StartFailed)
+                );
+            }
+            tx.send(Job::Stop).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                drive(
+                    rx,
+                    &snapshot,
+                    submit,
+                    |_| panic!("入队失败不应发布记录"),
+                    &mut inbox,
+                    || {},
+                    |_| std::future::ready(false),
+                ),
+                caller
+            );
+        })
         .await
         .unwrap();
-        assert!(result.await.unwrap().is_err() && updates.is_empty());
         assert_eq!(*snapshot.lock().unwrap(), TransferSnapshot::default());
     }
 
@@ -659,11 +789,25 @@ mod tests {
                 state: TransferState::Rejected(RejectReason::Declined),
             }))
             .unwrap();
+            // 迟到的完成事件不能清除仍可重发的文件路径。
+            tx.send(Job::Event(TransferEvent::State {
+                transfer_id: old,
+                state: TransferState::Completed,
+            }))
+            .unwrap();
             assert_eq!(
                 retry_source(&tx, old).await.unwrap(),
                 (peer().device_id, paths.clone())
             );
             let before = snapshot.lock().unwrap().clone();
+            for supplied in [None, Some(paths.clone())] {
+                assert_eq!(
+                    start_batch(&tx, text_batch(), supplied, Some(old)).await,
+                    Err(TransferError::RetryDenied)
+                );
+                assert_eq!(*snapshot.lock().unwrap(), before);
+                assert_eq!(retry_source(&tx, old).await.unwrap().1, paths);
+            }
             let expected = [
                 TransferError::FileUnreadable {
                     file_name: "空.txt".into(),
@@ -774,9 +918,7 @@ mod tests {
                 transfer_id: Uuid::from_u128(9),
                 direction: Direction::Receive,
                 peer: peer(),
-                file_count: 1,
-                first_file_name: "其他.bin".into(),
-                accepted_count: None,
+                content: TransferContent::files(1, "其他.bin"),
                 transferred_bytes: 0,
                 total_bytes: 1,
                 state: crate::transfer::records::RecordState::Rejected {
@@ -887,7 +1029,7 @@ mod tests {
         let (reply, result) = oneshot::channel();
         tx.send(Job::Start {
             batch: batch(),
-            paths: Vec::new(),
+            paths: Some(Vec::new()),
             replaces: None,
             reply,
         })
@@ -1070,9 +1212,11 @@ mod tests {
             transfer_id: id,
             direction,
             peer: peer(),
-            file_count: 1,
-            first_file_name: "空.txt".into(),
-            accepted_count: Some(1),
+            content: TransferContent::Files {
+                file_count: 1,
+                first_file_name: "空.txt".into(),
+                accepted_count: Some(1),
+            },
             transferred_bytes: 0,
             total_bytes: 0,
             state,
@@ -1080,6 +1224,59 @@ mod tests {
             ended_at: Some(2),
             pending: None,
             had_later_send: false,
+        }
+    }
+
+    fn sample_text_record(id: Uuid, direction: Direction, state: RecordState) -> TransferRecord {
+        TransferRecord {
+            content: TransferContent::Text,
+            total_bytes: 12,
+            ..sample_record(id, direction, state)
+        }
+    }
+
+    #[test]
+    fn text_record_shape() {
+        let record = TransferRecord {
+            started_at: 1_000,
+            ended_at: None,
+            pending: Some(PendingOffer {
+                files: None,
+                expires_at: 61_000,
+            }),
+            ..sample_text_record(Uuid::from_u128(1), Direction::Receive, RecordState::Waiting)
+        };
+        let j = json!(record);
+        assert_eq!(j["kind"], "text");
+        assert_eq!(j["state"]["kind"], "waiting");
+        assert_eq!(j["totalBytes"], "12");
+        assert_eq!(j["pending"], json!({"expiresAt": 61000}));
+        assert!(
+            ["fileCount", "firstFileName", "acceptedCount", "text"]
+                .iter()
+                .all(|k| j.get(*k).is_none())
+        );
+    }
+
+    #[test]
+    fn text_send_cannot_retry() {
+        let mut record =
+            sample_text_record(Uuid::from_u128(1), Direction::Send, RecordState::Waiting);
+        assert!(record.can_cancel());
+        for state in [
+            RecordState::Failed {
+                reason: FailReason::Io,
+            },
+            RecordState::Rejected {
+                reason: RejectReason::Declined,
+            },
+            RecordState::Cancelled {
+                by: CancelBy::Local,
+                reason: CancelReason::User,
+            },
+        ] {
+            record.state = state;
+            assert!(!record.can_retry());
         }
     }
 
@@ -1097,6 +1294,7 @@ mod tests {
         let receiving = Uuid::from_u128(3);
         let failed = Uuid::from_u128(4);
         let completed = Uuid::from_u128(5);
+        let text = Uuid::from_u128(6);
         let unknown = Uuid::from_u128(9);
         let snapshot = TransferSnapshot {
             sequence: 0,
@@ -1111,12 +1309,14 @@ mod tests {
                     },
                 ),
                 sample_record(completed, Direction::Receive, RecordState::Completed),
+                sample_text_record(text, Direction::Receive, RecordState::Completed),
             ],
         };
         let mut saved = std::collections::HashMap::new();
         saved.insert(sent, slot.clone());
         saved.insert(receiving, slot.clone());
         saved.insert(failed, slot.clone());
+        saved.insert(text, slot.clone());
         saved.insert(completed, slot);
 
         let unknown = reveal_path(&snapshot, &saved, unknown);
@@ -1126,6 +1326,7 @@ mod tests {
         let completed = reveal_path(&snapshot, &saved, completed);
         assert_eq!([unknown, sent, receiving, failed], [None, None, None, None]);
         assert_eq!(completed, Some(dst.clone()));
+        assert_eq!(reveal_path(&snapshot, &saved, text), None);
         assert!(
             !serde_json::to_string(&snapshot)
                 .unwrap()

@@ -8,6 +8,8 @@ use serde::{Serialize, Serializer};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+use super::send::MAX_TEXT_BYTES;
+
 fn unix_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -34,7 +36,8 @@ pub(crate) struct OfferedFile {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PendingOffer {
-    pub(crate) files: Vec<OfferedFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) files: Option<Vec<OfferedFile>>,
     pub(crate) expires_at: u64,
 }
 
@@ -126,14 +129,38 @@ impl RecordState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum TransferContent {
+    Files {
+        file_count: u32,
+        first_file_name: String,
+        accepted_count: Option<u32>,
+    },
+    Text,
+}
+
+impl TransferContent {
+    pub(super) fn files(count: usize, first_name: &str) -> Self {
+        Self::Files {
+            file_count: u32::try_from(count).unwrap_or(u32::MAX),
+            first_file_name: first_name.to_owned(),
+            accepted_count: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TransferRecord {
     pub(crate) transfer_id: Uuid,
     pub(crate) direction: Direction,
     pub(crate) peer: DeviceInfo,
-    pub(crate) file_count: u32,
-    pub(crate) first_file_name: String,
-    pub(crate) accepted_count: Option<u32>,
+    #[serde(flatten)]
+    pub(crate) content: TransferContent,
     #[serde(serialize_with = "serialize_bytes")]
     pub(crate) transferred_bytes: u128,
     #[serde(serialize_with = "serialize_bytes")]
@@ -150,22 +177,35 @@ pub(crate) struct TransferRecord {
 
 impl TransferRecord {
     pub(crate) fn incoming(peer_id: &str, offer: &Offer, started_at: u64) -> Option<Self> {
-        if offer.items.is_empty() {
-            return None;
-        }
-        let mut files = Vec::with_capacity(offer.items.len());
-        let mut total_bytes = 0u128;
-        for item in &offer.items {
-            let ItemKind::File { name } = &item.kind else {
-                return None;
-            };
-            files.push(OfferedFile {
-                index: item.index,
-                name: name.clone(),
-                size: item.size,
-            });
-            total_bytes += u128::from(item.size);
-        }
+        let (first, rest) = offer.items.split_first()?;
+        let (content, total_bytes, files) = match &first.kind {
+            ItemKind::Text => {
+                if !rest.is_empty() || !(1..=MAX_TEXT_BYTES as u64).contains(&first.size) {
+                    return None;
+                }
+                (TransferContent::Text, u128::from(first.size), None)
+            }
+            ItemKind::File { name } => {
+                let mut files = Vec::with_capacity(offer.items.len());
+                let mut total = 0u128;
+                for item in &offer.items {
+                    let ItemKind::File { name } = &item.kind else {
+                        return None;
+                    };
+                    files.push(OfferedFile {
+                        index: item.index,
+                        name: name.clone(),
+                        size: item.size,
+                    });
+                    total += u128::from(item.size);
+                }
+                (
+                    TransferContent::files(files.len(), name),
+                    total,
+                    Some(files),
+                )
+            }
+        };
         Some(Self {
             transfer_id: offer.transfer_id,
             direction: Direction::Receive,
@@ -174,9 +214,7 @@ impl TransferRecord {
                 display_name: format_name(offer.sender_platform, peer_id),
                 platform: offer.sender_platform,
             },
-            file_count: u32::try_from(files.len()).unwrap_or(u32::MAX),
-            first_file_name: files[0].name.clone(),
-            accepted_count: None,
+            content,
             transferred_bytes: 0,
             total_bytes,
             state: RecordState::Waiting,
@@ -192,6 +230,7 @@ impl TransferRecord {
 
     pub(super) fn can_retry(&self) -> bool {
         self.direction == Direction::Send
+            && matches!(self.content, TransferContent::Files { .. })
             && match &self.state {
                 RecordState::Rejected { reason } => *reason != RejectReason::Invalid,
                 RecordState::Failed { .. } | RecordState::Cancelled { .. } => true,
@@ -275,8 +314,10 @@ impl TransferSnapshot {
                 if record.state == next {
                     return None;
                 }
-                if let Some((accepted_count, total_bytes)) = approved {
-                    record.accepted_count = Some(accepted_count);
+                if let Some((count, total_bytes)) = approved {
+                    if let TransferContent::Files { accepted_count, .. } = &mut record.content {
+                        *accepted_count = Some(count);
+                    }
                     record.total_bytes = total_bytes;
                 }
                 if matches!(next, RecordState::Completed) {
@@ -317,7 +358,9 @@ impl TransferSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::{CancelBy, Direction, FailReason, RecordState, TransferSnapshot, Update};
+    use super::{
+        CancelBy, Direction, FailReason, RecordState, TransferContent, TransferSnapshot, Update,
+    };
     use local_first_core::discovery::DeviceInfo;
     use local_first_core::identity::Platform;
     use local_first_core::transfer::{
@@ -340,9 +383,7 @@ mod tests {
             transfer_id: Uuid::from_u128(1),
             direction: Direction::Send,
             peer: peer(),
-            file_count: 1,
-            first_file_name: "样本.bin".into(),
-            accepted_count: None,
+            content: TransferContent::files(1, "样本.bin"),
             transferred_bytes: 0,
             total_bytes: 100,
             state: RecordState::Connecting,
@@ -524,7 +565,7 @@ mod tests {
     fn zero_only_approved() {
         let id = Uuid::from_u128(1);
         let mut s = sending_snapshot();
-        s.records[0].file_count = 2;
+        s.records[0].content = TransferContent::files(2, "样本.bin");
         s.changed();
         let state = |state| TransferEvent::State {
             transfer_id: id,
@@ -537,10 +578,14 @@ mod tests {
         .unwrap();
         s.apply(state(TransferState::Completed)).unwrap();
         let r = &s.records[0];
-        assert_eq!(
-            (r.accepted_count, r.total_bytes, r.transferred_bytes),
-            (Some(1), 0, 0)
-        );
+        assert!(matches!(
+            r.content,
+            TransferContent::Files {
+                accepted_count: Some(1),
+                ..
+            }
+        ));
+        assert_eq!((r.total_bytes, r.transferred_bytes), (0, 0));
     }
 
     #[test]
@@ -648,6 +693,10 @@ mod tests {
         let (peer_id, offer) = verified_offer();
         let r = super::TransferRecord::incoming(&peer_id, &offer, 1_000).unwrap();
         let j = serde_json::json!(r);
+        assert_eq!(j["kind"], "files");
+        assert_eq!(j["fileCount"], 2);
+        assert_eq!(j["firstFileName"], "甲.bin");
+        assert_eq!(j.get("acceptedCount"), Some(&json!(null)));
         assert_eq!(j["peer"]["displayName"], "Windows · K7QD");
         assert_eq!(j["peer"]["deviceId"], peer_id);
         assert_eq!(j["totalBytes"], "18446744073709551616");
@@ -659,6 +708,32 @@ mod tests {
             ]})
         );
         assert!(!j.to_string().contains("冒名"));
+    }
+
+    #[test]
+    fn text_offer() {
+        let (peer_id, mut offer) = verified_offer();
+        offer.items.truncate(1);
+        let item = &mut offer.items[0];
+        item.kind = local_first_core::transfer::ItemKind::Text;
+        item.size = 3;
+        let r = super::TransferRecord::incoming(&peer_id, &offer, 1_000).unwrap();
+        let j = json!(r);
+        assert_eq!(j["kind"], "text");
+        assert_eq!(j["peer"]["deviceId"], peer_id);
+        assert_eq!(j["peer"]["displayName"], "Windows · K7QD");
+        assert_eq!(j["totalBytes"], "3");
+        assert_eq!(j["pending"], json!({"expiresAt": 61000}));
+        for key in ["firstFileName", "fileCount", "acceptedCount"] {
+            assert!(j.get(key).is_none());
+        }
+        for (size, valid) in [(0, false), (1, true), (1_048_576, true), (1_048_577, false)] {
+            offer.items[0].size = size;
+            assert_eq!(
+                super::TransferRecord::incoming(&peer_id, &offer, 0).is_some(),
+                valid
+            );
+        }
     }
 
     #[test]
@@ -727,6 +802,9 @@ mod tests {
     fn rejects_mixed_or_empty_offer() {
         let (peer_id, mut offer) = verified_offer();
         offer.items[1].kind = local_first_core::transfer::ItemKind::Text;
+        assert!(super::TransferRecord::incoming(&peer_id, &offer, 0).is_none());
+        offer.items[0].kind = local_first_core::transfer::ItemKind::Text;
+        offer.items[0].size = 3;
         assert!(super::TransferRecord::incoming(&peer_id, &offer, 0).is_none());
         offer.items.clear();
         assert!(super::TransferRecord::incoming(&peer_id, &offer, 0).is_none());

@@ -22,6 +22,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { assertDeviceMenu } from "./device-menu.mjs";
 import { assertFileDrag } from "./file-drag.mjs";
+import { verifyTextPair } from "./text-transfer.mjs";
 import { offer, runFlows } from "./transfer-acceptance.mjs";
 import { runLoad } from "./transfer-load.mjs";
 import { preparePairFiles, verifyFilePair } from "./transfer-pair.mjs";
@@ -29,7 +30,7 @@ import { progressFrames, readDeviceProgress } from "./transfer-progress.mjs";
 import { assertPanel } from "./transfer-panel.mjs";
 import { setTheme, toggleSettings, twoFrames } from "./ui.mjs";
 
-// Run from the repository root. Two-desktop --pair needs no Core peer.
+// Run from the repository root. Two-desktop --pair and --text need no Core peer.
 const executable = resolve("target/debug/local-first.exe");
 const releaseExecutable = resolve("target/release/local-first.exe");
 const loopback = "127.0.0.1";
@@ -200,9 +201,11 @@ async function attach(app, debugPort, { timeout, inspect, origin } = {}) {
     throw error;
   }
   const pending = new Map();
+  const listenersByMethod = new Map();
   let nextId = 0;
   socket.addEventListener("message", ({ data }) => {
-    const { id, result, error } = JSON.parse(data);
+    const { id, result, error, method, params } = JSON.parse(data);
+    listenersByMethod.get(method)?.(params);
     const request = pending.get(id);
     if (!request) return;
     clearTimeout(request.timer);
@@ -225,6 +228,10 @@ async function attach(app, debugPort, { timeout, inspect, origin } = {}) {
   const cdp = {
     command,
     attachedUrl: target.url,
+    listen(method, callback) {
+      listenersByMethod.set(method, callback);
+      return () => listenersByMethod.delete(method);
+    },
     async evaluate(expression) {
       const result = await command("Runtime.evaluate", {
         expression,
@@ -4194,7 +4201,7 @@ async function assertSendErrorLayout(cdp) {
   const measure = () =>
     cdp.evaluate(`(() => {
       const status = document.querySelector(".radar-header [role=status]");
-      const button = document.querySelector(".radar-header .send-button");
+      const button = document.querySelector(".radar-header .send-wrap");
       const error = document.querySelector(".send-error");
       const header = document.querySelector(".radar-header");
       const statusBox = status.getBoundingClientRect();
@@ -4212,9 +4219,13 @@ async function assertSendErrorLayout(cdp) {
       const longWraps = error.scrollWidth <= error.clientWidth + 1 && error.getBoundingClientRect().height > 16;
       error.textContent = original;
       return {
-        singleRow: statusBox.right <= buttonBox.left &&
+        singleRow: statusBox.right + 8 <= buttonBox.left &&
           statusBox.top >= buttonBox.top && statusBox.bottom <= buttonBox.bottom,
-        errorOwnRow: errorBox.top >= Math.max(statusBox.bottom, buttonBox.bottom) - 1,
+        errorOwnRow: errorBox.top >= Math.max(statusBox.bottom, buttonBox.bottom) + 7,
+        strip: [...button.querySelectorAll("button")].map(el => {
+          const r = el.getBoundingClientRect();
+          return [r.width, r.height, r.left - buttonBox.left, r.top - buttonBox.top];
+        }),
         errorWide: errorBox.width >= headerBox.width * 0.7,
         overlapsButton: overlap,
         overflow:
@@ -4240,6 +4251,11 @@ async function assertSendErrorLayout(cdp) {
       for (const theme of ["light", "dark"]) {
         await setTheme(cdp, theme);
         const layout = await measure();
+        assert.deepEqual(layout.strip, [
+          [32, 32, 0, 0],
+          [32, 32, width === 320 ? 38 : 40, 0],
+          [32, 32, width === 320 ? 76 : 80, 0],
+        ]);
         assert.equal(
           layout.singleRow,
           true,
@@ -4494,11 +4510,279 @@ async function assertResend(fixture, scenario) {
   }, "restored completed status");
 }
 
+// Only the --send fixture intercepts text commands. No test needs the host clipboard.
+function installTextFixture() {
+  const fetch = window.fetch.bind(window);
+  const calls = [];
+  const replies = [];
+  window.textFixture = { calls, replies };
+  window.fetch = (input, init) => {
+    const command = typeof input === "string" && input.split("/").at(-1);
+    if (
+      !/^transfer_(read_clipboard|send_clipboard|send_text|accept_text|copy_text)$/u.test(command)
+    )
+      return fetch(input, init);
+    calls.push([command, JSON.parse(init.body)]);
+    return new Promise((resolve) => {
+      replies.push((value) =>
+        resolve(
+          new Response(JSON.stringify(value), {
+            headers: {
+              "Content-Type": "application/json",
+              "Tauri-Response": value.code ? "error" : "ok",
+            },
+          }),
+        ),
+      );
+    });
+  };
+}
+
+async function exerciseTextEditor(peer) {
+  const { calls, replies } = window.textFixture;
+  const query = (selector) => document.querySelector(selector);
+  const settle = () =>
+    new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+  function check(ok, description) {
+    if (!ok) throw new Error(description);
+  }
+  const editor = () => query("dialog[open] textarea");
+  const submit = () => query("dialog[open] .send-button");
+  const input = (text) => {
+    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    set.call(editor(), text);
+    editor().dispatchEvent(new InputEvent("input", { bubbles: true }));
+  };
+  const key = (key, options = {}) =>
+    editor().dispatchEvent(
+      new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...options }),
+    );
+  const [edit, direct] = document.querySelectorAll(".send-wrap button");
+  const open = async () => {
+    const count = calls.length;
+    edit.focus();
+    edit.click();
+    edit.click();
+    await settle();
+    check(editor() && editor() === document.activeElement, "initial editor focus");
+    check(
+      calls.length === count + 1 && calls.at(-1)[0] === "transfer_read_clipboard",
+      "one read per draft",
+    );
+    check(submit().disabled && !editor().value, "empty draft");
+    check(query(".transfers-button").disabled && direct.disabled, "blocked background");
+    return replies.at(-1);
+  };
+  const twin = { ...peer, deviceId: "A".repeat(52) };
+  let sequence = 1_000_000;
+  const emit = async (type, snapshot) => {
+    window.dispatchEvent(new CustomEvent(type, { detail: { ...snapshot, sequence: ++sequence } }));
+    await settle();
+  };
+  const peers = (peers) =>
+    emit("discovery-changed", {
+      peers,
+      localName: "Local",
+      localPlatform: "windows",
+      status: { kind: "running" },
+    });
+  const queue = (...records) => emit("transfers-changed", { records });
+  const request = (transferId) => ({
+    transferId,
+    peer: twin,
+    kind: "text",
+    direction: "receive",
+    state: { kind: "waiting" },
+    startedAt: Date.now(),
+    totalBytes: "3",
+    transferredBytes: "0",
+    pending: { expiresAt: Date.now() + 60_000 },
+  });
+  const first = await open();
+  check(key("Enter") && key("v", { ctrlKey: true }), "plain Enter and paste remain native");
+  key("Escape");
+  await settle();
+  check(!query("dialog[open]") && document.activeElement === edit, "cancel returns focus");
+  const second = await open();
+  first("stale");
+  await settle();
+  check(!editor().value && submit().disabled, "previous read ignored");
+  input("甲🙂\n");
+  await settle();
+  check(query("dialog").textContent.includes("8 B / 1 MiB"), "UTF-8 metric");
+  input("");
+  second("late");
+  await settle();
+  check(!editor().value && submit().disabled, "latePrefill after deleting input");
+  query("dialog .ghost-button").click();
+  await settle();
+  check(calls.length === 2, "cancel must not submit");
+
+  for (const [code, expected] of [
+    ["noClipboardText", "剪贴板中没有纯文本"],
+    ["clipboardReadFailed", "无法读取剪贴板"],
+    ["textTooLarge", "文本超过 1 MiB"],
+  ]) {
+    const read = await open();
+    read({ code });
+    await settle();
+    check(!editor().value && query("dialog [role=alert]")?.textContent.includes(expected), code);
+    input(" ");
+    await settle();
+    check(!submit().disabled, "manual input after failed prefill");
+    key("Escape");
+    await settle();
+  }
+  const prefill = await open();
+  prefill(" \t甲\n");
+  await settle();
+  check(editor().value === " \t甲\n" && !submit().disabled, "preserve prefill whitespace");
+  const limit = "🙂".repeat(262_144);
+  input(limit);
+  await settle();
+  check(!submit().disabled, "exactly 1 MiB");
+  input(`${limit}!`);
+  await settle();
+  check(submit().disabled && query("dialog [data-over=true]"), "over 1 MiB");
+  key("Enter", { ctrlKey: true });
+  input("  \n");
+  await settle();
+  key("Enter", { ctrlKey: true, isComposing: true });
+  key("Enter", { ctrlKey: true, repeat: true });
+  check(calls.length === 6, "ignore IME, key repeat and oversized text");
+  await peers([peer, twin]);
+  document.querySelectorAll(".device-row")[1].click();
+  await settle();
+  check(
+    query(".device-row[aria-pressed=true]").dataset.deviceId === twin.deviceId,
+    "switch to namesake",
+  );
+  editor().setSelectionRange(1, 3);
+  const text = request("incoming");
+  const file = {
+    ...request("file"),
+    kind: "files",
+    fileCount: 1,
+    firstFileName: "a",
+    acceptedCount: null,
+    pending: { expiresAt: Date.now() + 60_000, files: [{ name: "a", size: "3", index: 7 }] },
+  };
+  await queue(text, file);
+  check(
+    !editor() && query(".text-offer") && document.querySelectorAll("dialog[open]").length === 1,
+    "offer preempts draft",
+  );
+  query('dialog button[aria-label="接收并查看"]').click();
+  await queue(file);
+  check(query(".text-offer") && !editor(), "receiving outlives pending");
+  replies.at(-1)({ kind: "view", text: "乙", copyFailed: false });
+  await settle();
+  check(
+    query(".read-content")?.textContent === "乙" && query(".transfers-button").disabled,
+    "view before queued file",
+  );
+  query("dialog .text-foot button").click();
+  await settle();
+  check(query(".receive-file") && !editor(), "queued file before draft");
+  await queue();
+  check(
+    editor() === document.activeElement &&
+      editor().value === "  \n" &&
+      editor().selectionStart === 1 &&
+      editor().selectionEnd === 3,
+    "restore draft selection",
+  );
+  key("Enter", { ctrlKey: true });
+  key("Enter", { ctrlKey: true });
+  submit().click();
+  const pending = replies.at(-1);
+  await queue(request("interrupt"));
+  pending("00000000-0000-0000-0000-000000000001");
+  await settle();
+  check(query(".text-offer"), "send success leaves offer active");
+  await queue();
+  check(!query("dialog[open]") && document.activeElement === edit, "discard submitted draft");
+  const sent = calls.filter(([key]) => key === "transfer_send_text").map(([, args]) => args);
+  check(calls.length === 8, "no redundant IPC after resume");
+
+  const read = await open();
+  await peers([peer]);
+  read("保留");
+  await settle();
+  submit().click();
+  submit().click();
+  await queue(request("next"));
+  replies.at(-1)({ code: "peerOffline" });
+  await settle();
+  check(!editor(), "failed send must not replace the offer");
+  await queue();
+  check(
+    editor().value === "保留" && query("dialog [role=alert]").textContent.includes("对方不在线"),
+    "retain failed draft",
+  );
+  key("Escape");
+  await settle();
+  check(
+    document.activeElement.matches(".device-row, .sidebar-toggle, .peers button"),
+    "offline focus fallback",
+  );
+  check(
+    calls.length === 10 && calls.at(-1)[1].deviceId === twin.deviceId,
+    "offline target remains locked",
+  );
+  query(".device-row").click();
+  await settle();
+  direct.click();
+  direct.click();
+  await settle();
+  check(calls.length === 11 && direct.disabled && !query("dialog[open]"), "direct send once");
+  replies.at(-1)({ code: "noClipboardText" });
+  await settle();
+  check(
+    query(".send-error")?.textContent === "剪贴板中没有纯文本" && !direct.disabled,
+    "direct failure unlocks",
+  );
+  edit.focus();
+  await queue(request("focus"));
+  await queue();
+  check(document.activeElement === edit, "restore focused toolbar button after offer");
+  query(".device-row").focus();
+  await queue(request("offline"));
+  await peers([]);
+  await queue();
+  check(
+    document.activeElement === query(".sidebar-toggle"),
+    "focus fallback when last peer leaves",
+  );
+  await peers([peer]);
+  return {
+    sent,
+    direct: calls.at(-1),
+    reads: calls.filter(([cmd]) => cmd === "transfer_read_clipboard").length,
+  };
+}
+
+async function assertTextSend(cdp, peer) {
+  const result = await cdp.evaluate(`(${exerciseTextEditor.toString()})(${JSON.stringify(peer)})`);
+  assert.deepEqual(result.sent, [{ deviceId: peer.deviceId, text: "  \n" }], "lockedTarget");
+  assert.deepEqual(result.direct, ["transfer_send_clipboard", { deviceId: peer.deviceId }]);
+  assert.equal(result.reads, 7);
+  await toggleSettings(cdp, true);
+  await chooseLanguage(cdp, "en");
+  await toggleSettings(cdp, false);
+  assert.equal((await readSendButton(cdp)).alert, "There’s no plain text on the clipboard.");
+  assert.deepEqual(
+    await cdp.evaluate('[...document.querySelectorAll(".send-wrap button")].map(b => b.ariaLabel)'),
+    ["Send text", "Send clipboard text", "Send files"],
+  );
+  console.log("Text editor, lockedTarget, interruption, clipboard and language checks passed");
+}
+
 async function assertSend(fixture, scenario) {
   const { peer, cdp, packets, instanceId, listenPorts } = fixture;
   await cdp.command("Page.enable");
   await cdp.command("Page.addScriptToEvaluateOnNewDocument", {
-    source: `(${installProbe.toString()})(false)`,
+    source: `(${installProbe.toString()})(false); (${installTextFixture.toString()})()`,
   });
   let timeOrigin = await cdp.evaluate("performance.timeOrigin");
   timeOrigin = await reload(cdp, timeOrigin);
@@ -4526,6 +4810,15 @@ async function assertSend(fixture, scenario) {
   assert.equal(button.iconOnly, true);
   assert.equal(button.disabled, true);
   assert.equal(button.hint, "先在扫描图或列表中选择设备，也可以把文件直接拖到设备上");
+  const actions = await cdp.evaluate(`[...document.querySelectorAll(".send-wrap button")].map(b => {
+    const svg = b.querySelector("svg");
+    return [b.ariaLabel, b.disabled, b.textContent, svg?.dataset.icon, svg?.clientWidth, svg?.clientHeight];
+  })`);
+  assert.deepEqual(actions, [
+    ["发送文本", true, "", "TextTIcon", 18, 18],
+    ["发送剪贴板文本", true, "", "ClipboardTextIcon", 18, 18],
+    ["发送文件", true, "", "PaperPlaneTiltIcon", 18, 18],
+  ]);
   await cdp.evaluate(`document.querySelector(".device-row")?.focus()`);
   if (scenario === "files") {
     peer.send("NEXT");
@@ -4534,7 +4827,18 @@ async function assertSend(fixture, scenario) {
     await cdp.evaluate("window.__discoverySyncProbe.holdNextSend()");
   }
   await pressKey(cdp, "Enter", 13);
-  await pressKey(cdp, "Tab", 9);
+  for (const [index, tip] of ["发送文本…", "直接发送剪贴板文本", "发送文件…"].entries()) {
+    await pressKey(cdp, "Tab", 9);
+    await twoFrames(cdp);
+    assert.deepEqual(
+      await cdp.evaluate(`[
+      document.activeElement.ariaLabel,
+      document.querySelector(".send-wrap [role=tooltip]")?.textContent,
+      window.textFixture.calls.length
+    ]`),
+      [actions[index][0], `${tip} · ${b.displayName}`, 0],
+    );
+  }
   await pressKey(cdp, "Enter", 13);
   const firstProbe = await until(async () => {
     const probe = await readProbe(cdp);
@@ -4563,6 +4867,7 @@ async function assertSend(fixture, scenario) {
     const probe = await readProbe(cdp);
     if (scenario === "cancel")
       assert.deepEqual([probe.sends[0].result, buttonAfter.alert], [null, undefined]);
+    if (scenario === "cancel") await assertTextSend(cdp, b);
     if (scenario === "no-port") assert.equal(buttonAfter.alert, "对方不在线，或对方版本不支持接收");
     if (scenario === "folder") assert.equal(buttonAfter.alert, "暂不支持发送文件夹");
     if (scenario === "no-port" || scenario === "folder") await assertSendErrorLayout(cdp);
@@ -4682,6 +4987,10 @@ async function withTransferPair(variant, prepareFiles, verify, { monitorA = fals
     const files = await prepareFiles(label, sourceDir);
     const debugPort = await freeDebugPort();
     const extra = {};
+    if (verify === verifyTextPair) {
+      extra.TEMP = extra.TMP = join(profile, "temp");
+      await mkdir(extra.TEMP);
+    }
     if (monitorA && label === "A") {
       side.statePath = join(profile, "network-state");
       extra[networkStateFile] = side.statePath;
@@ -5363,7 +5672,7 @@ async function assertProgressDuplex(fixture) {
 async function main() {
   assert.equal(process.platform, "win32", "this acceptance test uses Windows and WebView2");
   const args = process.argv.slice(2);
-  const desktopOnly = args[0] === "--pair";
+  const desktopOnly = args[0] === "--pair" || args[0] === "--text";
   const peerExe = desktopOnly ? undefined : args.shift();
   const [mode, variant, ...extra] = args;
   assert.ok(
@@ -5373,7 +5682,8 @@ async function main() {
         ? ["dev", "release", "debug-exe"].includes(variant)
         : mode === "--pair-load"
           ? variant === "release"
-          : mode === "--pair" ||
+          : mode === "--text" ||
+              mode === "--pair" ||
               mode === "--progress" ||
               mode === "--menu" ||
               mode === "--panel" ||
@@ -5392,12 +5702,22 @@ async function main() {
                 "--resend",
                 "--pair-flow",
               ].includes(mode)),
-    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--drop|--resend|--retry|--recovery|--cancel [debug-exe|release]|--progress <debug-exe|release>|--pair <debug-exe|release>|--pair-flow|--pair-load release|--panel <debug-exe|release>|--menu <debug-exe|release>|--acceptance <dev|release|debug-exe>] (Core executable optional for --pair)",
+    "usage: node apps/desktop/tests/discovery-sync.mjs <Core test executable> [--transfer|--send|--receive|--drop|--resend|--retry|--recovery|--cancel [debug-exe|release]|--progress <debug-exe|release>|--text <debug-exe|release>|--pair <debug-exe|release>|--pair-flow|--pair-load release|--panel <debug-exe|release>|--menu <debug-exe|release>|--acceptance <dev|release|debug-exe>] (Core executable optional for --text and --pair)",
   );
   if (peerExe) await access(peerExe);
   if (variant !== "dev") await access(variant === "release" ? releaseExecutable : executable);
 
-  if (mode === "--pair") {
+  if (mode === "--text") {
+    // One file interrupts an open draft before the next text arrives.
+    const prepare = async (label, dir) => {
+      if (label !== "A") return [];
+      const file = join(dir, "queue.txt");
+      await writeFile(file, "queue");
+      return [file];
+    };
+    await withTransferPair(variant, prepare, verifyTextPair);
+    console.log(`text transfer passed (${variant})`);
+  } else if (mode === "--pair") {
     await withTransferPair(variant, preparePairFiles, verifyFilePair);
     console.log(`T04 desktop pair passed (${variant})`);
   } else if (mode === "--pair-flow") {

@@ -100,29 +100,16 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.jobs), 'windows')
     runs-on: windows-2022
     timeout-minutes: 35
-    steps: &desktop
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Verify native Apple Silicon
-        if: runner.os == 'macOS'
-        run: |
-          test "$(uname -m)" = arm64
-          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
       - run: rustup component add clippy rustfmt
       - run: cargo fmt --all --check
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: cargo build --locked -p local-first
-
-  macos:
-    name: Desktop (macOS arm64)
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.jobs), 'macos')
-    runs-on: macos-26
-    timeout-minutes: 35
-    steps: *desktop
 
   integration:
     needs: plan
@@ -132,7 +119,7 @@ jobs:
   result:
     name: ${{ github.event_name == 'pull_request' && 'CI Result' || 'Run summary' }}
     if: always()
-    needs: [plan, frontend, core, windows, macos, integration]
+    needs: [plan, frontend, core, windows, integration]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

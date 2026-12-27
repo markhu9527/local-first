@@ -6,6 +6,7 @@
     "dev": "pnpm --dir apps/desktop run dev",
     "build": "pnpm --dir apps/desktop run build",
     "build:dmg": "pnpm tauri build --target aarch64-apple-darwin --bundles dmg --no-sign --no-binary-patching",
+    "check:macos": "sh scripts/check-macos.sh",
     "tauri": "pnpm --dir apps/desktop run tauri",
     "format": "biome format --write .",
     "format:check": "biome format .",

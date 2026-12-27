@@ -90,9 +90,9 @@ cargo tree --locked --manifest-path crates/core/Cargo.toml --target all
 - Release from `dev` into `main`. Start urgent `hotfix/*` branches from `main` and target `main`. Use merge commits to preserve history and sync `main` back to `dev` through a pull request after releases and hotfixes.
 - Short-lived branches can be deleted after merge. Both long-lived branches require **CI Result**. Complete manual acceptance before merging.
 
-[CI](.github/workflows/ci.yml) selects jobs by [changed path](.github/scripts/ci.mjs). Drafts run lightweight checks. On ready PRs to `dev`, documentation-only changes check the selection rules, frontend changes run frontend checks, and shared Rust changes run on Windows x64 and native macOS ARM64. Core changes also run on Linux. Workflow changes and unrecognized paths trigger all platforms.
+[CI](.github/workflows/ci.yml) selects jobs by [changed path](.github/scripts/ci.mjs). Drafts run lightweight checks. On ready PRs to `dev`, documentation-only changes check the selection rules, frontend changes run frontend checks, and shared Rust changes run on Windows x64. Core changes also run on Linux. Workflow changes and unrecognized paths trigger all three checks. Run [macOS ARM64 checks locally](#build-and-install-on-macos). They do not affect **CI Result**.
 
-Windows-related pushes to `dev` run [two-instance integration tests](.github/workflows/integration.yml). The nightly check runs at 18:17 UTC and skips commits already checked by the schedule. Release and hotfix PRs require all platforms and integration tests. Both workflows can also run manually from **Actions**.
+Windows-related pushes to `dev` run [two-instance integration tests](.github/workflows/integration.yml). The nightly run checks all three jobs at 18:17 UTC and skips commits already checked by the schedule. Release and hotfix PRs require all three checks and integration tests. Both workflows can also run manually from **Actions**.
 
 Push a `vX.Y.Z` tag matching the workspace version on a release commit in `main` to [build and publish](.github/workflows/release.yml) the Windows x64 installer, Apple silicon DMG and SHA-256 checksums on GitHub Releases. Manual runs only build artifacts. Both installers are unsigned and the DMG is unnotarized.
 
@@ -107,17 +107,17 @@ pnpm tauri build --no-bundle
 
 ## Build and install on macOS
 
-The DMG targets Macs with Apple silicon only. Install the Xcode Command Line Tools, Node.js, pnpm, and Rust on macOS, then run these commands from the repository root.
+On a Mac with Apple silicon, install the Xcode Command Line Tools, Node.js, pnpm, and a native ARM64 Rust toolchain. From the repository root, run the Rust formatting check, Clippy, workspace tests, and desktop build.
 
 ```sh
-rustup target add aarch64-apple-darwin
+rustup component add clippy rustfmt
 pnpm install --frozen-lockfile
-pnpm build:dmg
+pnpm check:macos
 ```
 
-Open the DMG in `target/aarch64-apple-darwin/release/bundle/dmg/` and drag **Local First** into Applications. On first launch, allow local network access so the app can discover nearby devices.
+To build the Apple silicon DMG, run `pnpm build:dmg`. Open the DMG in `target/aarch64-apple-darwin/release/bundle/dmg/` and drag **Local First** into Applications. On first launch, allow local network access so the app can discover nearby devices.
 
-This command skips certificate signing and Apple notarization. macOS may block the app if you download it from the internet. Only if you trust the source, choose **Open Anyway** in **System Settings → Privacy & Security**.
+The packaging command skips certificate signing and Apple notarization. macOS may block the app if you download it from the internet. Only if you trust the source, choose **Open Anyway** in **System Settings → Privacy & Security**.
 
 ## License
 

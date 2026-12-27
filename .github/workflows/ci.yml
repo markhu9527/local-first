@@ -68,9 +68,9 @@ jobs:
       matrix:
         include:
           - platform: Windows x64
-            runner: windows-latest
+            runner: windows-2022
           - platform: macOS arm64
-            runner: macos-latest
+            runner: macos-15
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     steps:

@@ -41,7 +41,7 @@ Local First 是一款开源桌面应用，可以在同一局域网的电脑之�
 
 桌面端使用 React 和 Tauri。独立的 Rust 核心库负责设备发现、双向 TLS 认证、文件和文本传输，文件内容无需经过前端。
 
-[设备发现](./docs/device-discovery/README.md) · [文件和文本收发](./docs/data-transfer/README.md) · [传输协议](./docs/data-transfer/protocol.md) · [桌面窗口与标题栏](./docs/desktop-window/README.md)
+[设备发现](./docs/device-discovery/README.md) · [局域网数据传输](./docs/data-transfer/README.md) · [纯文本收发与剪贴板](./docs/data-transfer/text-transfer.md) · [传输协议](./docs/data-transfer/protocol.md) · [桌面窗口与标题栏](./docs/desktop-window/README.md)
 
 ## Windows 开发
 

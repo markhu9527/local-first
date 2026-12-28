@@ -45,7 +45,7 @@ The desktop app uses React and Tauri. A standalone Rust library handles device d
 
 The following guides are in Chinese.
 
-[Device discovery](./docs/device-discovery/README.md) · [File and text transfers](./docs/data-transfer/README.md) · [Transfer protocol](./docs/data-transfer/protocol.md) · [Desktop window and title bar](./docs/desktop-window/README.md)
+[Device discovery](./docs/device-discovery/README.md) · [Data transfers](./docs/data-transfer/README.md) · [Plain text and clipboard](./docs/data-transfer/text-transfer.md) · [Transfer protocol](./docs/data-transfer/protocol.md) · [Desktop window and title bar](./docs/desktop-window/README.md)
 
 ## Windows development
 
